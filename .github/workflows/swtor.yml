@@ -13,7 +13,6 @@ name: SWTOR
 on:
   pull_request:
     branches: [swtor-on-mac]
-    paths-ignore: ['**.md', 'docs/**']
   push:
     branches: [swtor-on-mac]
     paths-ignore: ['**.md', 'docs/**']
@@ -61,10 +60,13 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      build: ${{ steps.paths.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.COMMIT }}
+          fetch-depth: 0
           persist-credentials: false
       - name: actionlint
         env:
@@ -76,19 +78,54 @@ jobs:
           echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$f" | sha256sum -c
           tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color .github/workflows/swtor.yml
-      # Build x86_64's /bin/bash is 3.2, whose -e doesn't stop on a false [[ ]] or (( )): a line of that job that starts
+      # build-macos's /bin/bash is 3.2, whose -e doesn't stop on a false [[ ]] or (( )): a line of that job that starts
       # with one has to go on with ||, or the check it makes never fails the step
-      - name: No bare [[ ]] or (( )) in Build x86_64
+      - name: No bare [[ ]] or (( )) in build-macos
         run: |
-          awk '/^  build:$/ { on = 1; next } /^  [a-z_-]+:$/ { on = 0 }
+          awk '/^  build-macos:$/ { on = 1; seen = 1; next } /^  [a-z0-9_-]+:$/ { on = 0 }
             on && /^[[:space:]]*(run:[[:space:]]*)?(\[\[|\(\()/ && !/(\]\]|\)\))[[:space:]]*\|\|/ {
               printf "::error file=%s,line=%d::bash 3.2 on the macOS runner ignores this check failing: end it in || { echo ::error::...; exit 1; }\n", FILENAME, FNR
               bad = 1
             }
-            END { exit bad }' .github/workflows/swtor.yml
+            END {
+              if (!seen) {
+                print "::error file=.github/workflows/swtor.yml::build-macos job not found"
+                exit 1
+              }
+              exit bad
+            }' .github/workflows/swtor.yml
+      # pull_request has no paths-ignore so the required Build x86_64 check still reports success on docs-only PRs;
+      # skip the macOS runner when every changed file (including rename sources via --no-renames) is *.md or docs/*
+      - name: Check changed paths
+        id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if { git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch -q origin "$BASE"; } \
+            && mb=$(git merge-base "$BASE" HEAD) \
+            && git diff --name-only -z --no-renames "$mb" HEAD >"$RUNNER_TEMP/changed.nul"; then
+            build=false
+            while IFS= read -r -d '' f; do
+              if [[ $f != *.md && $f != docs/* ]]; then
+                build=true
+                echo "non-doc change: $f"
+                break
+              fi
+            done <"$RUNNER_TEMP/changed.nul"
+            if [[ $build == false ]]; then
+              echo "docs-only change since $mb; skipping macOS build" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "could not determine changed files since $BASE; running macOS build"
+            build=true
+          fi
+          echo "build=$build" >>"$GITHUB_OUTPUT"
 
-  build:
-    name: Build x86_64
+  build-macos:
+    name: Build x86_64 (macOS)
+    needs: [lint]
+    # Lint runs for pull requests only; !cancelled() lets this job run when Lint is skipped on push
+    if: ${{ !cancelled() && (github.event_name == 'push' || (needs.lint.result == 'success' && needs.lint.outputs.build == 'true')) }}
     runs-on: xcode-27
     timeout-minutes: 120
     outputs:
@@ -519,12 +556,12 @@ jobs:
   # uploads nothing and waits in its branch's group, so it never replaces a push's waiting Publish
   publish:
     name: Publish
-    needs: [lint, build]
+    needs: [lint, build-macos]
     concurrency:
       group: ${{ github.event_name == 'push' && 'swtor-publish' || format('swtor-publish-{0}', github.ref) }}
       cancel-in-progress: false
     # Lint runs for pull requests only
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.lint.result != 'failure' }}
+    if: ${{ !cancelled() && needs.build-macos.result == 'success' && needs.lint.result != 'failure' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -534,7 +571,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RELEASE: swtor-builds
       NAME: mullion-swtor-${{ github.event.pull_request.head.sha || github.sha }}.tar.xz
-      DATE: ${{ needs.build.outputs.date }}
+      DATE: ${{ needs.build-macos.outputs.date }}
       # one thread: xz's output then doesn't depend on the runner's cores
       XZ_OPT: -T1
     steps:
@@ -626,3 +663,35 @@ jobs:
             echo "MULLION_COMMIT=$COMMIT"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Required status check for branch protection on swtor-on-mac: passes without running macOS on docs-only PRs,
+  # and fails closed whenever Lint, Build x86_64 (macOS) or Publish fails or is cancelled
+  build-gate:
+    name: Build x86_64
+    needs: [lint, build-macos, publish]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      LINT_RESULT: ${{ needs.lint.result }}
+      NEEDS_BUILD: ${{ needs.lint.outputs.build }}
+      MACOS_RESULT: ${{ needs.build-macos.result }}
+      PUBLISH_RESULT: ${{ needs.publish.result }}
+    steps:
+      - name: Check required jobs
+        run: |
+          echo "lint=$LINT_RESULT needs_build=$NEEDS_BUILD build-macos=$MACOS_RESULT publish=$PUBLISH_RESULT"
+          if [[ $LINT_RESULT != success ]]; then
+            echo "::error::Lint did not succeed ($LINT_RESULT)"
+            exit 1
+          fi
+          if [[ $NEEDS_BUILD == false && $MACOS_RESULT == skipped && $PUBLISH_RESULT == skipped ]]; then
+            echo "Docs-only pull request: macOS build skipped."
+            exit 0
+          fi
+          if [[ $NEEDS_BUILD == true && $MACOS_RESULT == success && $PUBLISH_RESULT == success ]]; then
+            echo "Build x86_64 (macOS) and Publish succeeded."
+            exit 0
+          fi
+          echo "::error::Required jobs did not succeed (lint=$LINT_RESULT, needs_build=$NEEDS_BUILD, build-macos=$MACOS_RESULT, publish=$PUBLISH_RESULT)"
+          exit 1
