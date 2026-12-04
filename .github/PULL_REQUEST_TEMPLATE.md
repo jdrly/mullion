@@ -27,7 +27,7 @@ reasoning, scoped in ADR 0004).
 
 ## Definition of Done
 
-- [ ] The `SWTOR` workflow is green on the head commit. A PR that changes only `*.md` files and `docs/` gets no run; for it this item doesn't apply.
+- [ ] The `SWTOR` workflow is green on the head commit (a PR that changes only `*.md` files and `docs/` runs `Lint` and `Build x86_64` without the macOS build).
 - [ ] A behaviour change has a `MULLION_*` switch whose off value restores the base behaviour, and a log line; both are in `docs/swtor/README.md`.
 - [ ] Each test given as evidence, new or existing, was seen failing with a named break (a `tests/breaks` patch or a reverted line) before it passed. No skipped test is counted as passed.
 - [ ] A high-path change the runner can't exercise says "Needs the Mac run" at the top with the exact commands, claims none of them, and merges with its new behaviour off, unless the off state is the defect itself (ADR 0001's reasoning, scoped in ADR 0004).

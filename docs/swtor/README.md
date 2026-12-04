@@ -831,15 +831,21 @@ past a buffer and 4 texels past a texture. Both run on the rented M1 under Metal
 ## CI
 
 `.github/workflows/swtor.yml`, workflow `SWTOR`. It runs for a pull request into `swtor-on-mac` and for a push to
-`swtor-on-mac`. A change to Markdown files or `docs/` alone starts no run.
+`swtor-on-mac`. On a push, a change to Markdown files or `docs/` alone starts no run (`paths-ignore`). On a pull
+request, there is no `paths-ignore` filter so the required `Build x86_64` check still reports for branch protection;
+instead, `Lint` checks the changed paths and skips the macOS build and `Publish` when only Markdown files or `docs/`
+changed.
 
 **Jobs.**
 
 - **Lint** (`ubuntu-24.04`, pull requests only): actionlint on `swtor.yml`, with shellcheck on its scripts. It also
-  fails on a line of Build x86_64 that starts with `[[ ]]` or `(( ))` and doesn't go on with `||`: that job's
+  fails on a line of `build-macos` that starts with `[[ ]]` or `(( ))` and doesn't go on with `||`: that job's
   `/bin/bash` is 3.2, whose `-e` doesn't stop the step when one of them is false, so each check there ends in
-  `|| { echo ::error::…; exit 1; }`.
-- **Build x86_64** (`xcode-27`, Xcode 27.2): the release build the app installs, `meson setup --cross-file
+  `|| { echo ::error::…; exit 1; }`. Finally, it diffs the pull request against its merge-base with the base commit
+  (`git diff --name-only -z --no-renames`) and sets `build=false` when every changed path matches `*.md` or `docs/*`
+  (falling back to `build=true` if the diff cannot be computed).
+- **Build x86_64 (macOS)** (`build-macos`, `xcode-27`, Xcode 27.2): runs on every non-ignored push, and on a pull
+  request only after `Lint` succeeds with `build=true`. The release build the app installs, `meson setup --cross-file
   build-win64.txt -Denable_d3d12=true -Denable_nvapi=false -Denable_nvngx=false --buildtype release --strip`, with
   llvm-mingw for the DLLs, 3Shain's Wine `v8.16-3shain` for Wine's files and LLVM 15.0.7 built without assertions. It
   checks out the whole history, so `git describe` finds upstream's last `v` tag. Stage signs `winemetal.so` ad hoc and
@@ -1023,9 +1029,13 @@ past a buffer and 4 texels past a texture. Both run on the rented M1 under Metal
   dumps than the 16 reasons the cap remembers, and 20 dumps the file couldn't take to leave the first 8 still to
   write. Its breaks: `tests/breaks/host_flight_cap.patch` writes every dump, `.2` leaves out a reason's first dump
   after the 8th, `.3` counts a dump before the file has taken it.
-- **Publish** (`ubuntu-24.04`, after the other jobs): packs the artifact into `mullion-swtor-<commit>.tar.xz` and
+- **Publish** (`ubuntu-24.04`, after `Lint` and `Build x86_64 (macOS)`): packs the artifact into `mullion-swtor-<commit>.tar.xz` and
   checks that it unpacks to the same files, hash for hash. Only for a push to `swtor-on-mac` does it upload the archive
   (§ Releases). It is the only job with `contents: write`.
+- **Build x86_64** (`build-gate`, `ubuntu-24.04`, pull requests only): the required status check gate for branch
+  protection on `swtor-on-mac`. Runs with `always()` so a failed or cancelled upstream job reports failure rather than
+  skipped; succeeds on a docs-only pull request when `Lint` passes and `Build x86_64 (macOS)` and `Publish` were
+  skipped, and otherwise requires `Lint`, `Build x86_64 (macOS)` and `Publish` to succeed.
 
 **Runner time.** One run at a time for each branch (`swtor-<ref>`): a run in progress is never cancelled, and GitHub
 keeps one more of that branch waiting, which a newer push to the same branch replaces. Another pull request's push

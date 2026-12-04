@@ -83,8 +83,8 @@ follow-up.
 
 ## Definition of Done
 
-- [ ] **Build.** The `SWTOR` workflow (`.github/workflows/swtor.yml`) is green on the head commit. A pull request that
-      changes only `*.md` files and `docs/` gets no run; for it this item doesn't apply.
+- [ ] **Build.** The `SWTOR` workflow (`.github/workflows/swtor.yml`) is green on the head commit (a pull request that
+      changes only `*.md` files and `docs/` runs `Lint` and `Build x86_64` without the macOS build).
 - [ ] **Switched and logged.** A behaviour change has a `MULLION_*` switch whose off value restores the base
       behaviour, and a log line when it acts (once, or on each change of state, never per draw). Both are in
       [docs/swtor/README.md](../docs/swtor/README.md), updated in the same pull request. A fix that only removes
