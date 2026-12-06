@@ -1,0 +1,509 @@
+# ARM64X CI for the nw-on-mac branch: builds the release ARM64X Windows DLLs and
+# arm64 winemetal.so on macOS, checks ARM64X PE metadata and required files, packs
+# mullion-nw-<commit>.tar.xz (+ .sha256), and on pushes to nw-on-mac publishes both
+# to the nw-builds pre-release.
+#
+# Runner-time discipline: serialized per event and ref without cancelling in-progress
+# runs, no schedule, ARM64X build only, and toolchain caches saved only on a miss.
+name: NW ARM64X
+
+on:
+  pull_request:
+    branches: [nw-on-mac]
+  push:
+    branches: [nw-on-mac]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One group per (event, ref), never cancelling an in-progress run. Keeping event and
+# ref in the group prevents a PR or manual dispatch from bumping a queued push run
+# on nw-on-mac before it can publish.
+concurrency:
+  group: nw-arm64x-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Use the PR head commit rather than GitHub's synthetic merge commit so VERSION
+  # and the packaged archive name match the commit being built.
+  COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+  # Matches meson.build's -mmacosx-version-min for the native macOS side.
+  MACOSX_DEPLOYMENT_TARGET: "15.0"
+  MESON_VERSION: "1.12.1"
+  NINJA_VERSION: "1.13.0"
+  LLVM_VERSION: "15.0.7"
+  LLVM_SHA256: 8b5fcb24b4128cf04df1b0b9410ce8b1a729cb3c544e6da885d234280dedeac6
+  # SHA-256 of llvm/LICENSE.TXT at llvmorg-15.0.7 (airconv links LLVM statically).
+  LLVM_LICENSE_SHA256: 8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee
+  # Bump when LLVM CMake build flags change so the cache key rolls over cleanly.
+  LLVM_BUILD: "1"
+  LLVM_MINGW_VERSION: "20260908"
+  LLVM_MINGW_SHA256: d1dc5d1ecf3a3ced5ed5544c72f1acd0c8e84eb3024d520ecc6b143eec62a149
+  WINE_ARM64EC_VERSION: wine-11.2
+  WINE_ARM64EC_SHA256: 834ec0d4f1dff94de187f29891dc9938306ea2602d0fff603b407225c916d881
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+
+      - name: actionlint
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          f="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$f" \
+            "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/$f"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$f" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color .github/workflows/nw.yml
+
+      # macOS runners ship /bin/bash 3.2, where set -e does not abort on a bare
+      # failing [[ ]] or (( )) command. Guard against adding one to the build job.
+      - name: No bare [[ ]] or (( )) in build job
+        run: |
+          awk '/^  build:$/ { on = 1; seen = 1; next } /^  [a-z0-9_-]+:$/ { on = 0 }
+            on && /^[[:space:]]*(run:[[:space:]]*)?(\[\[|\(\()/ && !/(\]\]|\)\))[[:space:]]*\|\|/ {
+              printf "::error file=%s,line=%d::bash 3.2 ignores failing bare [[ ]] or (( )); end with || or use if\n", FILENAME, FNR
+              bad = 1
+            }
+            END {
+              if (!seen) {
+                print "::error file=.github/workflows/nw.yml::build job not found"
+                exit 1
+              }
+              exit bad
+            }' .github/workflows/nw.yml
+
+  build:
+    name: Build ARM64X (macOS)
+    needs: [lint]
+    runs-on: macos-26
+    timeout-minutes: 120
+    outputs:
+      date: ${{ steps.stage.outputs.date }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          # Full history and tags so git describe produces the real version string.
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: .github/select-xcode.sh
+
+      - name: Install Meson and Ninja
+        run: pip3 install --quiet --break-system-packages "meson==$MESON_VERSION" "ninja==$NINJA_VERSION"
+
+      - name: Restore Wine (ARM64EC)
+        id: wine
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: wine-arm64ec-${{ env.WINE_ARM64EC_VERSION }}
+          path: toolchains/wine
+
+      - name: Download Wine (ARM64EC)
+        if: steps.wine.outputs.cache-hit != 'true'
+        run: |
+          f="$RUNNER_TEMP/$WINE_ARM64EC_VERSION.tar.gz"
+          curl -fsSL --retry 3 -o "$f" \
+            "https://github.com/3Shain/wine/releases/download/$WINE_ARM64EC_VERSION/$WINE_ARM64EC_VERSION.tar.gz"
+          echo "$WINE_ARM64EC_SHA256  $f" | shasum -a 256 -c
+          mkdir -p toolchains/wine
+          tar -zxf "$f" --strip-components 2 -C toolchains/wine
+          rm -f "$f"
+
+      - name: Save Wine (ARM64EC)
+        if: steps.wine.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: wine-arm64ec-${{ env.WINE_ARM64EC_VERSION }}
+          path: toolchains/wine
+
+      - name: Restore llvm-mingw
+        id: mingw
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
+          path: toolchains/llvm-mingw
+
+      - name: Download llvm-mingw
+        if: steps.mingw.outputs.cache-hit != 'true'
+        run: |
+          f="$RUNNER_TEMP/llvm-mingw-$LLVM_MINGW_VERSION-ucrt-macos-universal.tar.xz"
+          curl -fsSL --retry 3 -o "$f" \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/llvm-mingw-$LLVM_MINGW_VERSION-ucrt-macos-universal.tar.xz"
+          echo "$LLVM_MINGW_SHA256  $f" | shasum -a 256 -c
+          mkdir -p toolchains/llvm-mingw
+          tar -Jxf "$f" --strip-components 1 -C toolchains/llvm-mingw
+          rm -f "$f"
+
+      - name: Save llvm-mingw
+        if: steps.mingw.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
+          path: toolchains/llvm-mingw
+
+      - name: Restore LLVM (arm64)
+        id: llvm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-${{ env.LLVM_VERSION }}-arm64-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ env.LLVM_BUILD }}
+          path: toolchains/llvm
+
+      - name: Build LLVM (arm64)
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: |
+          name="llvm-project-$LLVM_VERSION.src"
+          f="$RUNNER_TEMP/$name.tar.xz"
+          curl -fsSL --retry 3 -o "$f" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$name.tar.xz"
+          echo "$LLVM_SHA256  $f" | shasum -a 256 -c
+          tar -Jxf "$f" -C "$RUNNER_TEMP" "$name/llvm" "$name/cmake"
+          rm -f "$f"
+          cmake -G Ninja -S "$RUNNER_TEMP/$name/llvm" -B "$RUNNER_TEMP/llvm-build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/toolchains/llvm" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            -DCMAKE_CXX_FLAGS=-D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23 \
+            -DLLVM_HOST_TRIPLE=arm64-apple-darwin \
+            -DLLVM_TARGETS_TO_BUILD="" \
+            -DLLVM_ENABLE_ASSERTIONS=Off \
+            -DLLVM_ENABLE_ZLIB=Off \
+            -DLLVM_ENABLE_ZSTD=Off \
+            -DLLVM_ENABLE_LIBXML2=Off \
+            -DLLVM_ENABLE_TERMINFO=Off \
+            -DLLVM_BUILD_TOOLS=Off \
+            -DLLVM_INCLUDE_BENCHMARKS=Off \
+            -DLLVM_INCLUDE_EXAMPLES=Off \
+            -DLLVM_INCLUDE_TESTS=Off \
+            -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=Off
+          cmake --build "$RUNNER_TEMP/llvm-build"
+          cmake --install "$RUNNER_TEMP/llvm-build"
+          cp "$RUNNER_TEMP/$name/llvm/LICENSE.TXT" toolchains/llvm/LICENSE-LLVM.txt
+          echo "$LLVM_LICENSE_SHA256  toolchains/llvm/LICENSE-LLVM.txt" | shasum -a 256 -c
+          rm -rf "${RUNNER_TEMP:?}/llvm-build" "${RUNNER_TEMP:?}/$name"
+
+      - name: Save LLVM (arm64)
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-${{ env.LLVM_VERSION }}-arm64-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ env.LLVM_BUILD }}
+          path: toolchains/llvm
+
+      - name: Toolchain versions
+        run: |
+          # Append llvm-mingw so Apple's clang keeps building the native macOS side.
+          export PATH="$PATH:$PWD/toolchains/llvm-mingw/bin"
+          if [[ $(command -v arm64ec-w64-mingw32-gcc) != "$PWD/toolchains/llvm-mingw/bin/arm64ec-w64-mingw32-gcc" ]]; then
+            echo "::error::arm64ec-w64-mingw32-gcc resolved to $(command -v arm64ec-w64-mingw32-gcc), expected llvm-mingw"
+            exit 1
+          fi
+          if [[ ! -x toolchains/wine/bin/winebuild ]]; then
+            echo "::error::toolchains/wine/bin/winebuild not found"
+            exit 1
+          fi
+          {
+            echo '### Toolchain'
+            echo '```'
+            xcodebuild -version
+            echo "macOS SDK $(xcrun -sdk macosx --show-sdk-version)"
+            xcrun -sdk macosx metal --version
+            arm64ec-w64-mingw32-gcc --version | head -1
+            echo "llvm-mingw $LLVM_MINGW_VERSION, LLVM $LLVM_VERSION (arm64, build $LLVM_BUILD, macOS $MACOSX_DEPLOYMENT_TARGET, no assertions), Wine $WINE_ARM64EC_VERSION"
+            echo "meson $(meson --version), ninja $(ninja --version)"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build ARM64X
+        run: |
+          export PATH="$PATH:$PWD/toolchains/llvm-mingw/bin"
+          # Relative toolchain paths: Meson rejects absolute include paths inside the source tree.
+          meson setup build --cross-file build-arm64ec.txt --buildtype release --strip \
+            --prefix "$PWD/install" \
+            -Denable_d3d12=true -Denable_nvapi=false -Denable_nvngx=false \
+            -Dnative_llvm_path=toolchains/llvm -Dwine_install_path=toolchains/wine
+          meson compile -C build
+
+      - name: Stage and verify
+        id: stage
+        run: |
+          export PATH="$PATH:$PWD/toolchains/llvm-mingw/bin"
+          meson install -C build --no-rebuild --quiet
+          rm -f install/*/*.dll.a
+
+          # Ad-hoc codesign winemetal.so and verify both signature and arm64 Mach-O slice.
+          codesign --force --sign - install/aarch64-unix/winemetal.so
+          codesign --verify --strict install/aarch64-unix/winemetal.so
+          file install/aarch64-unix/winemetal.so | tee /dev/stderr | grep -q 'arm64'
+          otool -L install/aarch64-unix/winemetal.so
+
+          # Verify every installed DLL carries ARM64X CHPE metadata.
+          python3 -I .github/check-arm64x.py install/aarch64-windows/*.dll
+
+          # Verify all 6 required ARM64X binaries exist as non-empty regular files.
+          for f in \
+            aarch64-windows/d3d12.dll \
+            aarch64-windows/d3d12core.dll \
+            aarch64-windows/d3d11.dll \
+            aarch64-windows/dxgi.dll \
+            aarch64-windows/winemetal.dll \
+            aarch64-unix/winemetal.so; do
+            if [[ ! -f "install/$f" || -L "install/$f" || ! -s "install/$f" ]]; then
+              echo "::error::missing or invalid required file: $f"
+              exit 1
+            fi
+          done
+
+          {
+            git -c diff.ignoreSubmodules=all describe --always --dirty
+            echo "commit: $COMMIT"
+            echo "airconv: $(sed -n 's/^#define AIRCONV_VERSION //p' src/airconv/airconv_public.h)"
+            echo "toolchain: $(xcodebuild -version | paste -sd ' ' -), macOS SDK $(xcrun -sdk macosx --show-sdk-version)," \
+              "$(xcrun -sdk macosx metal --version | sed -n 1p), LLVM $LLVM_VERSION without assertions," \
+              "llvm-mingw $LLVM_MINGW_VERSION ($(arm64ec-w64-mingw32-gcc --version | sed -n 1p)), Wine $WINE_ARM64EC_VERSION"
+            echo "built: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } >install/VERSION
+
+          # LGPL 2.1 source pointer and license notices.
+          {
+            echo "The source of these files, under the GNU Lesser General Public License 2.1 (LICENSE):"
+            echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY at commit $COMMIT, with its submodules"
+          } >install/SOURCE
+          cp LICENSE install/
+          cp -R docs/licenses install/licenses
+          cp toolchains/llvm/LICENSE-LLVM.txt install/LICENSE-LLVM.txt
+          echo "$LLVM_LICENSE_SHA256  install/LICENSE-LLVM.txt" | shasum -a 256 -c
+
+          if [[ -n $(find install -type l) ]]; then
+            echo "::error::unexpected symlink in staged tree"
+            find install -type l
+            exit 1
+          fi
+          if [[ -n $(find install -name '*.dll.a') ]]; then
+            echo "::error::unexpected import library in staged tree"
+            find install -name '*.dll.a'
+            exit 1
+          fi
+
+          cat install/VERSION
+          find install -type f | sort
+          echo "date=$(git log -1 --format=%cI)" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mullion-nw-staged-${{ env.COMMIT }}
+          path: install
+          retention-days: 1
+          if-no-files-found: error
+
+  package:
+    name: Package ARM64X
+    needs: [lint, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NAME: mullion-nw-${{ github.event.pull_request.head.sha || github.sha }}.tar.xz
+      SHA_NAME: mullion-nw-${{ github.event.pull_request.head.sha || github.sha }}.tar.xz.sha256
+      DATE: ${{ needs.build.outputs.date }}
+      # Single-threaded xz so the compressed output does not depend on runner cores.
+      XZ_OPT: -T1
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mullion-nw-staged-${{ env.COMMIT }}
+          path: dist
+
+      - name: Pack and verify archive
+        run: |
+          # Validate VERSION header and commit pin.
+          describe=$(sed -n 1p dist/VERSION)
+          [[ $describe =~ ^v[0-9][^[:space:]]*-[0-9]+-g([0-9a-f]{7,})$ ]]
+          [[ $COMMIT == "${BASH_REMATCH[1]}"* ]]
+          [[ $(sed -n 2p dist/VERSION) == "commit: $COMMIT" ]]
+          [[ $(sed -n 3p dist/VERSION) =~ ^airconv:[[:space:]][0-9]+$ ]]
+          [[ $(cut -d: -f1 dist/VERSION | sed -n '3,$p' | paste -sd ' ' -) == 'airconv toolchain built' ]]
+
+          # Re-verify required binaries and absence of symlinks or import libraries.
+          for f in \
+            aarch64-windows/d3d12.dll \
+            aarch64-windows/d3d12core.dll \
+            aarch64-windows/d3d11.dll \
+            aarch64-windows/dxgi.dll \
+            aarch64-windows/winemetal.dll \
+            aarch64-unix/winemetal.so; do
+            test -f "dist/$f" && test ! -L "dist/$f" && test -s "dist/$f"
+          done
+          test -z "$(find dist -type l)"
+          test -z "$(find dist -name '*.dll.a')"
+
+          # Artifact upload drops modes: normalize directories and .so to 755, rest to 644.
+          find dist -type d -exec chmod 755 {} +
+          find dist -type f -exec chmod 644 {} +
+          find dist -name '*.so' -exec chmod 755 {} +
+
+          (cd dist && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) >"$RUNNER_TEMP/files.sha256"
+
+          mkdir -p out
+          tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner --mtime="$DATE" -C dist -cJf "out/$NAME" \
+            aarch64-windows aarch64-unix licenses LICENSE LICENSE-LLVM.txt SOURCE VERSION
+          (cd out && sha256sum "$NAME" >"$SHA_NAME" && sha256sum -c "$SHA_NAME")
+
+          # Confirm the tarball contains only regular files and directories, and unpacks identically.
+          tar -tvJf "out/$NAME" | tee "$RUNNER_TEMP/tar-list.txt"
+          awk 'substr($0, 1, 1) !~ /^[-d]$/ { print "unsafe tar entry: " $0; bad = 1 } END { exit bad }' \
+            "$RUNNER_TEMP/tar-list.txt"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xJf "out/$NAME" -C "$RUNNER_TEMP/unpacked"
+          (cd "$RUNNER_TEMP/unpacked" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) | diff "$RUNNER_TEMP/files.sha256" -
+
+          cat "$RUNNER_TEMP/files.sha256"
+          {
+            echo '### Archive'
+            echo '```'
+            cat dist/VERSION
+            echo
+            cat "out/$SHA_NAME"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mullion-nw-${{ env.COMMIT }}
+          path: out
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [lint, build, package]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/nw-on-mac'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: nw-arm64x-publish
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE: nw-builds
+      NAME: mullion-nw-${{ github.sha }}.tar.xz
+      SHA_NAME: mullion-nw-${{ github.sha }}.tar.xz.sha256
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mullion-nw-${{ env.COMMIT }}
+          path: out
+
+      - name: Upload to pre-release ${{ env.RELEASE }}
+        run: |
+          (cd out && sha256sum -c "$SHA_NAME")
+
+          if ! gh release view "$RELEASE" >/dev/null 2>&1; then
+            gh release create "$RELEASE" --prerelease --latest=false --target "$COMMIT" \
+              --title "NW ARM64X builds of my Mullion fork" --notes-file - <<'EOF'
+          CI output for arm64 Wine (ARM64X), not a release of Mullion: my fork's ARM64X build
+          (Windows DLLs and arm64 winemetal.so), built and checked by .github/workflows/nw.yml
+          for each push to nw-on-mac. One archive and .sha256 per commit,
+          mullion-nw-<full sha>.tar.xz; the 30 newest builds stay.
+          EOF
+          fi
+
+          # Lightweight tag so git describe skips it; always prerelease and never draft.
+          [[ $(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE" -q .object.type) == commit ]]
+          [[ $(gh release view "$RELEASE" --json isPrerelease,isDraft -q '[.isPrerelease, .isDraft] | @tsv') == $'true\tfalse' ]]
+
+          existing=$(gh release view "$RELEASE" --json assets -q '.assets[].name')
+          uploaded_archive=0
+          if grep -qxF "$NAME" <<<"$existing"; then
+            echo "$NAME is already published and is never replaced"
+          else
+            gh release upload "$RELEASE" "out/$NAME"
+            uploaded_archive=1
+          fi
+          uploaded_sha=0
+          if grep -qxF "$SHA_NAME" <<<"$existing"; then
+            echo "$SHA_NAME is already published and is never replaced"
+          else
+            gh release upload "$RELEASE" "out/$SHA_NAME"
+            uploaded_sha=1
+          fi
+
+          # Keep the 30 newest archives and delete older archives with their matching .sha256 files.
+          id=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" -q .id)
+          assets_json=$(gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" | jq -s 'add // []')
+          while IFS=$'\t' read -r asset old; do
+            echo "deleting $old"
+            gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset"
+            sha_asset=$(jq -r --arg name "${old}.sha256" '.[] | select(.name == $name) | .id' <<<"$assets_json")
+            if [[ -n $sha_asset ]]; then
+              echo "deleting ${old}.sha256"
+              gh api -X DELETE "repos/$GH_REPO/releases/assets/$sha_asset"
+            fi
+          done < <(
+            jq -r '
+              [.[] | select(.name | test("^mullion-nw-[0-9a-f]{40}\\.tar\\.xz$"))]
+              | sort_by(.created_at) | reverse | .[30:][]
+              | [.id, .name] | @tsv
+            ' <<<"$assets_json"
+          )
+
+          release_json=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE")
+          read -r asset size digest < <(
+            jq -r --arg name "$NAME" '.assets[] | select(.name == $name) | [.id, .size, .digest] | @tsv' <<<"$release_json"
+          )
+          read -r sha_asset sha_size sha_digest < <(
+            jq -r --arg name "$SHA_NAME" '.assets[] | select(.name == $name) | [.id, .size, .digest] | @tsv' <<<"$release_json"
+          )
+          [[ -n $asset && -n $size && $digest == sha256:* ]]
+          [[ -n $sha_asset && -n $sha_size && $sha_digest == sha256:* ]]
+
+          url="https://github.com/$GH_REPO/releases/download/$RELEASE/$NAME"
+          sha_url="https://github.com/$GH_REPO/releases/download/$RELEASE/$SHA_NAME"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$NAME" "$url"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$SHA_NAME" "$sha_url"
+          (cd "$RUNNER_TEMP" && sha256sum -c "$SHA_NAME")
+          [[ $digest == "sha256:$(sha256sum "$RUNNER_TEMP/$NAME" | cut -d' ' -f1)" ]]
+          [[ $size == "$(stat -c %s "$RUNNER_TEMP/$NAME")" ]]
+          [[ $sha_digest == "sha256:$(sha256sum "$RUNNER_TEMP/$SHA_NAME" | cut -d' ' -f1)" ]]
+          [[ $sha_size == "$(stat -c %s "$RUNNER_TEMP/$SHA_NAME")" ]]
+          (( !uploaded_archive )) || cmp "$RUNNER_TEMP/$NAME" "out/$NAME"
+          (( !uploaded_sha )) || cmp "$RUNNER_TEMP/$SHA_NAME" "out/$SHA_NAME"
+
+          # Verify releases/latest never points at the pre-release (404 when no full release exists).
+          if ! latest=$(gh api "repos/$GH_REPO/releases/latest" -q .tag_name 2>"$RUNNER_TEMP/latest.txt"); then
+            grep -qF '(HTTP 404)' "$RUNNER_TEMP/latest.txt"
+            latest=none
+          fi
+          echo "releases/latest: $latest"
+          [[ $latest != "$RELEASE" ]]
+
+          {
+            echo '### Published'
+            echo '```'
+            echo "MULLION_URL=$url"
+            echo "MULLION_SHA256_URL=$sha_url"
+            echo "MULLION_API_URL=https://api.github.com/repos/$GH_REPO/releases/assets/$asset"
+            echo "MULLION_SIZE=$size"
+            echo "MULLION_SHA256=${digest#sha256:}"
+            echo "MULLION_COMMIT=$COMMIT"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
