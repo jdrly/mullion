@@ -2,6 +2,7 @@
 
 #include "mullion_archive_draw.hpp"
 #include "mullion_hitch.hpp"
+#include "mullion_late_fence.hpp"
 #include "mullion_stats.hpp"
 #include "thread.hpp"
 #include "util_env.hpp"
@@ -121,7 +122,10 @@ private:
 
   void
   Make() {
-    make_();
+    {
+      late_fence::CompilingScope compiling;
+      make_();
+    }
     // what it holds (the pipeline object it makes the Metal pipeline of) goes with it
     make_ = nullptr;
     {

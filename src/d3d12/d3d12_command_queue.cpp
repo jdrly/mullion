@@ -33,6 +33,7 @@
 #include "mullion_diag.hpp"
 #include "mullion_command_constants.hpp"
 #include "mullion_gpu_error.hpp"
+#include "mullion_late_fence.hpp"
 #include "util_switch.hpp"
 #include <atomic>
 #include <charconv>
@@ -61,6 +62,16 @@ static sw::Switch<bool> kGPUErrorDetail{"MULLION_GPU_ERROR_DETAIL", false, sw::e
 // (private ticket 54, docs/swtor/README.md)
 static sw::Switch<bool> kMetal4ReuseParts{"MULLION_METAL4_REUSE_PARTS", false, sw::exactlyOne};
 
+// jdrly/mullion: MULLION_LATE_FENCE_MS: log a MULLION-LATE-FENCE: line when a queue Signal takes longer than this many
+// ms to reach its fence value (default 150, 0 disables; docs/swtor/README.md). Read once
+static sw::Switch<unsigned> kLateFenceMs{"MULLION_LATE_FENCE_MS", late_fence::kDefaultMs, late_fence::ThresholdMs};
+
+static unsigned
+LateFenceMs() {
+  static const unsigned ms = kLateFenceMs();
+  return ms;
+}
+
 bool
 GPUErrorDetail() {
   // MULLION_D3D12_GPU_ERRORS and MULLION_TRACE_GPU=heavy imply it, as they make the bridge ask for the status
@@ -88,6 +99,7 @@ PassLabel(const char *kind, const EncoderData *pass) {
 // the process's, whatever Metal its queues use: MULLION-GPU-ERROR's limit of 30 lines in 10 s, the Presents so far
 // (frame=), and the user's and the computer's names the line leaves out (session::UserNames), read at its first line
 static gpu_error::Limiter gpu_error_limiter;
+static late_fence::Limiter late_fence_limiter;
 static std::atomic_uint64_t presents{0};
 
 uint64_t
@@ -320,6 +332,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   mullion::mutex held_mutex_;
   mullion::condition_variable held_changed_;
   std::deque<std::function<void()>> held_;
+  std::atomic<uint64_t> held_count_{0};
   bool holding_ = false, held_stop_ = false;
   // a Wait's fence has the queue's later command buffers until it is there: they are encoded ahead and committed
   // in order by the signal that brings it. one gate is closed at a time, and is open only once its buffers are
@@ -609,6 +622,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       held_thread_ = mullion::thread([this] { CommitHeld(); });
     holding_ = true;
     held_.emplace_back(std::forward<Work>(work));
+    held_count_.store(held_.size(), std::memory_order_relaxed);
     held_changed_.notify_all();
     return true;
   }
@@ -636,6 +650,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       work = {};
       lock.lock();
       held_.pop_front();
+      held_count_.store(held_.size(), std::memory_order_relaxed);
       Trace("held work done, ", held_.size(), " left");
       if (held_.empty()) {
         holding_ = false;
@@ -724,6 +739,36 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     report.text = text(error.text, sizeof(error.text));
     report.names = UserNames();
     Logger::err(gpu_error::Line(report));
+  }
+
+  // jdrly/mullion: MULLION-LATE-FENCE: (mullion_late_fence.hpp): a queue Signal whose fence took longer than
+  // MULLION_LATE_FENCE_MS ms to reach its value, on either Metal 3 or Metal 4
+  void
+  CheckLateFence(
+      unsigned threshold_ms, uint64_t signal_ns, uint64_t seq, uint64_t pending_at_expect,
+      const late_fence::CompileSnapshot &compile_at_signal
+  ) {
+    const uint64_t now_ns = hitch::SteadyNs();
+    const uint64_t wait_ms = late_fence::WaitMs(signal_ns, now_ns);
+    if (!late_fence::IsLate(wait_ms, threshold_ms))
+      return;
+    uint64_t suppressed = 0;
+    if (!late_fence_limiter.Allow(now_ns, wait_ms, suppressed))
+      return;
+    const uint64_t pending_now =
+        inflight_cmdbuf_count_.load(std::memory_order_relaxed) + held_count_.load(std::memory_order_relaxed);
+    SYSTEMTIME time;
+    GetLocalTime(&time);
+    late_fence::Event event;
+    event.at = {time.wHour, time.wMinute, time.wSecond, time.wMilliseconds};
+    event.wait_ms = wait_ms;
+    event.queue = late_fence::QueueKind(uint32_t(desc_.Type));
+    event.metal = Metal4 ? 4u : 3u;
+    event.seq = seq;
+    event.pending = std::max(pending_at_expect, pending_now);
+    event.compiling = late_fence::compiling.Overlapped(compile_at_signal);
+    event.suppressed = suppressed;
+    Logger::warn(late_fence::Line(event));
   }
 
   // the queue's number among its device's, from 1: MULLION-GPU-ERROR's queue=
@@ -2735,21 +2780,32 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   Signal(ID3D12Fence *pFence, UINT64 Value) {
+    const unsigned threshold_ms = LateFenceMs();
+    const uint64_t signal_ns = threshold_ms ? hitch::SteadyNs() : 0;
+    const auto compile_at_signal = threshold_ms ? late_fence::compiling.Snapshot() : late_fence::CompileSnapshot{};
     // from the CPU, once the work before has completed and what it left for the CPU is done
-    auto work = [this, fence = Com<MTLD3D12Fence, false>(static_cast<MTLD3D12Fence *>(pFence)), Value] {
+    auto work = [this, fence = Com<MTLD3D12Fence, false>(static_cast<MTLD3D12Fence *>(pFence)), Value, threshold_ms,
+                 signal_ns, compile_at_signal] {
       // after a submission another thread is in the middle of
       std::lock_guard<mullion::mutex> lock(mutex_commit_);
       if (ends_since_signal_)
         ends_between_signals_ = std::exchange(ends_since_signal_, 0);
+      const uint64_t seq = inflight_cmdbuf_seq_ - 1;
+      const uint64_t pending_at_expect =
+          threshold_ms ? inflight_cmdbuf_count_.load(std::memory_order_relaxed) +
+                             held_count_.load(std::memory_order_relaxed)
+                       : 0;
       // a GPU wait for a buffer behind a closed gate could outlast Metal's patience: the Signal is followed once the
       // buffer is committed
       if constexpr (Metal4)
         gate_->After([queue = this, device = device_, event = completion_event_, fence, Value,
-                      seq = inflight_cmdbuf_seq_ - 1] { Follow(queue, device, event, fence.ptr(), Value, seq); });
-      retired_.Expect(inflight_cmdbuf_seq_ - 1, [this, fence, Value] {
+                      seq] { Follow(queue, device, event, fence.ptr(), Value, seq); });
+      retired_.Expect(seq, [this, fence, Value, threshold_ms, signal_ns, seq, pending_at_expect, compile_at_signal] {
         Trace("fence ", fence.ptr(), " reaches ", Value);
         FLIGHT_HEAVY(Sync, "fence %p reaches %llu", fence.ptr(), Value);
         fence->Signaled(Value);
+        if (threshold_ms)
+          CheckLateFence(threshold_ms, signal_ns, seq, pending_at_expect, compile_at_signal);
       });
     };
     Trace("Signal of fence ", pFence, " to ", Value);

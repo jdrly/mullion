@@ -1,0 +1,10 @@
+# MULLION_LATE_FENCE_MS=0 no longer disables late-fence reporting
+--- a/src/mullion/mullion_late_fence.hpp
++++ b/src/mullion/mullion_late_fence.hpp
+@@ -60,5 +60,5 @@
+ // whether a fence wait exceeds the configured threshold (0 disables)
+ inline bool
+ IsLate(uint64_t wait_ms, unsigned threshold_ms) {
+-  return threshold_ms != 0 && wait_ms > threshold_ms;
++  return wait_ms > threshold_ms;
+ }

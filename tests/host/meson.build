@@ -128,6 +128,9 @@ test('host_window_lines', executable('host_window_lines', 'window_lines.cpp', ov
 # a command allocator's Reset with lists in flight: its MULLION-RESET-IN-FLIGHT line and its RESETINFLIGHT section
 test('host_reset_in_flight', executable('host_reset_in_flight', 'reset_in_flight.cpp',
                                         override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# jdrly/mullion: MULLION_LATE_FENCE_MS and the MULLION-LATE-FENCE: line (src/mullion/mullion_late_fence.hpp)
+test('host_late_fence', executable('host_late_fence', 'late_fence.cpp',
+                                   override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # jdrly/mullion: ARCHIVEDRAW, the pipelines made at their first draw from the archive (private ticket 58)
 test('host_archive_draw', executable('host_archive_draw', 'archive_draw.cpp',
                                      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
