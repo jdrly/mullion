@@ -521,6 +521,9 @@ public:
   // with D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, a directly indexed sampler heap), later than a draw can
   // check what the device's samplers need (MTLD3D12PipelineState::left_out)
   bool LateSamplers = false;
+  // whether any descriptor table (or direct CBV/SRV/UAV heap indexing) can read CBVs or SRVs from a descriptor heap
+  bool HasCBVDescriptorTable = false;
+  bool HasSRVDescriptorTable = false;
   // the root argument holding the lock table of 64-bit atomics (MTLD3D12Device::GetAtomicLocks), in every one
   uint32_t AtomicLocksQword;
   // the most any root signature uploads: a qword per parameter (a DWORD of root cost at least), then the two heaps and

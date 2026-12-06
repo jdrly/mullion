@@ -17,6 +17,7 @@ static const char hlsl[] = R"hlsl(
 cbuffer Parameters : register(b0) { uint value; uint work; uint mask; };
 RWStructuredBuffer<uint> written : register(u0);
 RWStructuredBuffer<uint> read : register(u1);
+StructuredBuffer<uint> source : register(t0);
 float4 vs(uint id : SV_VertexID) : SV_Position {
   return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1);
 }
@@ -31,14 +32,27 @@ uint ps(float4 position : SV_Position) : SV_Target {
 uint write(float4 position : SV_Position) : SV_Target {
   return written[uint(position.y) * SIZE + uint(position.x)] = slow(uint(position.x) ^ uint(position.y));
 }
+uint read_srv(float4 position : SV_Position) : SV_Target {
+  uint idx = uint(position.y) * SIZE + uint(position.x);
+  uint v = slow(idx) - value;
+  return source[idx] + 1 + (v & mask);
+}
 [numthreads(GROUP, 1, 1)] void copy(uint3 tid : SV_DispatchThreadID) {
   read[tid.x] = written[tid.x] + 1;
 }
+[numthreads(GROUP, 1, 1)] void fill(uint3 tid : SV_DispatchThreadID) {
+  written[tid.x] = slow(tid.x);
+}
 )hlsl";
 
-enum Case { Draw, BarrierBefore, BarrierAfter, Calls, Cases };
-static const char *names[] = {"a draw in the next list", "a barrier ending the list", "a barrier beginning the next list",
-                              "the next call, without a barrier"};
+enum Case { Draw, BarrierBefore, BarrierAfter, Calls, CallsDispatchThenDraw, CallsReadThenWrite, MidPassUpload, Cases };
+static const char *names[] = {"a draw in the next list",
+                              "a barrier ending the list",
+                              "a barrier beginning the next list",
+                              "the next call, without a barrier",
+                              "a dispatch then draw followed by a call reading the dispatch's buffer",
+                              "a draw reading a buffer followed by a call writing it through a UAV",
+                              "mid-pass buffer uploads (safe hoist and conflicting write-after-read)"};
 
 int
 main(int argc, char **argv) {
@@ -47,22 +61,29 @@ main(int argc, char **argv) {
     return 77;
   const std::vector<std::string> defines = {"GROUP=" + std::to_string(group), "SIZE=" + std::to_string(size)};
   auto vs = compiler.compile(hlsl, "vs", "vs", defines), ps = compiler.compile(hlsl, "ps", "ps", defines),
-       write = compiler.compile(hlsl, "write", "ps", defines), copy = compiler.compile(hlsl, "copy", "cs", defines);
-  if (!expect(!vs.empty() && !ps.empty() && !write.empty() && !copy.empty(), "HLSL did not compile"))
+       write = compiler.compile(hlsl, "write", "ps", defines), read_srv = compiler.compile(hlsl, "read_srv", "ps", defines),
+       copy = compiler.compile(hlsl, "copy", "cs", defines), fill = compiler.compile(hlsl, "fill", "cs", defines);
+  if (!expect(!vs.empty() && !ps.empty() && !write.empty() && !read_srv.empty() && !copy.empty() && !fill.empty(),
+              "HLSL did not compile"))
     return verdict();
 
   ComPtr<ID3D12Device> device;
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
-  D3D12_ROOT_PARAMETER parameters[3] = {
-      {D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS}, {D3D12_ROOT_PARAMETER_TYPE_UAV}, {D3D12_ROOT_PARAMETER_TYPE_UAV}
+  D3D12_ROOT_PARAMETER parameters[4] = {
+      {D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS},
+      {D3D12_ROOT_PARAMETER_TYPE_UAV},
+      {D3D12_ROOT_PARAMETER_TYPE_UAV},
+      {D3D12_ROOT_PARAMETER_TYPE_SRV},
   };
   parameters[0].Constants.Num32BitValues = 3;
   parameters[2].Descriptor.ShaderRegister = 1;
   auto roots = root_signature(device.Get(), {UINT(std::size(parameters)), parameters});
   CHECK(roots ? S_OK : E_FAIL);
-  ComPtr<ID3D12PipelineState> writing, copying, drawing;
+  ComPtr<ID3D12PipelineState> writing, writing_masked, reading, copying, filling, drawing;
   D3D12_COMPUTE_PIPELINE_STATE_DESC compute_desc{roots.Get(), bytecode(copy)};
   CHECK(device->CreateComputePipelineState(&compute_desc, IID_PPV_ARGS(&copying)));
+  compute_desc.CS = bytecode(fill);
+  CHECK(device->CreateComputePipelineState(&compute_desc, IID_PPV_ARGS(&filling)));
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{roots.Get(), bytecode(vs), bytecode(ps)};
   desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
   desc.SampleMask = ~0u;
@@ -72,8 +93,12 @@ main(int argc, char **argv) {
   desc.RTVFormats[0] = DXGI_FORMAT_R32_UINT;
   desc.SampleDesc = {1, 0};
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&drawing)));
+  desc.PS = bytecode(read_srv);
+  CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&reading)));
   desc.PS = bytecode(write);
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&writing)));
+  desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0;
+  CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&writing_masked)));
 
   ComPtr<ID3D12CommandQueue> queue;
   D3D12_COMMAND_QUEUE_DESC queue_desc{D3D12_COMMAND_LIST_TYPE_DIRECT};
@@ -175,12 +200,18 @@ main(int argc, char **argv) {
   device->CreateRenderTargetView(color.Get(), nullptr, rtv);
   const UINT elements = size * size;
   const UINT64 bytes = UINT64(elements) * sizeof(UINT);
-  ComPtr<ID3D12Resource> written, read;
+  ComPtr<ID3D12Resource> written, read, shared_buf;
   for (auto uav : {std::ref(written), std::ref(read)}) {
     uav.get() = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     CHECK(uav.get() ? S_OK : E_FAIL);
   }
+  shared_buf = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COMMON,
+                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  auto upload_src = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, bytes * 2, D3D12_RESOURCE_STATE_GENERIC_READ);
+  auto upload_dst = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COMMON);
+  auto fresh_dst = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COMMON);
+  CHECK(shared_buf && upload_src && upload_dst && fresh_dst ? S_OK : E_FAIL);
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
   UINT64 image_bytes;
   device->GetCopyableFootprints(&color_desc, 0, 1, 0, &footprint, nullptr, nullptr, &image_bytes);
@@ -194,16 +225,25 @@ main(int argc, char **argv) {
     else
       list->SetComputeRoot32BitConstants(0, UINT(std::size(values)), values, 0);
   };
-  auto draw = [&](ID3D12GraphicsCommandList *list, ID3D12PipelineState *pipeline, UINT value, UINT iterations) {
+  auto draw = [&](ID3D12GraphicsCommandList *list, ID3D12PipelineState *pipeline, UINT value, UINT iterations,
+                  ID3D12Resource *uav_buf = nullptr, ID3D12Resource *srv_buf = nullptr,
+                  D3D12_RECT scissor = {0, 0, LONG(size), LONG(size)}) {
     list->SetPipelineState(pipeline);
-    list->SetGraphicsRootUnorderedAccessView(1, written->GetGPUVirtualAddress());
+    list->SetGraphicsRootUnorderedAccessView(1, (uav_buf ? uav_buf : written.Get())->GetGPUVirtualAddress());
+    if (srv_buf)
+      list->SetGraphicsRootShaderResourceView(3, srv_buf->GetGPUVirtualAddress());
     list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     D3D12_VIEWPORT viewport{0, 0, float(size), float(size), 0, 1};
-    D3D12_RECT scissor{0, 0, LONG(size), LONG(size)};
     list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &scissor);
     constants(list, true, value, iterations);
     list->DrawInstanced(3, 1, 0, 0);
+  };
+  auto fill_buffer = [&](ID3D12GraphicsCommandList *list, ID3D12Resource *dst, UINT value, UINT iterations) {
+    list->SetPipelineState(filling.Get());
+    list->SetComputeRootUnorderedAccessView(1, dst->GetGPUVirtualAddress());
+    constants(list, false, value, iterations);
+    list->Dispatch(elements / group, 1, 1);
   };
   auto copy_written = [&](ID3D12GraphicsCommandList *list) {
     list->SetPipelineState(copying.Get());
@@ -217,6 +257,27 @@ main(int argc, char **argv) {
     for (UINT r = 0; r < repeats; r++) {
       // a value of each repeat's own, which what an earlier one left cannot match
       const UINT value = 16 * (c * repeats + r) + 16;
+      if (c == CallsDispatchThenDraw || c == CallsReadThenWrite) {
+        CHECK(begin(2));
+        auto setup = lists[2].Get();
+        fill_buffer(setup, shared_buf.Get(), c == CallsReadThenWrite ? value : 0, 0);
+        const float zero[4] = {};
+        setup->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        CHECK(submit(device.Get(), queue.Get(), setup));
+      } else if (c == MidPassUpload) {
+        UINT *mapped_up;
+        CHECK(upload_src->Map(0, nullptr, (void **)&mapped_up));
+        std::fill_n(mapped_up, elements, value);
+        std::fill_n(mapped_up + elements, elements, value + 7);
+        upload_src->Unmap(0, nullptr);
+        CHECK(begin(2));
+        auto setup = lists[2].Get();
+        setup->CopyBufferRegion(upload_dst.Get(), 0, upload_src.Get(), 0, bytes);
+        transition(setup, upload_dst.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        const float zero[4] = {};
+        setup->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        CHECK(submit(device.Get(), queue.Get(), setup));
+      }
       CHECK(begin(0));
       CHECK(begin(1));
       auto first = lists[0].Get(), second = lists[1].Get();
@@ -226,6 +287,31 @@ main(int argc, char **argv) {
         first->ClearRenderTargetView(rtv, zero, 0, nullptr);
         draw(first, drawing.Get(), slow, work);
         draw(second, drawing.Get(), quick, 0);
+      } else if (c == CallsDispatchThenDraw) {
+        // call 1 dispatches to shared_buf then draws to color with no barrier (independent render pass); call 2 draws
+        // to color reading shared_buf, which must wait for call 1's dispatch
+        fill_buffer(first, shared_buf.Get(), value, work);
+        draw(first, drawing.Get(), slow, 0);
+        draw(second, reading.Get(), 0, 0, nullptr, shared_buf.Get());
+      } else if (c == CallsReadThenWrite) {
+        // call 1 slowly reads shared_buf; call 2 writes shared_buf through a UAV on the same target (masked off), so
+        // call 2 must wait for call 1's reads instead of joining its render encoder
+        draw(first, reading.Get(), 0, work, nullptr, shared_buf.Get());
+        draw(second, writing_masked.Get(), value + 7, 0, shared_buf.Get());
+      } else if (c == MidPassUpload) {
+        // draw 1 slowly reads upload_dst on the left half; fresh_dst is an un-barriered safe mid-pass upload, while
+        // upload_dst is overwritten mid-pass and must not hoist ahead of draw 1
+        draw(first, reading.Get(), 0, work, nullptr, upload_dst.Get(), {0, 0, LONG(size / 2), LONG(size)});
+        first->CopyBufferRegion(fresh_dst.Get(), 0, upload_src.Get(), bytes, bytes);
+        transition(first, fresh_dst.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        transition(first, upload_dst.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(upload_dst.Get(), 0, upload_src.Get(), bytes, bytes);
+        transition(first, upload_dst.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        draw(first, reading.Get(), 0, 0, nullptr, upload_dst.Get(), {LONG(size / 2), 0, LONG(size), LONG(size / 2)});
+        draw(first, reading.Get(), 0, 0, nullptr, fresh_dst.Get(),
+             {LONG(size / 2), LONG(size / 2), LONG(size), LONG(size)});
+        transition(first, upload_dst.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        transition(first, fresh_dst.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
       } else {
         // a dispatch ignores the pixel waits of the draws before it: only an ordered pass waits for their pixels' UAV
         // writes. the barrier ends the draws' pass
@@ -240,16 +326,19 @@ main(int argc, char **argv) {
       CHECK(second->Close());
       ID3D12CommandList *ran[] = {first, second};
       // the calls follow each other, the queue's thread given the second before the GPU ends the first
-      if (c == Calls) {
+      if (c == Calls || c == CallsDispatchThenDraw || c == CallsReadThenWrite) {
         queue->ExecuteCommandLists(1, ran);
         CHECK(run(1, ran + 1));
+      } else if (c == MidPassUpload) {
+        CHECK(run(1, ran));
       } else {
         CHECK(run(2, ran));
       }
       CHECK(forget(readback.Get()));
       CHECK(begin(2));
       auto back = lists[2].Get();
-      if (c == Draw) {
+      const bool reads_color = c == Draw || c == CallsDispatchThenDraw || c == CallsReadThenWrite || c == MidPassUpload;
+      if (reads_color) {
         transition(back, color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION src{color.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
         D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
@@ -264,16 +353,17 @@ main(int argc, char **argv) {
       CHECK(submit(device.Get(), queue.Get(), back));
       BYTE *mapped;
       CHECK(readback->Map(0, nullptr, (void **)&mapped));
-      UINT wrong = 0, got_first = 0, want = c == Draw ? quick : value + 1;
+      UINT wrong = 0, got_first = 0, want_first = 0;
       for (UINT e = 0; e < elements; e++) {
         UINT got;
-        auto offset = c == Draw ? (e / size) * footprint.Footprint.RowPitch + (e % size) * sizeof(UINT) : e * sizeof(UINT);
+        UINT want = c == Draw ? quick : (c == MidPassUpload && (e % size) >= size / 2 ? value + 8 : value + 1);
+        auto offset = reads_color ? (e / size) * footprint.Footprint.RowPitch + (e % size) * sizeof(UINT) : e * sizeof(UINT);
         memcpy(&got, mapped + offset, sizeof(UINT));
         if (got != want && !wrong++)
-          got_first = got;
+          got_first = got, want_first = want;
       }
       readback->Unmap(0, nullptr);
-      expect(!wrong, "repeat %u: %u of %u wrong, the first %u, want %u", r, wrong, elements, got_first, want);
+      expect(!wrong, "repeat %u: %u of %u wrong, the first %u, want %u", r, wrong, elements, got_first, want_first);
     }
   }
   return verdict();

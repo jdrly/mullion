@@ -635,6 +635,10 @@ public:
       case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
         for (unsigned j = 0; free && j < parameter.DescriptorTable.NumDescriptorRanges; j++) {
           auto &range = parameter.DescriptorTable.pDescriptorRanges[j];
+          if (range.NumDescriptors) {
+            HasCBVDescriptorTable |= range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+            HasSRVDescriptorTable |= range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+          }
           free = !range.NumDescriptors || bind(range.RangeType, range.RegisterSpace, range.BaseShaderRegister,
                                                range.NumDescriptors, parameter.ShaderVisibility);
         }
@@ -699,8 +703,11 @@ public:
     slot_constants_ = std::move(slots.constants);
     auto total_qwords = slots.qwords;
     /* after the parameters, in the order the shader compiler declares them (dxbc_binding_rootsig.cpp) */
-    if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)
+    if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) {
       ResourceHeapQword = total_qwords++;
+      HasCBVDescriptorTable = true;
+      HasSRVDescriptorTable = true;
+    }
     if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) {
       SamplerHeapQword = total_qwords++;
       LateSamplers = true;
