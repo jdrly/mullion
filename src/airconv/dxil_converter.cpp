@@ -660,9 +660,9 @@ retarget(Value *from, Value *to) {
               retarget(bitcast, ir.CreateBitCast(to, pointee->getPointerTo(to->getType()->getPointerAddressSpace()))))
         return err;
     } else if (auto load = dyn_cast<LoadInst>(inst)) {
-      load->replaceAllUsesWith(ir.CreateAlignedLoad(load->getType(), to, load->getAlign()));
+      load->replaceAllUsesWith(ir.CreateAlignedLoad(load->getType(), to, load->getAlign(), load->isVolatile()));
     } else if (auto store = dyn_cast<StoreInst>(inst); store && store->getPointerOperand() == from) {
-      ir.CreateAlignedStore(store->getValueOperand(), to, store->getAlign());
+      ir.CreateAlignedStore(store->getValueOperand(), to, store->getAlign(), store->isVolatile());
     } else if (auto transfer = dyn_cast<MemTransferInst>(inst)) {
       // DXC copies a static array into a local one this way
       auto dst = transfer->getRawDest() == from ? to : transfer->getRawDest();
@@ -5270,6 +5270,58 @@ convert_dxil(
     }
     I->replaceAllUsesWith(ret);
     I->eraseFromParent();
+  }
+  // groupshared (address space 3) accesses match DXBC: volatile loads and stores, air.atomic.local.* for 32-bit RMW
+  // atomics, and monotonic strong cmpxchg (dxbc_converter_base.cpp, AIRBuilder::CreateAtomicRMW)
+  constexpr unsigned threadgroup_space = (unsigned)air::AddressSpace::threadgroup;
+  SmallVector<AtomicRMWInst *> local_rmws;
+  for (auto &BB : *ctx.function)
+    for (auto &I : BB) {
+      if (auto load = dyn_cast<LoadInst>(&I); load && load->getPointerAddressSpace() == threadgroup_space) {
+        load->setVolatile(true);
+      } else if (auto store = dyn_cast<StoreInst>(&I); store && store->getPointerAddressSpace() == threadgroup_space) {
+        store->setVolatile(true);
+      } else if (auto transfer = dyn_cast<MemTransferInst>(&I);
+                 transfer && (transfer->getDestAddressSpace() == threadgroup_space ||
+                              transfer->getSourceAddressSpace() == threadgroup_space)) {
+        transfer->setVolatile(ir.getTrue());
+      } else if (auto set = dyn_cast<MemSetInst>(&I); set && set->getDestAddressSpace() == threadgroup_space) {
+        set->setVolatile(ir.getTrue());
+      } else if (auto rmw = dyn_cast<AtomicRMWInst>(&I);
+                 rmw && rmw->getPointerAddressSpace() == threadgroup_space && rmw->getType()->isIntegerTy(32)) {
+        local_rmws.push_back(rmw);
+      } else if (auto cx = dyn_cast<AtomicCmpXchgInst>(&I);
+                 cx && cx->getPointerAddressSpace() == threadgroup_space &&
+                 cx->getCompareOperand()->getType()->isIntegerTy(32)) {
+        cx->setSuccessOrdering(AtomicOrdering::Monotonic);
+        cx->setFailureOrdering(AtomicOrdering::Monotonic);
+        cx->setSyncScopeID(SyncScope::System);
+      }
+    }
+  for (auto rmw : local_rmws) {
+    switch (rmw->getOperation()) {
+    case AtomicRMWInst::Add:
+    case AtomicRMWInst::Sub:
+    case AtomicRMWInst::And:
+    case AtomicRMWInst::Or:
+    case AtomicRMWInst::Xor:
+    case AtomicRMWInst::Max:
+    case AtomicRMWInst::Min:
+    case AtomicRMWInst::UMax:
+    case AtomicRMWInst::UMin:
+    case AtomicRMWInst::Xchg:
+      break;
+    default:
+      return make_error<UnsupportedFeature>(
+          std::format("32-bit groupshared atomic {}", AtomicRMWInst::getOperationName(rmw->getOperation()).str())
+      );
+    }
+    ir.SetInsertPoint(rmw);
+    auto lowered = air.CreateAtomicRMW(rmw->getOperation(), rmw->getPointerOperand(), rmw->getValOperand());
+    if (!lowered)
+      return make_error<UnsupportedFeature>("32-bit groupshared atomic could not be lowered");
+    rmw->replaceAllUsesWith(lowered);
+    rmw->eraseFromParent();
   }
   for (auto &[value, _] : handles)
     cast<llvm::Instruction>(value)->eraseFromParent();
