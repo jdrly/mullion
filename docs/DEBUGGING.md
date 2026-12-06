@@ -222,7 +222,10 @@ deadlock. `MULLION_D3D12_GPU_ERRORS=1` asks Metal for each encoder's execution s
 name ([`winemetal_unix.c`](../src/winemetal/unix/winemetal_unix.c)), and `MULLION_TRACE_ENCODERS=1` logs each D3D11
 render pass at `info` ([`mullion_diag.hpp`](../src/mullion/mullion_diag.hpp)). `MULLION_D3D12_ISOLATE=1`, with
 `MULLION_LOG_LEVEL=trace`, waits after each pass, which can locate a failing pass but also changes scheduling, and
-can hide the synchronization fault being sought.
+can hide the synchronization fault being sought. `MULLION_D3D12_BATCH_SUBMIT=0` turns off direct-queue batching
+(on by default unless `MULLION_D3D12_ISOLATE` is set), reverting to one Metal command buffer per
+`ExecuteCommandLists` call instead of merging consecutive submissions until `Present`, a fence wait or poll, a shared
+fence signal, tile mappings, or a safety cap (`MULLION_D3D12_BATCH_MAX_MS`, default 8 ms, sets the maximum batch age).
 
 **The flight recorder** is always on ([`winemetal_thunks.c`](../src/winemetal/winemetal_thunks.c)). Each thread keeps
 its last records in memory: D3D12 submissions, command buffers with their Metal identities and completion status,

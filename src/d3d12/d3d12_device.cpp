@@ -209,9 +209,11 @@ public:
   SignalEventAtFence(ID3D12Fence *pFence, UINT64 FenceValue, WMT::SharedEvent Event, UINT64 Value) final {
     if (!pFence || !Owns(pFence))
       return E_INVALIDARG;
-    static_cast<MTLD3D12Fence *>(pFence)->completion->Expect(FenceValue, [event = WMT::Reference<WMT::SharedEvent>(Event), Value]() mutable {
-      event.signalValue(Value);
-    });
+    auto *fence = static_cast<MTLD3D12Fence *>(pFence);
+    if (!fence->completion->Expect(FenceValue, [event = WMT::Reference<WMT::SharedEvent>(Event), Value]() mutable {
+          event.signalValue(Value);
+        }))
+      fence->FlushIfPending(device_);
     return S_OK;
   }
 
@@ -2266,11 +2268,19 @@ public:
     };
     // each fence counts down as it has its value. the count is one when any of them is enough
     auto left = std::make_shared<std::atomic<UINT>>(Flags & D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY ? 1 : FenceCount);
-    for (UINT i = 0; i < FenceCount; i++)
-      static_cast<MTLD3D12Fence *>(pFences[i])->completion->Expect(pValues[i], [=] {
-        if (left->fetch_sub(1) == 1)
-          done();
-      });
+    bool needs_flush = false;
+    for (UINT i = 0; i < FenceCount; i++) {
+      auto *fence = static_cast<MTLD3D12Fence *>(pFences[i]);
+      if (!fence->completion->Expect(pValues[i], [=] {
+            if (left->fetch_sub(1) == 1)
+              done();
+          })) {
+        if (fence->pending_signals.load(std::memory_order_seq_cst) > 0)
+          needs_flush = true;
+      }
+    }
+    if (needs_flush && !set->load(std::memory_order_acquire))
+      FlushBatchedCommandQueues(this);
     if (!hEvent)
       set->wait(false);
     return S_OK;

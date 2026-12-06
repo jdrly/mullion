@@ -175,6 +175,11 @@ public:
     return S_OK;
   }
 
+  bool
+  IsShared() const override {
+    return bool(completion_->event);
+  }
+
   void
   Signaled(uint64_t Value) override {
     completion_->Reach(Value);
@@ -222,8 +227,12 @@ public:
   UINT64 STDMETHODCALLTYPE
   GetCompletedValue() {
     // "if the device has been removed, the return value will be UINT64_MAX" (ID3D12Fence::GetCompletedValue)
+    if (FAILED(device_->RemovedReason()))
+      return UINT64_MAX;
+    if (pending_signals.load(std::memory_order_acquire) > 0)
+      FlushBatchedCommandQueues(device_);
     auto &event = completion_->event;
-    return FAILED(device_->RemovedReason()) ? UINT64_MAX : event ? event.signaledValue() : completion->value.load();
+    return event ? event.signaledValue() : completion->value.load();
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -240,12 +249,17 @@ public:
       auto object = EventObject(Event);
       if (!object)
         return FAIL(E_INVALIDARG);
-      completion->Expect(Value, [object, waited] {
-        waited();
-        SetEvent(object.get());
-      });
+      if (!completion->Expect(Value, [object, waited] {
+            waited();
+            SetEvent(object.get());
+          }))
+        FlushIfPending(device_);
     } else {
-      completion->Expect(Value)->wait(false);
+      auto flag = completion->Expect(Value);
+      if (!flag->load(std::memory_order_acquire)) {
+        FlushIfPending(device_);
+        flag->wait(false);
+      }
       waited();
     }
     return S_OK;

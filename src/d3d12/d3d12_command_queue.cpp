@@ -285,14 +285,51 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // a Signal and a timestamp resolve wait here for a command buffer the completion thread is done with
   Reached retired_{};
 
+  // MULLION_D3D12_BATCH_SUBMIT (on unless 0, always off under MULLION_D3D12_ISOLATE): merges consecutive
+  // ExecuteCommandLists submissions on a direct queue into one open Metal command buffer until Present, Wait,
+  // a waited/polled Signal, tile mappings, or a safety cap
+  static bool
+  BatchSubmitEnabled() {
+    static const bool enabled =
+        env::getEnvVar("MULLION_D3D12_BATCH_SUBMIT") != "0" && env::getEnvVar("MULLION_D3D12_ISOLATE").empty();
+    return enabled;
+  }
+  bool
+  BatchSubmit() const {
+    return desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT && BatchSubmitEnabled();
+  }
+  static constexpr uint32_t kBatchMaxLists = 32;
+  static constexpr uint64_t kBatchMaxCommands = 8192;
+  static constexpr auto kBatchIdleTimeout = std::chrono::milliseconds(2);
+  static std::chrono::milliseconds
+  BatchMaxAge() {
+    static const auto age = [] {
+      auto set = env::getEnvVar("MULLION_D3D12_BATCH_MAX_MS");
+      uint32_t ms = 8;
+      if (std::from_chars(set.data(), set.data() + set.size(), ms).ec == std::errc{})
+        ms = std::clamp(ms, 1u, 100u);
+      return std::chrono::milliseconds(ms);
+    }();
+    return age;
+  }
+
   // Metal fails a command buffer that waits for an event for more than a few seconds, and ignores the queue's
   // later ones, so no command buffer waits for a signal that is not committed: the CPU does. after Wait for a value
   // the fence has yet to reach, the work the application gives the queue is held, and a thread commits it in order
   // once the fence is there, or once a Signal to it is committed, behind a wait of the GPU's (MTLD3D12Fence::Opener)
+  struct HeldWork {
+    uint64_t seq = 0;
+    std::function<void()> run;
+    // held until `run` executes or the queue tears down behind a closed gate, so fence->pending_signals never leaks
+    Com<MTLD3D12Fence, false> pending_fence;
+  };
   mullion::mutex held_mutex_;
   mullion::condition_variable held_changed_;
-  std::deque<std::function<void()>> held_;
+  std::deque<HeldWork> held_;
   bool holding_ = false, held_stop_ = false;
+  bool batch_open_ = false, flush_requested_ = false;
+  uint64_t held_enqueued_ = 0, held_done_ = 0, flush_through_ = 0;
+  std::chrono::steady_clock::time_point batch_deadline_{};
   // a Wait's fence has the queue's later command buffers until it is there: they are encoded ahead and committed
   // in order by the signal that brings it. one gate is closed at a time, and is open only once its buffers are
   // committed, so the order is the queue's. a queue that ends behind its Wait cancels: its buffers never run
@@ -573,14 +610,14 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // true when the queue holds its work back: `work` is then done after what it holds, and `begin` starts holding
   template <typename Work>
   bool
-  Hold(Work &&work, bool begin = false) {
+  Hold(Work &&work, bool begin = false, Com<MTLD3D12Fence, false> pending_fence = {}) {
     std::unique_lock<mullion::mutex> lock(held_mutex_);
-    if (!holding_ && !begin && !gate_->closed)
+    if (!holding_ && !batch_open_ && !begin && !gate_->closed)
       return false;
     if (!held_thread_.joinable())
       held_thread_ = mullion::thread([this] { CommitHeld(); });
     holding_ = true;
-    held_.emplace_back(std::forward<Work>(work));
+    held_.push_back({++held_enqueued_, std::forward<Work>(work), std::move(pending_fence)});
     held_changed_.notify_all();
     return true;
   }
@@ -592,8 +629,31 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   }
 
   bool
+  Queued() {
+    std::unique_lock<mullion::mutex> lock(held_mutex_);
+    return holding_ || batch_open_ || gate_->closed;
+  }
+
+  bool
   HoldsWork() final {
     return Holding();
+  }
+
+  void
+  RequestFlushLocked() {
+    if (batch_open_ || !held_.empty()) {
+      flush_through_ = held_enqueued_;
+      flush_requested_ = true;
+      held_changed_.notify_all();
+    }
+  }
+
+  void
+  RequestFlush() {
+    if (!BatchSubmit())
+      return;
+    std::lock_guard<mullion::mutex> lock(held_mutex_);
+    RequestFlushLocked();
   }
 
   void
@@ -602,21 +662,84 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     held_thread_id_ = GetCurrentThreadId();
     std::unique_lock<mullion::mutex> lock(held_mutex_);
     for (;;) {
-      held_changed_.wait(lock, [&] { return held_stop_ || !held_.empty(); });
-      if (held_stop_)
+      if (held_.empty()) {
+        if (batch_open_) {
+          auto now = std::chrono::steady_clock::now();
+          bool should_flush =
+              held_stop_ || (flush_requested_ && held_done_ >= flush_through_) || now >= batch_deadline_;
+          if (!should_flush) {
+            auto until = std::min(now + kBatchIdleTimeout, batch_deadline_);
+            auto pred = [&] {
+              return held_stop_ || !held_.empty() || (flush_requested_ && held_done_ >= flush_through_) || !batch_open_;
+            };
+            while (!pred()) {
+              auto cur = std::chrono::steady_clock::now();
+              if (cur >= until)
+                break;
+              // wait_for with a positive duration avoids mullion::condition_variable::wait_until's inverted subtraction
+              held_changed_.wait_for(lock, std::chrono::ceil<std::chrono::milliseconds>(until - cur));
+            }
+            if (!held_.empty())
+              continue;
+            if (!batch_open_) {
+              if (flush_requested_ && held_done_ >= flush_through_)
+                flush_requested_ = false;
+              continue;
+            }
+            should_flush = true;
+          }
+          if (should_flush) {
+            uint64_t flushed_target = held_done_;
+            lock.unlock();
+            FlushBatch();
+            lock.lock();
+            if (flush_requested_ && flush_through_ <= flushed_target)
+              flush_requested_ = false;
+            if (held_stop_)
+              return;
+            continue;
+          }
+        }
+        if (held_stop_)
+          return;
+        held_changed_.wait(lock, [&] { return held_stop_ || !held_.empty() || batch_open_; });
+        if (held_stop_ && !batch_open_)
+          return;
+        continue;
+      }
+      if (held_stop_) {
+        if (batch_open_) {
+          lock.unlock();
+          FlushBatch();
+          lock.lock();
+        }
         return;
+      }
       // the deque is the lock's: the work is taken out of it before it runs, and its place stays until it is done
-      auto work = std::move(held_.front());
+      auto seq = held_.front().seq;
+      auto work = std::move(held_.front().run);
+      held_.front().pending_fence = nullptr;
       lock.unlock();
       Trace("held work starts");
       work();
       work = {};
       lock.lock();
       held_.pop_front();
+      held_done_ = seq;
       Trace("held work done, ", held_.size(), " left");
       if (held_.empty()) {
         holding_ = false;
         held_changed_.notify_all();
+      }
+      if (flush_requested_ && held_done_ >= flush_through_) {
+        uint64_t flushed_target = held_done_;
+        if (batch_open_) {
+          lock.unlock();
+          FlushBatch();
+          lock.lock();
+        }
+        if (flush_requested_ && flush_through_ <= flushed_target)
+          flush_requested_ = false;
       }
     }
   }
@@ -684,6 +807,16 @@ public:
   }
 
   static void
+  FlushAll(MTLD3D12Device *device) {
+    if (!BatchSubmitEnabled())
+      return;
+    std::lock_guard<mullion::mutex> lock(queues_mutex_);
+    for (auto queue : queues_)
+      if (queue->device_ == device)
+        queue->RequestFlush();
+  }
+
+  static void
   OutlastAll(MTLD3D12Device *device, const std::shared_ptr<void> &kept) {
     std::lock_guard<mullion::mutex> lock(queues_mutex_);
     for (auto queue : queues_)
@@ -698,14 +831,16 @@ public:
   Outlast(const std::shared_ptr<void> &kept) {
     {
       std::unique_lock<mullion::mutex> lock(held_mutex_);
-      if (!holding_ && !gate_->closed && !inflight_cmdbuf_count_.load())
+      if (!holding_ && !batch_open_ && !gate_->closed && !inflight_cmdbuf_count_.load())
         return;
     }
     Hold([this, kept]() mutable {
       // ends after the lock, where the work has completed already
       std::function<void()> keeps = [kept = std::move(kept)] {};
       std::lock_guard<mullion::mutex> lock(mutex_commit_);
-      retired_.Expect(inflight_cmdbuf_seq_ - 1, std::move(keeps));
+      uint64_t seq = batch_inflight_ ? inflight_cmdbuf_seq_.load(std::memory_order_relaxed)
+                                     : inflight_cmdbuf_seq_.load(std::memory_order_relaxed) - 1;
+      retired_.Expect(seq, std::move(keeps));
     }, true);
   }
 
@@ -918,6 +1053,96 @@ private:
   }
 
   mullion::mutex mutex_commit_;
+  struct DeferredFollow {
+    Com<MTLD3D12Fence, false> fence;
+    uint64_t value;
+    uint64_t seq;
+  };
+  // under mutex_commit_: the open batched command buffer, its counters, and Signals waiting for its commit
+  InflightCommandBuffer *batch_inflight_ = nullptr;
+  uint32_t batch_lists_ = 0;
+  uint64_t batch_commands_ = 0;
+  bool batch_has_signal_ = false;
+  std::chrono::steady_clock::time_point batch_opened_at_{};
+  std::vector<DeferredFollow> batch_follow_;
+  std::vector<Com<MTLD3D12Fence, false>> batch_pending_fences_;
+
+  // commits `inflight` under mutex_commit_, dispatches any deferred Metal 4 Follows and releases pending_signals
+  WMT::Reference<MetalCommandBuffer>
+  EndCommandBufferLocked(InflightCommandBuffer *inflight) {
+    auto ended = inflight->cmdbuf;
+    if constexpr (!Metal4) {
+      if (EventWait() &&
+          (++ends_since_signal_ == ends_between_signals_ || inflight->presents || batch_has_signal_)) {
+        // last, after all the buffer's work; the slot is the sequence number's until it retires
+        auto seq = inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
+        ended.encodeSignalEvent(slot_events_[seq % kCommandQueueSize], seq);
+        inflight->signals = true;
+      }
+      if (batch_has_signal_ && ends_since_signal_)
+        ends_between_signals_ = std::exchange(ends_since_signal_, 0);
+    }
+    if (diag::events)
+      inflight->groups.Enter(ended, {});
+    if (diag::trace_encoders) {
+      auto &counts = inflight->physical;
+      uint32_t render = counts[WMTMetal4Render], compute = counts[WMTMetal4Compute], blit = counts[WMTMetal4Blit];
+      if constexpr (Metal4) {
+        auto feedback = ended.feedback();
+        render = feedback.render_passes;
+        compute = feedback.compute_passes;
+        blit = 0;
+      }
+      Logger::info(
+          str::format("D3D12 encoders Metal", Metal4 ? 4 : 3, ": render=", render, " compute=", compute, " blit=", blit)
+      );
+    }
+    (inflight->gate = gate_)->Commit(
+        ended, profile_ ? &profile_->buffers[inflight_cmdbuf_seq_.load() % kCommandQueueSize].committed : nullptr
+    );
+    FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu is %#llx", this, inflight_cmdbuf_seq_.load(), ended.handle);
+    inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
+    inflight_cmdbuf_seq_.notify_one();
+
+    auto follow = std::exchange(batch_follow_, {});
+    auto pending_fences = std::exchange(batch_pending_fences_, {});
+    batch_lists_ = 0;
+    batch_commands_ = 0;
+    batch_has_signal_ = false;
+    batch_opened_at_ = {};
+    {
+      std::lock_guard<mullion::mutex> held_lock(held_mutex_);
+      if (batch_open_) {
+        batch_open_ = false;
+        held_changed_.notify_all();
+      }
+    }
+    if constexpr (Metal4) {
+      for (auto &deferred : follow)
+        gate_->After([queue = this, device = device_, event = completion_event_, fence = std::move(deferred.fence),
+                      Value = deferred.value, seq = deferred.seq] {
+          Follow(queue, device, event, fence.ptr(), Value, seq);
+        });
+    }
+    for (auto &fence : pending_fences)
+      fence->pending_signals.fetch_sub(1, std::memory_order_release);
+    return ended;
+  }
+
+  void
+  EndBatchLocked() {
+    if (!batch_inflight_)
+      return;
+    auto pool = WMT::MakeAutoreleasePool();
+    auto *inflight = std::exchange(batch_inflight_, nullptr);
+    EndCommandBufferLocked(inflight);
+  }
+
+  void
+  FlushBatch() {
+    std::lock_guard<mullion::mutex> lock(mutex_commit_);
+    EndBatchLocked();
+  }
 
   void
   CommandBufferWaitingThread() {
@@ -1130,12 +1355,20 @@ private:
   struct CommittingScope {
     MTLD3D12CommandQueueImpl *queue;
     std::lock_guard<mullion::mutex> lock;
-    InflightCommandBuffer *inflight;
+    InflightCommandBuffer *inflight = nullptr;
     WMT::Reference<WMT::Object> pool;
+    bool keep_open = false;
 
-    CommittingScope(MTLD3D12CommandQueueImpl *queue) :
+    explicit CommittingScope(MTLD3D12CommandQueueImpl *queue, bool reuse_batch = false) :
         queue(queue), lock(queue->mutex_commit_) {
-      Start();
+      if (reuse_batch && queue->batch_inflight_) {
+        inflight = std::exchange(queue->batch_inflight_, nullptr);
+        pool = WMT::MakeAutoreleasePool();
+      } else {
+        if (queue->batch_inflight_)
+          queue->EndBatchLocked();
+        Start();
+      }
     };
 
     // a slot is the scope's from here to its retirement: it is waited for and counted under the lock, so two
@@ -1158,6 +1391,8 @@ private:
       } else {
         inflight->cmdbuf = encoded ? std::move(encoded) : queue->queue_.commandBuffer();
       }
+      if (queue->BatchSubmit())
+        queue->batch_opened_at_ = std::chrono::steady_clock::now();
       if (queue->profile_) {
         auto &buffer = queue->profile_->buffers[seq % kCommandQueueSize];
         queue->device_->GetMTLDevice().sampleTimestamps(buffer.cpu_begin, buffer.gpu_begin);
@@ -1166,39 +1401,7 @@ private:
 
     WMT::Reference<MetalCommandBuffer>
     End() {
-      auto ended = inflight->cmdbuf;
-      if constexpr (!Metal4)
-        if (EventWait() && (++queue->ends_since_signal_ == queue->ends_between_signals_ || inflight->presents)) {
-          // last, after all the buffer's work; the slot is the sequence number's until it retires
-          auto seq = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
-          ended.encodeSignalEvent(queue->slot_events_[seq % kCommandQueueSize], seq);
-          inflight->signals = true;
-        }
-      if (diag::events)
-        inflight->groups.Enter(ended, {});
-      if (diag::trace_encoders) {
-        auto &counts = inflight->physical;
-        uint32_t render = counts[WMTMetal4Render], compute = counts[WMTMetal4Compute], blit = counts[WMTMetal4Blit];
-        if constexpr (Metal4) {
-          auto feedback = ended.feedback();
-          render = feedback.render_passes;
-          compute = feedback.compute_passes;
-          blit = 0;
-        }
-        Logger::info(
-            str::format(
-                "D3D12 encoders Metal", Metal4 ? 4 : 3, ": render=", render, " compute=", compute, " blit=", blit
-            )
-        );
-      }
-      (inflight->gate = queue->gate_)->Commit(
-          ended, queue->profile_
-                     ? &queue->profile_->buffers[queue->inflight_cmdbuf_seq_.load() % kCommandQueueSize].committed
-                     : nullptr);
-      FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu is %#llx", queue, queue->inflight_cmdbuf_seq_.load(), ended.handle);
-      inflight = nullptr;
-      queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
-      queue->inflight_cmdbuf_seq_.notify_one();
+      auto ended = queue->EndCommandBufferLocked(std::exchange(inflight, nullptr));
       pool = nullptr;
       return ended;
     }
@@ -1236,14 +1439,23 @@ private:
     }
 
     ~CommittingScope() {
-      if (inflight)
+      if (!inflight)
+        return;
+      if (keep_open) {
+        queue->batch_inflight_ = std::exchange(inflight, nullptr);
+        pool = nullptr;
+        std::lock_guard<mullion::mutex> held_lock(queue->held_mutex_);
+        queue->batch_open_ = true;
+        queue->batch_deadline_ = queue->batch_opened_at_ + BatchMaxAge();
+      } else {
         End();
+      }
     }
   };
 
   CommittingScope
-  StartCommitting() {
-    return CommittingScope(this);
+  StartCommitting(bool reuse_batch = false) {
+    return CommittingScope(this, reuse_batch);
   }
 
   // a Metal 4 command buffer for the slot of sequence number `seq`, whose commit signals that number
@@ -1286,14 +1498,20 @@ public:
     if (held_thread_.joinable()) {
       {
         std::unique_lock<mullion::mutex> lock(held_mutex_);
+        RequestFlushLocked();
         // the lists given before are committed, unless the queue waits for a fence
-        held_changed_.wait(lock, [&] { return held_.empty() || gate_->closed; });
+        held_changed_.wait(lock, [&] { return (held_.empty() && !batch_open_) || gate_->closed; });
         held_stop_ = true;
         held_changed_.notify_all();
         // a wait the queue will never see the end of
         gate_->Open(true);
       }
       held_thread_.join();
+      for (auto &item : held_)
+        if (item.pending_fence) {
+          item.pending_fence->pending_signals.fetch_sub(1, std::memory_order_release);
+          item.pending_fence = nullptr;
+        }
     }
     // the held work's encoding has ended with it
     {
@@ -1591,12 +1809,21 @@ public:
     // "calling ExecuteCommandLists twice in succession ... guarantees that the first workload (A) finishes before the
     // second workload (B)": the call's first pass waits for all before it
     order_next_ = true;
-    auto scope = StartCommitting();
+    auto scope = StartCommitting(BatchSubmit());
     // the lists' allocators stay, and count the lists as pending, until the last command buffer of theirs completes
     struct Keeps {
       CommittingScope &scope;
       std::vector<Com<MTLD3D12CommandAllocator>> allocators;
-      ~Keeps() { scope.inflight->allocators = std::move(allocators); }
+      ~Keeps() {
+        assert(scope.inflight);
+        if (scope.inflight->allocators.empty()) {
+          scope.inflight->allocators = std::move(allocators);
+          return;
+        }
+        scope.inflight->allocators.reserve(scope.inflight->allocators.size() + allocators.size());
+        for (auto &allocator : allocators)
+          scope.inflight->allocators.push_back(std::move(allocator));
+      }
     } keeps{scope, std::move(allocators)};
     if constexpr (Metal4)
       if (!scope.inflight->cmdbuf)
@@ -1611,14 +1838,23 @@ public:
         device_->LoseDevice();
         return;
       }
+      if (scope.inflight->sparse_mappings && scope.inflight->sparse_mappings != sparse_mappings) {
+        scope.End();
+        scope.Start();
+        if constexpr (Metal4)
+          if (!scope.inflight->cmdbuf)
+            return;
+      }
     }
     static const bool isolate = !env::getEnvVar("MULLION_D3D12_ISOLATE").empty();
     MetalCommandBuffer cmdbuf = scope.inflight->cmdbuf;
-    uint64_t queries = 0;
-    if (profile_)
-      for (auto list : recorded)
-        for (auto pass = list; pass; pass = pass->next)
+    uint64_t queries = 0, submission_commands = 0;
+    for (auto list : recorded)
+      for (auto pass = list; pass; pass = pass->next) {
+        submission_commands += Commands(pass);
+        if (profile_)
           queries += !!pass->stamps;
+      }
     // ends the command buffer and waits for it: what the work so far leaves in memory is then there
     auto settle = [&] {
       std::shared_ptr<GPURecordChecks> checks;
@@ -1718,11 +1954,35 @@ public:
         WMTSampleBufferAttachmentInfo attachment{};
         typename ProfileBuffer::Pass *profiled = nullptr;
         auto &pool = device_->timestamp_samples;
+        uint32_t profile_samples =
+            BatchSubmit() && profile_ ? profile_->buffers[inflight_cmdbuf_seq_.load() % kCommandQueueSize].samples : 0;
         // a command buffer has one buffer of samples: when it is full the next begins
-        if (current->stamps && scope.inflight->samples && scope.inflight->sampled.size() == pool.limit) {
+        if (current->stamps && scope.inflight->samples &&
+            scope.inflight->sampled.size() + profile_samples >= pool.limit) {
           scope.End();
           scope.Start();
           cmdbuf = scope.inflight->cmdbuf;
+          if constexpr (Metal4)
+            if (!cmdbuf)
+              return;
+        }
+        // acquire a timestamp sample buffer before profile_ records the pass; if the pool is exhausted, flush any
+        // open batch on this queue (which may hold a Signal another queue's Wait needs before returning its buffer)
+        // and on sibling queues before blocking
+        if (current->stamps && !scope.inflight->samples) {
+          scope.inflight->samples = pool.Take(device_->GetMTLDevice(), false, Metal4);
+          if (!scope.inflight->samples) {
+            if (batch_lists_ > 0 || batch_has_signal_) {
+              scope.End();
+              scope.Start();
+              cmdbuf = scope.inflight->cmdbuf;
+              if constexpr (Metal4)
+                if (!cmdbuf)
+                  return;
+            }
+            FlushBatchedCommandQueues(device_);
+            scope.inflight->samples = pool.Take(device_->GetMTLDevice(), true, Metal4);
+          }
         }
         // a pass in the open encoder is in its events
         std::string event;
@@ -1739,9 +1999,9 @@ public:
           auto count = current->type == EncoderType::Render ? WMTRenderTimestampSamples : WMTTimestampSamplesPerStage;
           uint32_t first = ~0u;
           // queries keep their slots; extra profile passes stay unsampled instead of splitting a command buffer
-          if (scope.inflight->samples && !open.encoder.handle &&
-              count <= pool.limit - buffer.samples -
-                           std::min<uint64_t>(scope.inflight->sampled.size() + queries, pool.limit)) {
+          uint64_t reserved = std::min<uint64_t>(scope.inflight->sampled.size() + queries, pool.limit);
+          if (scope.inflight->samples && !open.encoder.handle && buffer.samples + reserved <= pool.limit &&
+              count <= pool.limit - buffer.samples - reserved) {
             buffer.samples += count;
             first = pool.limit - buffer.samples;
             attachment = {scope.inflight->samples, first, first + count - 1};
@@ -1753,7 +2013,7 @@ public:
         if (current->stamps) {
           if (profile_)
             queries--;
-          if (!scope.inflight->samples && !(scope.inflight->samples = pool.Take(device_->GetMTLDevice(), true, Metal4))) {
+          if (!scope.inflight->samples) {
             ERR("EndQuery: Metal has no counter sample buffer for a timestamp");
           } else {
             // the profile's sample of the pass's end is the queries' too
@@ -2047,6 +2307,13 @@ public:
           chain.push_back(ends[k].first);
         encode(encode, recorded[i], keeps.allocators[i].ptr(), chain.empty() ? nullptr : ends[i].second, chain);
       }
+    }
+    if (BatchSubmit() && scope.inflight && scope.inflight->cmdbuf && SUCCEEDED(device_->RemovedReason())) {
+      batch_lists_ += uint32_t(std::max<size_t>(recorded.size(), 1));
+      batch_commands_ += submission_commands;
+      if (batch_lists_ < kBatchMaxLists && batch_commands_ < kBatchMaxCommands &&
+          std::chrono::steady_clock::now() - batch_opened_at_ < BatchMaxAge())
+        scope.keep_open = true;
     }
   };
 
@@ -2621,10 +2888,30 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   Signal(ID3D12Fence *pFence, UINT64 Value) {
+    auto fence = Com<MTLD3D12Fence, false>(static_cast<MTLD3D12Fence *>(pFence));
+    const bool track_pending = fence && BatchSubmit();
+    if (track_pending)
+      fence->pending_signals.fetch_add(1, std::memory_order_seq_cst);
     // from the CPU, once the work before has completed and what it left for the CPU is done
-    auto work = [this, fence = Com<MTLD3D12Fence, false>(static_cast<MTLD3D12Fence *>(pFence)), Value] {
+    auto work = [this, fence, Value, track_pending] {
       // after a submission another thread is in the middle of
       std::lock_guard<mullion::mutex> lock(mutex_commit_);
+      if (batch_inflight_) {
+        const uint64_t seq = inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
+        batch_has_signal_ = true;
+        retired_.Expect(seq, [this, fence, Value] {
+          Trace("fence ", fence.ptr(), " reaches ", Value);
+          FLIGHT_HEAVY(Sync, "fence %p reaches %llu", fence.ptr(), Value);
+          fence->Signaled(Value);
+        });
+        if constexpr (Metal4)
+          batch_follow_.push_back({fence, Value, seq});
+        if (track_pending)
+          batch_pending_fences_.push_back(fence);
+        if (fence->IsShared() || fence->completion->HasWaiter(Value) || FAILED(device_->RemovedReason()))
+          EndBatchLocked();
+        return;
+      }
       if (ends_since_signal_)
         ends_between_signals_ = std::exchange(ends_since_signal_, 0);
       // a GPU wait for a buffer behind a closed gate could outlast Metal's patience: the Signal is followed once the
@@ -2637,10 +2924,12 @@ public:
         FLIGHT_HEAVY(Sync, "fence %p reaches %llu", fence.ptr(), Value);
         fence->Signaled(Value);
       });
+      if (track_pending)
+        fence->pending_signals.fetch_sub(1, std::memory_order_release);
     };
     Trace("Signal of fence ", pFence, " to ", Value);
     FLIGHT_HEAVY(Sync, "queue %p: Signal of fence %p to %llu", this, pFence, Value);
-    if (!Hold(work))
+    if (!Hold(work, false, track_pending ? fence : Com<MTLD3D12Fence, false>{}))
       work();
     return S_OK;
   };
@@ -2675,9 +2964,11 @@ public:
         fence->openers.push_back({Value, device_, std::shared_ptr<std::atomic<bool>>(gate, &gate->closed), open});
       }
     }
-    if (gate->closed)
-      static_cast<MTLD3D12Fence *>(pFence)->completion->Expect(Value, [gate] { gate->Open(); });
+    auto *fence = static_cast<MTLD3D12Fence *>(pFence);
+    if (gate->closed && !fence->completion->Expect(Value, [gate] { gate->Open(); }))
+      fence->FlushIfPending(device_);
     auto work = [this, gate] {
+      FlushBatch();
       gate_->closed.wait(true);
       {
         // after a submission another thread is in the middle of
@@ -2751,7 +3042,8 @@ public:
   void STDMETHODCALLTYPE
   ReleasedSwapChains() override {
     std::unique_lock<mullion::mutex> lock(held_mutex_);
-    held_changed_.wait(lock, [&] { return held_.empty() || gate_->closed; });
+    RequestFlushLocked();
+    held_changed_.wait(lock, [&] { return (held_.empty() && !batch_open_) || gate_->closed; });
   }
 
   HRESULT
@@ -2766,7 +3058,7 @@ public:
     }
     auto state = presenter->synchronizeLayerProperties();
     state.layer_props.display_sync_enabled = after > 0;
-    if (Holding() &&
+    if (Queued() &&
         Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, hLantecyWaitable, after,
               id, number, state, previous = Com(previous), copies, scaler = Rc(scaler),
               upscaled = WMT::Reference<WMT::Texture>(upscaled), occluded] {
@@ -2974,6 +3266,12 @@ void
 SettleCommandQueueFeedback(MTLD3D12Device *pDevice) {
   MTLD3D12CommandQueueImpl<true>::SettleAll(pDevice);
   MTLD3D12CommandQueueImpl<false>::SettleAll(pDevice);
+}
+
+void
+FlushBatchedCommandQueues(MTLD3D12Device *pDevice) {
+  MTLD3D12CommandQueueImpl<true>::FlushAll(pDevice);
+  MTLD3D12CommandQueueImpl<false>::FlushAll(pDevice);
 }
 
 void

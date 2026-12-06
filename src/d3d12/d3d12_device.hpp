@@ -395,15 +395,20 @@ struct Reached {
     std::erase_if(waiting_, [&](auto &wait) {
       return wait.first <= reached && (wait.second(), done.push_back(std::move(wait)), true);
     });
+    waiting_count_.store(uint32_t(waiting_.size()), std::memory_order_release);
   }
 
-  void
+  bool
   Expect(uint64_t expected, std::function<void()> &&reached) {
     std::lock_guard<mullion::mutex> lock(mutex_);
-    if (expected <= value || Has(expected))
-      return reached();
+    if (expected <= value || Has(expected)) {
+      reached();
+      return true;
+    }
     waiting_.emplace_back(expected, std::move(reached));
+    waiting_count_.fetch_add(1, std::memory_order_seq_cst);
     Waiting(expected);
+    return false;
   }
 
   // a flag for a thread to wait on
@@ -415,6 +420,19 @@ struct Reached {
       reached->notify_all();
     });
     return reached;
+  }
+
+  // whether anything waits for `reached` or less; paired with pending_signals (seq_cst) so a Signal and a waiter
+  // cannot miss each other
+  bool
+  HasWaiter(uint64_t reached) {
+    if (!waiting_count_.load(std::memory_order_seq_cst))
+      return false;
+    std::lock_guard<mullion::mutex> lock(mutex_);
+    for (const auto &wait : waiting_)
+      if (wait.first <= reached)
+        return true;
+    return false;
   }
 
 protected:
@@ -432,6 +450,7 @@ private:
   mullion::mutex mutex_;
   bool terminal_ = false;
   std::vector<std::pair<uint64_t, std::function<void()>>> waiting_;
+  std::atomic<uint32_t> waiting_count_{0};
 };
 
 class MTLD3D12Fence : public ID3D12Fence1 {
@@ -462,6 +481,11 @@ public:
   std::deque<Following> following;
   static constexpr size_t kFollowed = 64;
   std::vector<Opener> openers;
+  // queue Signal calls for this fence whose command buffer is not yet committed (batched submission)
+  std::atomic<uint32_t> pending_signals{0};
+  // flushes batched queues on `device` when a Signal on this fence has not been committed yet
+  inline void FlushIfPending(MTLD3D12Device *device);
+  virtual bool IsShared() const = 0;
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
   // the fence's value from now on, which a shared fence also gives the devices it is shared with
@@ -1202,8 +1226,16 @@ HRESULT
 CreateCommandQueue(MTLD3D12Device *pDevice, const D3D12_COMMAND_QUEUE_DESC *pDesc, REFIID riid, void **ppCommandQueue);
 // reads the feedback of the device's command buffers whose work has finished: an error in one removes the device
 void SettleCommandQueueFeedback(MTLD3D12Device *pDevice);
+// wakes batched command queues of `pDevice` to commit any open command buffer
+void FlushBatchedCommandQueues(MTLD3D12Device *pDevice);
 // `kept` lives until the work the device's queues were given before now has completed
 void OutlastCommandQueues(MTLD3D12Device *pDevice, const std::shared_ptr<void> &kept);
+
+inline void
+MTLD3D12Fence::FlushIfPending(MTLD3D12Device *device) {
+  if (pending_signals.load(std::memory_order_seq_cst) > 0)
+    FlushBatchedCommandQueues(device);
+}
 
 // what a released resource has on the GPU ends, by `end`, once the work the device's queues were given before now
 // has completed: a queue's thread encodes that work from Metal handles, and the GPU then uses what they name. an
