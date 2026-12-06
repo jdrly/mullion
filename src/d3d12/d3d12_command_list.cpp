@@ -1736,11 +1736,15 @@ public:
       cmd.min = bounded ? std::clamp(depth_bounds_[0], 0.0f, 1.0f) : 0.0f;
       cmd.max = bounded ? std::clamp(depth_bounds_[1], 0.0f, 1.0f) : 1.0f;
       depth_bounds_set_ = bounded;
+      if (bounded)
+        static_cast<RenderEncoderData *>(allocator_->encoder_current)->used_depth_bounds = true;
     }
     dirty_state_.clr(DirtyState::DepthBounds);
 
-    if (pso_graphics_->uses_uav || pso_graphics_->stream_output)
+    if (pso_graphics_->uses_uav || pso_graphics_->stream_output) {
       uav_draw_pass_ = allocator_->encoder_current;
+      static_cast<RenderEncoderData *>(allocator_->encoder_current)->writes_uav = true;
+    }
     // stream output appends in the order of the draws, across passes too
     if (pso_graphics_->stream_output)
       OrderingPoint();

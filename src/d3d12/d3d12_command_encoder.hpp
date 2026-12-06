@@ -175,6 +175,9 @@ struct RenderEncoderData : EncoderData {
   uint32_t scissors = 0, viewports = 0;
   bool use_tessellation = 0;
   bool use_geometry = 0;
+  // whether any draw in the pass used UAVs/stream output or native depth test bounds
+  bool writes_uav = false;
+  bool used_depth_bounds = false;
   // a clear pass's: what another clear needs to join it (JoinableClear)
   uint8_t clear_sample_count = 0;
 };
