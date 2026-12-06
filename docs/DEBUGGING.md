@@ -177,6 +177,10 @@ border color Metal lacks, so such a sampler reads a border Metal has, and `aniso
 sampler with a bias read Metal's own level of detail, whose bias Metal drops once the footprint passes the sampler's
 anisotropy. `MULLION_TRACE_SHADER=1` names the samplers that need either path.
 
+`MULLION_AIRCONV_NO_DISCARD=1` skips emitting shader-written pixel discards (DXIL `Discard` and DXBC `discard`) while
+leaving internal rasterization, cull and depth-bounds discards intact. It is part of the shader cache's key, turns off
+the D3D12 pipeline binary archive for that run so normal shards stay untouched, and logs one `WARN` line when active.
+
 **Caches.** Mullion keeps its converted shaders in a cache of its own
 ([`mullion_shader_cache.cpp`](../src/mullion/mullion_shader_cache.cpp)). `MULLION_SHADER_CACHE=0` turns it off, and
 `MULLION_SHADER_CACHE_PATH` moves it to another absolute macOS directory. Metal keeps a separate cache of compiled

@@ -298,7 +298,7 @@ ExtractMTLInputLayoutElements(
     if (inputSig.SystemValue != D3D10_SB_NAME_UNDEFINED)
       continue; // ignore SIV & SGV
     if (!(register_mask & (1 << inputSig.Register))) {
-      WARN(
+      ERR(
           "CreateInputLayout: Vertex shader expects ", inputSig.SemanticName, "_", inputSig.SemanticIndex,
           " but it's not in input layout element descriptors"
       );

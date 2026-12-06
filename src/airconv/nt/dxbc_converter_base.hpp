@@ -254,7 +254,8 @@ public:
 
   void
   operator()(const InstPixelDiscard &) {
-    air.CreateDiscard();
+    if (!NoDiscard())
+      air.CreateDiscard();
   }
 
   void
@@ -878,6 +879,8 @@ public:
   bool SupportsNonExecutionBarrier() const;
   // whether the shader's group syncs also make globallycoherent memory visible to the whole GPU
   bool CoherentGroupSync() const;
+  // whether pixel shader discard instructions are skipped (SM50_SHADER_FLAG_NO_DISCARD)
+  bool NoDiscard() const;
 
 private:
   llvm::air::AIRBuilder &air;

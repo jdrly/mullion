@@ -65,10 +65,20 @@ ShaderMetalVersion(WMT::Device device) {
 }
 
 // MULLION_D3D12_COARSE_HSR=0 (read once): coarse shading pixel shaders keep their discard, as before airconv 93
+// MULLION_AIRCONV_NO_DISCARD=1 (read once): pixel shader discard instructions are converted as no-ops
 static SM50_SHADER_FLAG
 SwitchedShaderFlags() {
   static const bool coarse_discard = env::getEnvVar("MULLION_D3D12_COARSE_HSR") == "0";
-  return SM50_SHADER_FLAG(coarse_discard ? SM50_SHADER_FLAG_COARSE_DISCARD_ALWAYS : 0);
+  static const bool no_discard = [] {
+    bool active = env::getEnvVar("MULLION_AIRCONV_NO_DISCARD") == "1";
+    if (active)
+      WARN("MULLION_AIRCONV_NO_DISCARD=1: skipping pixel shader discard emission");
+    return active;
+  }();
+  return SM50_SHADER_FLAG(
+      (coarse_discard ? SM50_SHADER_FLAG_COARSE_DISCARD_ALWAYS : 0) |
+      (no_discard ? SM50_SHADER_FLAG_NO_DISCARD : 0)
+  );
 }
 
 void

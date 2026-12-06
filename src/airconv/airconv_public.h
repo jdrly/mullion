@@ -622,6 +622,8 @@ enum SM50_SHADER_FLAG {
   /* ICB compute pipelines report invalid reads through the shader-global constant-buffer zero row under shader
      validation */
   SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS = 1 << 13,
+  /* pixel shader discard instructions are converted as no-ops (MULLION_AIRCONV_NO_DISCARD=1, for diagnostics) */
+  SM50_SHADER_FLAG_NO_DISCARD = 1 << 14,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */
