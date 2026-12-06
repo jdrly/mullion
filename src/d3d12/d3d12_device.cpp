@@ -657,10 +657,12 @@ public:
   }
 
   // the program's archive is beside its shader cache, but not in a process that may be captured: Metal captures no
-  // mesh pipeline made with a binary archive ("Capturing Mesh Shaders with Binary Archives is not supported")
-  static bool
-  ArchiveKept() {
-    return !ShaderCacheDirectory().empty() && env::getEnvVar("MTL_CAPTURE_ENABLED") != "1";
+  // mesh pipeline made with a binary archive ("Capturing Mesh Shaders with Binary Archives is not supported").
+  // diagnostic no-discard runs also skip the binary archive so they never add shards to it
+  bool
+  ArchiveKept() const {
+    return !ShaderCacheDirectory().empty() && !(shader_flags_ & SM50_SHADER_FLAG_NO_DISCARD) &&
+           env::getEnvVar("MTL_CAPTURE_ENABLED") != "1";
   }
 
   std::span<const obj_handle_t>

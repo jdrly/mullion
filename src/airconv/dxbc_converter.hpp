@@ -325,6 +325,8 @@ struct context {
   // the function is made from the shader's own signature, so it takes the SIMD-group inputs the shader defines; not
   // so for a domain shader run inside a geometry shader's function, nor for a ray shader's visible function
   bool own_signature = true;
+  // pixel shader discard instructions are converted as no-ops (SM50_SHADER_FLAG_NO_DISCARD)
+  bool no_discard = false;
 };
 
 template <typename S> IRValue make_irvalue(S &&fs) {

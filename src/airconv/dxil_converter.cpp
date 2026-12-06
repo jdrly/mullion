@@ -4507,8 +4507,10 @@ convert_dxil(
       break;
     }
     case Discard: {
-      ir.SetInsertPoint(SplitBlockAndInsertIfThen(a(1), call, false));
-      dxbc(InstPixelDiscard{});
+      if (!ctx.no_discard) {
+        ir.SetInsertPoint(SplitBlockAndInsertIfThen(a(1), call, false));
+        dxbc(InstPixelDiscard{});
+      }
       break;
     }
     case DerivCoarseX:

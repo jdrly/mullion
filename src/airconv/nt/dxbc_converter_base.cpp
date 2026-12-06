@@ -4863,4 +4863,9 @@ Converter::CoherentGroupSync() const {
   return ctx.coherent_group_sync;
 }
 
+bool
+Converter::NoDiscard() const {
+  return ctx.no_discard;
+}
+
 } // namespace mullion::dxbc
