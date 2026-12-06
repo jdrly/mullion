@@ -427,6 +427,123 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     return hoists;
   }
 
+  // MULLION_D3D12_HOIST_BUFFER_UPLOADS (on unless 0, off under MULLION_D3D12_HOIST_COPIES=0 or MULLION_D3D12_ISOLATE):
+  // hoists upload-heap -> default-heap CopyBufferRegion calls ahead of an open render pass when the destination range
+  // is proven free of RAW/WAR/WAW hazards with earlier commands in the pass
+  static bool
+  HoistsBufferUploads() {
+    static const bool hoists = HoistsCopies() &&
+                               env::getEnvVar("MULLION_D3D12_HOIST_BUFFER_UPLOADS") != "0" &&
+                               env::getEnvVar("MULLION_D3D12_ISOLATE").empty();
+    return hoists;
+  }
+
+  struct BufferRange {
+    uint64_t begin;
+    uint64_t end;
+  };
+  struct PassBarrierState {
+    uint32_t seen_before = 0;
+    bool saw_common = false;
+    bool blocked = false;
+  };
+  static constexpr size_t kMaxPassBufferRanges = 256;
+  // GPU VA ranges touched by earlier draws or hoisted copies in the open render pass (fail closed if capped/opaque)
+  std::vector<BufferRange> pass_buffer_ranges_;
+  std::unordered_map<ID3D12Resource *, PassBarrierState> pass_barriers_;
+  bool pass_used_cbv_table_ = false;
+  bool pass_used_srv_table_ = false;
+  bool pass_opaque_buffer_reads_ = false;
+  bool used_enhanced_barriers_ = false;
+  uint64_t pass_last_ib_va_ = 0;
+  uint32_t pass_last_ib_size_ = 0;
+
+  static uint64_t
+  SatAdd(uint64_t a, uint64_t b) {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+  }
+
+  void
+  ResetPassUploadTracking() {
+    pass_buffer_ranges_.clear();
+    pass_barriers_.clear();
+    pass_used_cbv_table_ = false;
+    pass_used_srv_table_ = false;
+    pass_opaque_buffer_reads_ = false;
+    pass_last_ib_va_ = 0;
+    pass_last_ib_size_ = 0;
+  }
+
+  void
+  RecordPassBufferRange(uint64_t begin, uint64_t end) {
+    if (pass_opaque_buffer_reads_ || begin >= end)
+      return;
+    for (auto &r : pass_buffer_ranges_) {
+      if (begin <= r.end && r.begin <= end) {
+        r.begin = std::min(r.begin, begin);
+        r.end = std::max(r.end, end);
+        return;
+      }
+    }
+    if (pass_buffer_ranges_.size() >= kMaxPassBufferRanges) {
+      pass_opaque_buffer_reads_ = true;
+      return;
+    }
+    pass_buffer_ranges_.push_back({begin, end});
+  }
+
+  void
+  RecordPassResourceRange(ID3D12Resource *resource, uint64_t offset, uint64_t length) {
+    if (!resource || pass_opaque_buffer_reads_)
+      return;
+    auto *res = static_cast<MTLD3D12Resource *>(resource);
+    if (!res->buffer || !res->buffer->current())
+      return;
+    auto *alloc = res->buffer->current();
+    uint64_t base = alloc->gpuAddress();
+    uint64_t alloc_len = alloc->info().length;
+    if (!base || offset > alloc_len) {
+      pass_opaque_buffer_reads_ = true;
+      return;
+    }
+    uint64_t clamped = std::min<uint64_t>(length, alloc_len - offset);
+    if (!clamped)
+      return;
+    uint64_t begin = SatAdd(base, offset);
+    RecordPassBufferRange(begin, SatAdd(begin, clamped));
+  }
+
+  bool
+  OverlapsPassBufferRange(uint64_t begin, uint64_t end) const {
+    for (const auto &r : pass_buffer_ranges_)
+      if (r.begin < end && begin < r.end)
+        return true;
+    return false;
+  }
+
+  void
+  RecordPassRootBuffers() {
+    auto *sig = rootsig_graphics_.ptr();
+    uint64_t null_buf = device_->GetNullBuffer();
+    for (uint32_t i = 0; i < sig->ParameterSlots; i++) {
+      auto type = sig->SlotTypes[i];
+      if (type != D3D12_ROOT_PARAMETER_TYPE_CBV && type != D3D12_ROOT_PARAMETER_TYPE_SRV)
+        continue;
+      uint64_t va = rootarg_graphics_staging_[sig->SlotQwordOffsets[i]];
+      if (!va || va == null_buf)
+        continue;
+      if (type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+        RecordPassBufferRange(va, SatAdd(va, uint64_t(D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT) * 16));
+      } else {
+        uint64_t off = 0;
+        if (auto *alloc = LookupBuffer(va, &off))
+          RecordPassBufferRange(va, SatAdd(alloc->gpuAddress(), alloc->info().length));
+        else
+          pass_opaque_buffer_reads_ = true;
+      }
+    }
+  }
+
   void
   BarrierLeaves(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state) {
     if (!HoistsCopies())
@@ -950,6 +1067,8 @@ public:
     named_.clear();
     hoisted_ = nullptr;
     hoisted_for_ = nullptr;
+    used_enhanced_barriers_ = false;
+    ResetPassUploadTracking();
     structure_run_ = {};
     // a bundle's initial state is its first call
     if (pInitialPipelineState && type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE)
@@ -1343,6 +1462,7 @@ public:
       render_serial_ = barrier_serial_;
       targets_pass_ = render;
       targets_.fill(nullptr);
+      ResetPassUploadTracking();
       for (unsigned i = 0; i < num_rtvs; i++) {
         if (!(pso_graphics_->rtv_mask & (1u << i)))
           continue;
@@ -1509,6 +1629,16 @@ public:
       EncodeBuffer(WMTRenderCommandSetFragmentBuffer, Offset, Index, Earlier);
     };
     if (dirty_state_.test(DirtyState::VertexBuffer)) {
+      if (HoistsBufferUploads() && !pass_opaque_buffer_reads_) {
+        uint32_t mask = pso_graphics_->slot_mask;
+        while (mask) {
+          unsigned slot = std::countr_zero(mask);
+          mask &= mask - 1;
+          auto &vb = vertex_buffers_[slot];
+          if (vb.BufferLocation && vb.SizeInBytes)
+            RecordPassBufferRange(vb.BufferLocation, SatAdd(vb.BufferLocation, vb.SizeInBytes));
+        }
+      }
       auto [Offset, Stride] = PopulateVertexBufferTable();
       // and the mesh stage, which runs the vertex shader where a list of triangles has it alone (MeshOnly)
       if (Stride && mesh) {
@@ -1536,6 +1666,15 @@ public:
       if (auto templates = device_->GetTessellationTemplates())
         for (auto stage : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer})
           EncodeBuffer(stage, 0, SM50_BINDING_INDEX_TESSELLATION_TEMPLATES, templates);
+
+    if (HoistsBufferUploads() && rootsig_graphics_) {
+      if (dirty_state_.test(DirtyState::GraphicsRootSignature) || SkipResourceBinding) {
+        pass_used_cbv_table_ |= rootsig_graphics_->HasCBVDescriptorTable;
+        pass_used_srv_table_ |= rootsig_graphics_->HasSRVDescriptorTable;
+      }
+      if (!pass_opaque_buffer_reads_ && (dirty_state_.test(DirtyState::GraphicsRootArguments) || SkipResourceBinding))
+        RecordPassRootBuffers();
+    }
 
     if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding) {
       if (rootsig_graphics_) {
@@ -2196,6 +2335,12 @@ public:
     DrawCallStatus status = PreDraw();
     if (status == DrawCallStatus::Invalid)
       return;
+    if (HoistsBufferUploads() && !pass_opaque_buffer_reads_ && index_view_.BufferLocation && index_view_.SizeInBytes &&
+        (index_view_.BufferLocation != pass_last_ib_va_ || index_view_.SizeInBytes != pass_last_ib_size_)) {
+      RecordPassBufferRange(index_view_.BufferLocation, SatAdd(index_view_.BufferLocation, index_view_.SizeInBytes));
+      pass_last_ib_va_ = index_view_.BufferLocation;
+      pass_last_ib_size_ = index_view_.SizeInBytes;
+    }
     CountDraw(IndexCountPerInstance, InstanceCount, true, StartVertexLocation);
     if (pso_graphics_->threads_per_patch) {
       EncodeTessellationDraw(
@@ -2453,8 +2598,9 @@ public:
 
   // the pass a copy goes in: a blit pass before the open render pass, when no draw in it can have read what the copy
   // writes or written what it reads (a barrier before the pass left the destination a copy's, and the source an
-  // upload heap's or a copy's), else a blit pass after what came before. what a resource never named in a barrier is
-  // in is not known, so a copy of one ends the pass. the hoisted pass is the current one until `Hoisted` ends
+  // upload heap's or a copy's; or for upload-heap -> default-heap CopyBufferRegion, CanHoistBufferUpload proves the
+  // destination range free of hazards in the current pass), else a blit pass after what came before. the hoisted pass
+  // is the current one until `Hoisted` ends
   // a writable multisample texture's samples take its planes' contents (`to_samples`), or give the planes theirs: the
   // planes hold them except while it is a render target (MTLD3D12Texture::MakePlanes). `subresource` is the first of
   // `slices` slices' (a multisample texture has one mip), or all of them
@@ -2557,17 +2703,8 @@ public:
     }
   };
 
-  bool
-  PreCopy(
-      Hoisted &hoisted, ID3D12Resource *pDst, UINT DstSubresource, ID3D12Resource *pSrc, UINT SrcSubresource
-  ) {
-    auto render = allocator_->encoder_current;
-    D3D12_HEAP_PROPERTIES heap{};
-    if (!HoistsCopies() || !render || render->type != EncoderType::Render || render != targets_pass_ ||
-        predication_region_ || !LeftBefore(pDst, DstSubresource, D3D12_RESOURCE_STATE_COPY_DEST) ||
-        !((SUCCEEDED(pSrc->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD) ||
-          LeftBefore(pSrc, SrcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE)))
-      return PreBlit();
+  void
+  HoistIntoPrePass(Hoisted &hoisted, EncoderData *render) {
     if (hoisted_for_ != render || hoisted_ != allocator_->encoder_last) {
       // a pass of its own, after the passes before the render pass, which follows it when it ends
       allocator_->encoder_current = nullptr;
@@ -2579,15 +2716,99 @@ public:
       allocator_->InvalidateCurrentPass();
       hoisted_for_ = render;
     }
+    // ensure every stage of the render pass (including pre-raster vertex/object/mesh) waits for hoisted blits
+    render->overlap = PassOverlap::Ordered;
+    render->late = false;
     hoisted.list = this;
     hoisted.render = render;
     allocator_->encoder_current = hoisted_;
+  }
+
+  bool
+  PreCopy(
+      Hoisted &hoisted, ID3D12Resource *pDst, UINT DstSubresource, ID3D12Resource *pSrc, UINT SrcSubresource
+  ) {
+    auto render = allocator_->encoder_current;
+    D3D12_HEAP_PROPERTIES heap{};
+    if (!HoistsCopies() || !render || render->type != EncoderType::Render || render != targets_pass_ ||
+        predication_region_ || allocator_->settle_after_ == render ||
+        !LeftBefore(pDst, DstSubresource, D3D12_RESOURCE_STATE_COPY_DEST) ||
+        !((SUCCEEDED(pSrc->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD) ||
+          LeftBefore(pSrc, SrcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE)))
+      return PreBlit();
+    HoistIntoPrePass(hoisted, render);
     return true;
   }
 
-  void STDMETHODCALLTYPE
-  CopyBufferRegion(
-      ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
+  // fail-closed check for hoisting an upload-heap -> default-heap CopyBufferRegion ahead of the open render pass
+  bool
+  CanHoistBufferUpload(
+      EncoderData *render, ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset,
+      UINT64 ByteCount, bool src_is_upload, uint64_t &dst_va_begin, uint64_t &dst_va_end
+  ) {
+    if (!HoistsBufferUploads() || !src_is_upload || !render || render->type != EncoderType::Render ||
+        render != targets_pass_ || predication_region_ || allocator_->settle_after_ == render ||
+        render == uav_draw_pass_ || used_enhanced_barriers_ || pass_opaque_buffer_reads_ || !markers_.empty() ||
+        device_->ImportedAliases() || !ByteCount || pDstBuffer == pSrcBuffer)
+      return false;
+    auto *dst_res = static_cast<MTLD3D12Resource *>(pDstBuffer);
+    auto *src_res = static_cast<MTLD3D12Resource *>(pSrcBuffer);
+    if (!dst_res->buffer || !dst_res->buffer->current() || !src_res->buffer || !src_res->buffer->current())
+      return false;
+    auto *dst_alloc = dst_res->buffer->current();
+    auto *src_alloc = src_res->buffer->current();
+    if (dst_alloc->buffer().handle == src_alloc->buffer().handle)
+      return false;
+    D3D12_HEAP_PROPERTIES dst_heap{};
+    if (FAILED(pDstBuffer->GetHeapProperties(&dst_heap, nullptr)) || dst_heap.Type != D3D12_HEAP_TYPE_DEFAULT)
+      return false;
+    uint64_t dst_len = dst_alloc->info().length, src_len = src_alloc->info().length;
+    uint64_t dst_base = dst_alloc->gpuAddress();
+    if (!dst_base || DstOffset > dst_len || ByteCount > dst_len - DstOffset ||
+        SrcOffset > src_len || ByteCount > src_len - SrcOffset || dst_base > UINT64_MAX - dst_len)
+      return false;
+    dst_va_begin = dst_base + DstOffset;
+    dst_va_end = dst_va_begin + ByteCount;
+    // reject any overlap with earlier draws' tracked reads or earlier hoisted copies into/from this range
+    if (OverlapsPassBufferRange(dst_va_begin, dst_va_end))
+      return false;
+    auto named = named_.find(pDstBuffer);
+    if (named == named_.end()) {
+      // never named by a legacy barrier in this list: in valid D3D12 it entered in COPY_DEST or is implicitly promoted
+      // from COMMON here, so no earlier draw in this pass could have read or written it
+      return true;
+    }
+    // transitioned to COPY_DEST during this render pass: allow only when every prior state seen in this pass cannot
+    // have been read via descriptor tables/bindless and direct tracked reads had no overlap (checked above)
+    if (!(named->second.state & D3D12_RESOURCE_STATE_COPY_DEST) ||
+        (named->second.subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && named->second.subresource != 0))
+      return false;
+    auto barrier_it = pass_barriers_.find(pDstBuffer);
+    if (barrier_it == pass_barriers_.end() || barrier_it->second.blocked)
+      return false;
+    uint32_t before = barrier_it->second.seen_before |
+                      (barrier_it->second.saw_common ? uint32_t(D3D12_RESOURCE_STATE_GENERIC_READ) : 0u);
+    constexpr uint32_t unsafe_write = uint32_t(D3D12_RESOURCE_STATE_RENDER_TARGET) |
+                                      uint32_t(D3D12_RESOURCE_STATE_UNORDERED_ACCESS) |
+                                      uint32_t(D3D12_RESOURCE_STATE_DEPTH_WRITE) |
+                                      uint32_t(D3D12_RESOURCE_STATE_STREAM_OUT) |
+                                      uint32_t(D3D12_RESOURCE_STATE_COPY_DEST) |
+                                      uint32_t(D3D12_RESOURCE_STATE_RESOLVE_DEST) |
+                                      uint32_t(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+    if (before & unsafe_write)
+      return false;
+    if ((before & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) && pass_used_cbv_table_)
+      return false;
+    if ((before & (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) &&
+        pass_used_srv_table_)
+      return false;
+    return true;
+  }
+
+  void
+  CopyBufferRegionImpl(
+      ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount,
+      bool allow_hoist
   ) {
     if (RejectInRenderPass())
       return;
@@ -2595,8 +2816,33 @@ public:
     if (!pDstBuffer || !pSrcBuffer)
       return;
     Hoisted hoisted{this};
-    if (!PreCopy(hoisted, pDstBuffer, 0, pSrcBuffer, 0))
+    if (allow_hoist) {
+      auto render = allocator_->encoder_current;
+      D3D12_HEAP_PROPERTIES src_heap{};
+      bool src_is_upload = SUCCEEDED(pSrcBuffer->GetHeapProperties(&src_heap, nullptr)) &&
+                           src_heap.Type == D3D12_HEAP_TYPE_UPLOAD;
+      bool left_before_ok = HoistsCopies() && render && render->type == EncoderType::Render && render == targets_pass_ &&
+                            !predication_region_ && allocator_->settle_after_ != render &&
+                            LeftBefore(pDstBuffer, 0, D3D12_RESOURCE_STATE_COPY_DEST) &&
+                            (src_is_upload || LeftBefore(pSrcBuffer, 0, D3D12_RESOURCE_STATE_COPY_SOURCE));
+      uint64_t dst_va_begin = 0, dst_va_end = 0;
+      if (left_before_ok) {
+        HoistIntoPrePass(hoisted, render);
+        if (HoistsBufferUploads()) {
+          RecordPassResourceRange(pDstBuffer, DstOffset, ByteCount);
+          if (!src_is_upload)
+            RecordPassResourceRange(pSrcBuffer, SrcOffset, ByteCount);
+        }
+      } else if (CanHoistBufferUpload(render, pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, ByteCount, src_is_upload,
+                                      dst_va_begin, dst_va_end)) {
+        HoistIntoPrePass(hoisted, render);
+        RecordPassBufferRange(dst_va_begin, dst_va_end);
+      } else if (!PreBlit()) {
+        return;
+      }
+    } else if (!PreBlit()) {
       return;
+    }
 
     obj_handle_t src = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer->current()->buffer();
     obj_handle_t dst = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current()->buffer();
@@ -2618,6 +2864,13 @@ public:
     cmd_cp.src_offset = SrcOffset;
     cmd_cp.dst_offset = DstOffset;
     cmd_cp.copy_length = ByteCount;
+  }
+
+  void STDMETHODCALLTYPE
+  CopyBufferRegion(
+      ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
+  ) {
+    CopyBufferRegionImpl(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, ByteCount, true);
   };
 
   // a copy between textures. Metal copies within one format: formats of one type group copy from a view of the source
@@ -2733,6 +2986,11 @@ public:
       if (!PreCopy(hoisted, pDst->pResource, pDst->SubresourceIndex, pSrc->pResource,
                    pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? pSrc->SubresourceIndex : 0))
         return;
+      if (hoisted.render && HoistsBufferUploads() && pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+        D3D12_HEAP_PROPERTIES src_heap{};
+        if (FAILED(pSrc->pResource->GetHeapProperties(&src_heap, nullptr)) || src_heap.Type != D3D12_HEAP_TYPE_UPLOAD)
+          RecordPassResourceRange(pSrc->pResource, 0, UINT64_MAX);
+      }
     } else if (!PreBlit())
       return;
 
@@ -3012,6 +3270,12 @@ public:
       return;
 
     if (DstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+      if (hoisted.render && HoistsBufferUploads()) {
+        RecordPassResourceRange(pDstResource, 0, SrcDesc.Width);
+        D3D12_HEAP_PROPERTIES src_heap{};
+        if (FAILED(pSrcResource->GetHeapProperties(&src_heap, nullptr)) || src_heap.Type != D3D12_HEAP_TYPE_UPLOAD)
+          RecordPassResourceRange(pSrcResource, 0, SrcDesc.Width);
+      }
       auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
       cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
       cmd_cp.copy_length = SrcDesc.Width;
@@ -3416,6 +3680,7 @@ public:
       if (std::ranges::all_of(std::span(barriers, Count), [&](auto &barrier) { return KeptByAliasing(barrier); })) {
         clears_.clear();
         named_.clear();
+        pass_opaque_buffer_reads_ = true;
         allocator_->encoder_current->late = false;
         allocator_->SettleAround();
         return;
@@ -3430,15 +3695,34 @@ public:
     barrier_serial_++;
     bool ordered = false;
     for (auto &barrier : std::span(barriers, Count)) {
-      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
+      bool in_render = allocator_->encoder_current && allocator_->encoder_current == targets_pass_ &&
+                       allocator_->encoder_current->type == EncoderType::Render;
+      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
         clear_joinable_ = false, va_found_ = nullptr;
-      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+        if (in_render)
+          pass_opaque_buffer_reads_ = true;
+      }
+      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
         BarrierLeaves(barrier.Transition.pResource, barrier.Transition.Subresource,
                       barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY ? D3D12_RESOURCE_STATES(0)
                                                                             : barrier.Transition.StateAfter);
-      else
+        if (in_render && HoistsBufferUploads() && barrier.Transition.pResource) {
+          auto &st = pass_barriers_[barrier.Transition.pResource];
+          if (barrier.Transition.StateBefore == D3D12_RESOURCE_STATE_COMMON)
+            st.saw_common = true;
+          else
+            st.seen_before |= uint32_t(barrier.Transition.StateBefore);
+        }
+      } else {
         BarrierLeaves(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV ? barrier.UAV.pResource : nullptr,
                       D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(0));
+        if (in_render && barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+          if (barrier.UAV.pResource)
+            pass_barriers_[barrier.UAV.pResource].blocked = true;
+          else
+            pass_opaque_buffer_reads_ = true;
+        }
+      }
       if (!clears_.empty())
         BarrierNames(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? barrier.Transition.pResource
                      : barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV      ? barrier.UAV.pResource
@@ -4571,6 +4855,8 @@ public:
     if (before) {
       allocator_->encoder_current = render;
       render->late = false;
+      if (HoistsBufferUploads())
+        RecordPassResourceRange(pBuffer, AlignedBufferOffset, sizeof(UINT64));
     }
   };
 
@@ -4759,6 +5045,20 @@ public:
     DrawCallStatus status = PreDraw(encode_binding);
     if (status == DrawCallStatus::Invalid)
       return;
+    if (HoistsBufferUploads() && !pass_opaque_buffer_reads_) {
+      RecordPassResourceRange(pArgBuffer, ArgBufferOffset, UINT64_MAX);
+      if (pCountBuffer)
+        RecordPassResourceRange(pCountBuffer, CountBufferOffset, sizeof(UINT));
+      if (sig->UpdateRootArguments || sig->UpdateVertexBuffers || sig->UpdateIndexBuffer) {
+        pass_opaque_buffer_reads_ = true;
+      } else if (sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED && index_view_.BufferLocation &&
+                 index_view_.SizeInBytes &&
+                 (index_view_.BufferLocation != pass_last_ib_va_ || index_view_.SizeInBytes != pass_last_ib_size_)) {
+        RecordPassBufferRange(index_view_.BufferLocation, SatAdd(index_view_.BufferLocation, index_view_.SizeInBytes));
+        pass_last_ib_va_ = index_view_.BufferLocation;
+        pass_last_ib_size_ = index_view_.SizeInBytes;
+      }
+    }
     if (status != DrawCallStatus::Ordinary) {
       IMPLEMENT_ME // TODO: (potential) emulated pipeline
     }
@@ -4994,7 +5294,7 @@ public:
       ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges
   ) {
     // the element is copied whole, after the list's work before it, which is where its dependents were written
-    CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, sizeof(UINT));
+    CopyBufferRegionImpl(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, sizeof(UINT), false);
   }
 
   void STDMETHODCALLTYPE
@@ -5002,7 +5302,7 @@ public:
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies,
       ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges
   ) {
-    CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, sizeof(UINT64));
+    CopyBufferRegionImpl(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, sizeof(UINT64), false);
   }
 
   void STDMETHODCALLTYPE
@@ -6302,6 +6602,9 @@ public:
   void
   OrderEnhancedBarriers(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
     WriteMarkers();
+    used_enhanced_barriers_ = true;
+    if (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Render)
+      pass_opaque_buffer_reads_ = true;
     barrier_serial_++;
     constexpr auto pixels =
         D3D12_BARRIER_SYNC_PIXEL_SHADING | D3D12_BARRIER_SYNC_DEPTH_STENCIL | D3D12_BARRIER_SYNC_RENDER_TARGET;

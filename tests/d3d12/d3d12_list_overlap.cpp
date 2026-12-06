@@ -45,13 +45,14 @@ uint read_srv(float4 position : SV_Position) : SV_Target {
 }
 )hlsl";
 
-enum Case { Draw, BarrierBefore, BarrierAfter, Calls, CallsDispatchThenDraw, CallsReadThenWrite, Cases };
+enum Case { Draw, BarrierBefore, BarrierAfter, Calls, CallsDispatchThenDraw, CallsReadThenWrite, MidPassUpload, Cases };
 static const char *names[] = {"a draw in the next list",
                               "a barrier ending the list",
                               "a barrier beginning the next list",
                               "the next call, without a barrier",
                               "a dispatch then draw followed by a call reading the dispatch's buffer",
-                              "a draw reading a buffer followed by a call writing it through a UAV"};
+                              "a draw reading a buffer followed by a call writing it through a UAV",
+                              "mid-pass buffer uploads (safe hoist and conflicting write-after-read)"};
 
 int
 main(int argc, char **argv) {
@@ -207,7 +208,10 @@ main(int argc, char **argv) {
   }
   shared_buf = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COMMON,
                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-  CHECK(shared_buf ? S_OK : E_FAIL);
+  auto upload_src = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, bytes * 2, D3D12_RESOURCE_STATE_GENERIC_READ);
+  auto upload_dst = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COMMON);
+  auto fresh_dst = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COMMON);
+  CHECK(shared_buf && upload_src && upload_dst && fresh_dst ? S_OK : E_FAIL);
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
   UINT64 image_bytes;
   device->GetCopyableFootprints(&color_desc, 0, 1, 0, &footprint, nullptr, nullptr, &image_bytes);
@@ -222,14 +226,14 @@ main(int argc, char **argv) {
       list->SetComputeRoot32BitConstants(0, UINT(std::size(values)), values, 0);
   };
   auto draw = [&](ID3D12GraphicsCommandList *list, ID3D12PipelineState *pipeline, UINT value, UINT iterations,
-                  ID3D12Resource *uav_buf = nullptr, ID3D12Resource *srv_buf = nullptr) {
+                  ID3D12Resource *uav_buf = nullptr, ID3D12Resource *srv_buf = nullptr,
+                  D3D12_RECT scissor = {0, 0, LONG(size), LONG(size)}) {
     list->SetPipelineState(pipeline);
     list->SetGraphicsRootUnorderedAccessView(1, (uav_buf ? uav_buf : written.Get())->GetGPUVirtualAddress());
     if (srv_buf)
       list->SetGraphicsRootShaderResourceView(3, srv_buf->GetGPUVirtualAddress());
     list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     D3D12_VIEWPORT viewport{0, 0, float(size), float(size), 0, 1};
-    D3D12_RECT scissor{0, 0, LONG(size), LONG(size)};
     list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &scissor);
     constants(list, true, value, iterations);
@@ -260,6 +264,19 @@ main(int argc, char **argv) {
         const float zero[4] = {};
         setup->ClearRenderTargetView(rtv, zero, 0, nullptr);
         CHECK(submit(device.Get(), queue.Get(), setup));
+      } else if (c == MidPassUpload) {
+        UINT *mapped_up;
+        CHECK(upload_src->Map(0, nullptr, (void **)&mapped_up));
+        std::fill_n(mapped_up, elements, value);
+        std::fill_n(mapped_up + elements, elements, value + 7);
+        upload_src->Unmap(0, nullptr);
+        CHECK(begin(2));
+        auto setup = lists[2].Get();
+        setup->CopyBufferRegion(upload_dst.Get(), 0, upload_src.Get(), 0, bytes);
+        transition(setup, upload_dst.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        const float zero[4] = {};
+        setup->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        CHECK(submit(device.Get(), queue.Get(), setup));
       }
       CHECK(begin(0));
       CHECK(begin(1));
@@ -281,6 +298,20 @@ main(int argc, char **argv) {
         // call 2 must wait for call 1's reads instead of joining its render encoder
         draw(first, reading.Get(), 0, work, nullptr, shared_buf.Get());
         draw(second, writing_masked.Get(), value + 7, 0, shared_buf.Get());
+      } else if (c == MidPassUpload) {
+        // draw 1 slowly reads upload_dst on the left half; fresh_dst is an un-barriered safe mid-pass upload, while
+        // upload_dst is overwritten mid-pass and must not hoist ahead of draw 1
+        draw(first, reading.Get(), 0, work, nullptr, upload_dst.Get(), {0, 0, LONG(size / 2), LONG(size)});
+        first->CopyBufferRegion(fresh_dst.Get(), 0, upload_src.Get(), bytes, bytes);
+        transition(first, fresh_dst.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        transition(first, upload_dst.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(upload_dst.Get(), 0, upload_src.Get(), bytes, bytes);
+        transition(first, upload_dst.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        draw(first, reading.Get(), 0, 0, nullptr, upload_dst.Get(), {LONG(size / 2), 0, LONG(size), LONG(size / 2)});
+        draw(first, reading.Get(), 0, 0, nullptr, fresh_dst.Get(),
+             {LONG(size / 2), LONG(size / 2), LONG(size), LONG(size)});
+        transition(first, upload_dst.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        transition(first, fresh_dst.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
       } else {
         // a dispatch ignores the pixel waits of the draws before it: only an ordered pass waits for their pixels' UAV
         // writes. the barrier ends the draws' pass
@@ -298,13 +329,15 @@ main(int argc, char **argv) {
       if (c == Calls || c == CallsDispatchThenDraw || c == CallsReadThenWrite) {
         queue->ExecuteCommandLists(1, ran);
         CHECK(run(1, ran + 1));
+      } else if (c == MidPassUpload) {
+        CHECK(run(1, ran));
       } else {
         CHECK(run(2, ran));
       }
       CHECK(forget(readback.Get()));
       CHECK(begin(2));
       auto back = lists[2].Get();
-      const bool reads_color = c == Draw || c == CallsDispatchThenDraw || c == CallsReadThenWrite;
+      const bool reads_color = c == Draw || c == CallsDispatchThenDraw || c == CallsReadThenWrite || c == MidPassUpload;
       if (reads_color) {
         transition(back, color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION src{color.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
@@ -320,16 +353,17 @@ main(int argc, char **argv) {
       CHECK(submit(device.Get(), queue.Get(), back));
       BYTE *mapped;
       CHECK(readback->Map(0, nullptr, (void **)&mapped));
-      UINT wrong = 0, got_first = 0, want = c == Draw ? quick : value + 1;
+      UINT wrong = 0, got_first = 0, want_first = 0;
       for (UINT e = 0; e < elements; e++) {
         UINT got;
+        UINT want = c == Draw ? quick : (c == MidPassUpload && (e % size) >= size / 2 ? value + 8 : value + 1);
         auto offset = reads_color ? (e / size) * footprint.Footprint.RowPitch + (e % size) * sizeof(UINT) : e * sizeof(UINT);
         memcpy(&got, mapped + offset, sizeof(UINT));
         if (got != want && !wrong++)
-          got_first = got;
+          got_first = got, want_first = want;
       }
       readback->Unmap(0, nullptr);
-      expect(!wrong, "repeat %u: %u of %u wrong, the first %u, want %u", r, wrong, elements, got_first, want);
+      expect(!wrong, "repeat %u: %u of %u wrong, the first %u, want %u", r, wrong, elements, got_first, want_first);
     }
   }
   return verdict();

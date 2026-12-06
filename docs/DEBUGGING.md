@@ -228,6 +228,9 @@ can hide the synchronization fault being sought. `MULLION_D3D12_BATCH_SUBMIT=0` 
 fence signal, tile mappings, or a safety cap (`MULLION_D3D12_BATCH_MAX_MS`, default 8 ms, sets the maximum batch age).
 `MULLION_D3D12_BATCH_CONTINUE_PASS=0` turns off continuing an open Metal render encoder across consecutive batched
 `ExecuteCommandLists` submissions (on by default when batching is on, off under `MULLION_D3D12_ISOLATE`).
+`MULLION_D3D12_HOIST_BUFFER_UPLOADS=0` turns off hoisting hazard-free mid-pass upload-heap to default-heap
+`CopyBufferRegion` calls into a pre-pass blit encoder (on by default unless `MULLION_D3D12_HOIST_COPIES=0` or
+`MULLION_D3D12_ISOLATE` is set).
 
 **The flight recorder** is always on ([`winemetal_thunks.c`](../src/winemetal/winemetal_thunks.c)). Each thread keeps
 its last records in memory: D3D12 submissions, command buffers with their Metal identities and completion status,
