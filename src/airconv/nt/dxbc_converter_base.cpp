@@ -2931,13 +2931,15 @@ Converter::SampleImplicit(
   }();
   if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact || air.noAnisoBias())
     return Biased();
+  auto Own = SamplerBiases.find(Bias);
+  bool OwnBias = Own != SamplerBiases.end() && Own->second == SamplerMetadata;
+  if (OwnBias && air.noAnisoSamplerBias())
+    return Biased();
   // a static sampler is known when the pipeline is made: one that is not anisotropic, or a sample whose only bias is
   // the sampler's own and that is none, reads Metal's own LOD. Metal's gradient sample below costs about twice its
   // implicit one (the probe's sample scenes on an M4)
   if (auto Known = KnownSamplers.find(SamplerMetadata); Known != KnownSamplers.end()) {
-    auto Own = SamplerBiases.find(Bias);
-    if (!Known->second.Anisotropic ||
-        (!Known->second.Biased && Own != SamplerBiases.end() && Own->second == SamplerMetadata))
+    if (!Known->second.Anisotropic || (!Known->second.Biased && OwnBias))
       return Biased();
   }
   auto Anisotropy = ir.CreateAnd(ir.CreateLShr(SamplerMetadata, SM50_SAMPLER_METADATA_ANISOTROPY),
@@ -2946,7 +2948,7 @@ Converter::SampleImplicit(
   if (auto Known = dyn_cast<ConstantInt>(Isotropic); Known && Known->isOne())
     return Biased();
   // as for a static sampler, a sample whose only bias is the sampler's own and that is none reads Metal's own LOD
-  if (auto Own = SamplerBiases.find(Bias); Own != SamplerBiases.end() && Own->second == SamplerMetadata)
+  if (OwnBias)
     Isotropic =
         ir.CreateOr(Isotropic, ir.CreateICmpEQ(ir.CreateTrunc(SamplerMetadata, ir.getInt16Ty()), ir.getInt16(0)));
   // MULLION_AIRCONV_SKIP=table-sampler-implicit: a sampler not known here always takes the gradients

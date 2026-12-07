@@ -541,6 +541,7 @@ convert_dxbc_vertex_hull_shader(
           .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
           .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
           .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
+          .noAnisoSamplerBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_SAMPLER_BIAS),
       },
       builder, nulldbg
   );
@@ -1331,6 +1332,7 @@ convert_dxbc_tesselator_domain_shader(
           .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
           .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
           .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
+          .noAnisoSamplerBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_SAMPLER_BIAS),
       },
       builder, nulldbg
   );
