@@ -527,6 +527,77 @@ public:
     return descriptors_[Index];
   }
 
+  DescriptorBufferRangeResult
+  GetDescriptorBufferRange(
+      UINT Index, bool check_cbv, bool check_srv, uint64_t &va_begin, uint64_t &va_end
+  ) const override {
+    if (Index >= descriptors_.size())
+      return DescriptorBufferRangeResult::Unknown;
+    const auto &desc = descriptors_[Index];
+    switch (desc.type) {
+    case ShaderVisibleDescriptorType::Null:
+    case ShaderVisibleDescriptorType::SRVTexture:
+    case ShaderVisibleDescriptorType::UAVTexture:
+    case ShaderVisibleDescriptorType::UAVBuffer:
+    case ShaderVisibleDescriptorType::UAVTexelBuffer:
+      return DescriptorBufferRangeResult::None;
+    case ShaderVisibleDescriptorType::ConstantBuffer: {
+      if (!check_cbv)
+        return DescriptorBufferRangeResult::None;
+      const uint64_t addr = desc.ConstantBuffer.address;
+      const uint64_t size = desc.ConstantBuffer.size;
+      if (!addr || !size)
+        return DescriptorBufferRangeResult::None;
+      va_begin = addr;
+      va_end = addr > UINT64_MAX - size ? UINT64_MAX : addr + size;
+      return DescriptorBufferRangeResult::CBV;
+    }
+    case ShaderVisibleDescriptorType::SRVBuffer: {
+      if (!check_srv)
+        return DescriptorBufferRangeResult::None;
+      if (!desc.SRVBuffer.buffer)
+        return DescriptorBufferRangeResult::None;
+      if (!mapped_argument_buffer_)
+        return DescriptorBufferRangeResult::Unknown;
+      const uint64_t addr = mapped_argument_buffer_[Index].SRVBuffer.pointer;
+      const uint64_t size = mapped_argument_buffer_[Index].SRVBuffer.metadata;
+      if (addr == device_->GetNullBuffer())
+        return DescriptorBufferRangeResult::None;
+      if (!size)
+        return desc.SRVBuffer.slice.elementCount ? DescriptorBufferRangeResult::Unknown
+                                                 : DescriptorBufferRangeResult::None;
+      if (!addr)
+        return DescriptorBufferRangeResult::Unknown;
+      va_begin = addr;
+      va_end = addr > UINT64_MAX - size ? UINT64_MAX : addr + size;
+      return DescriptorBufferRangeResult::SRV;
+    }
+    case ShaderVisibleDescriptorType::SRVTexelBuffer: {
+      if (!check_srv)
+        return DescriptorBufferRangeResult::None;
+      if (!desc.SRVTexelBuffer.buffer)
+        return DescriptorBufferRangeResult::None;
+      if (!mapped_argument_buffer_)
+        return DescriptorBufferRangeResult::Unknown;
+      const uint64_t addr = mapped_argument_buffer_[Index].UAVTexelBuffer.padding[1];
+      const uint64_t size = desc.SRVTexelBuffer.slice.byteLength;
+      const uint32_t elements = desc.SRVTexelBuffer.slice.elementCount & ~SM50_TEXEL_BUFFER_METADATA_RGB32;
+      // ViewBytes (d3d12_buffer.cpp) clamps >= 4 GiB views to UINT32_MAX / Stride * Stride; the largest DXGI texel
+      // format is 16 bytes (R32G32B32A32), so any byteLength at or above that clamp floor may have been truncated
+      constexpr uint32_t kMaxTexelSizeBytes = 16;
+      constexpr uint32_t kViewBytesClampFloor = UINT32_MAX / kMaxTexelSizeBytes * kMaxTexelSizeBytes;
+      if (!size)
+        return elements ? DescriptorBufferRangeResult::Unknown : DescriptorBufferRangeResult::None;
+      if (!addr || size >= kViewBytesClampFloor)
+        return DescriptorBufferRangeResult::Unknown;
+      va_begin = addr;
+      va_end = addr > UINT64_MAX - size ? UINT64_MAX : addr + size;
+      return DescriptorBufferRangeResult::SRV;
+    }
+    }
+    return DescriptorBufferRangeResult::Unknown;
+  }
+
   static std::tuple<MTLD3D12DescriptorHeapImpl *, UINT>
   Find(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
     auto [heap, index] = GetShaderVisibleDescriptorHeap(pDevice, Handle);

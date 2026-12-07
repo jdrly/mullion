@@ -40,6 +40,7 @@
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -226,21 +227,133 @@ LabelForCapture(obj_handle_t object, const WCHAR *name) {
   MTLCommandEncoder_setLabel(object, string.handle);
 }
 
+constexpr uint8_t kBufferViewEverHadCBV = 1u << 0;
+constexpr uint8_t kBufferViewEverHadSRV = 1u << 1;
+
+// per-64 KiB heap granule (or single-entry committed buffer) view creation bitmask table; shared between a heap, its
+// placed buffers, device VA lookup, and deferred upload-hoist checks so aliased buffers observe each other's views
+struct BufferViewUsageTable {
+  static constexpr uint64_t kGranuleSize = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+  std::unique_ptr<std::atomic<uint8_t>[]> granules;
+  uint32_t count = 0;
+  // cleared if a placed heap ever observed non-linear Metal GPU VAs across its placed buffers
+  std::atomic<bool> linear_va{true};
+
+  explicit BufferViewUsageTable(uint32_t n) :
+      granules(n ? std::make_unique<std::atomic<uint8_t>[]>(n) : nullptr),
+      count(n) {
+    for (uint32_t i = 0; i < n; i++)
+      granules[i].store(0, std::memory_order_relaxed);
+  }
+
+  void
+  MarkRange(
+      uint32_t first, uint32_t last_inclusive, uint8_t bits, std::memory_order order = std::memory_order_seq_cst
+  ) {
+    if (!count || first >= count)
+      return;
+    const uint32_t end = std::min(last_inclusive, count - 1);
+    for (uint32_t i = first; i <= end; i++)
+      granules[i].fetch_or(bits, order);
+  }
+
+  void
+  MarkAll(uint8_t bits, std::memory_order order = std::memory_order_seq_cst) {
+    for (uint32_t i = 0; i < count; i++)
+      granules[i].fetch_or(bits, order);
+  }
+};
+
+struct BufferViewUsageRef {
+  std::shared_ptr<BufferViewUsageTable> table;
+  uint32_t first_granule = 0;
+  uint32_t granule_count = 0;
+  uint64_t heap_offset = 0;
+  bool is_placed = false;
+
+  explicit operator bool() const {
+    return table && granule_count && first_granule < table->count && granule_count <= table->count - first_granule;
+  }
+
+  bool
+  IsLinearVA() const {
+    return *this && table->linear_va.load(std::memory_order_acquire);
+  }
+
+  uint8_t
+  Load(std::memory_order order = std::memory_order_acquire) const {
+    if (!*this)
+      return kBufferViewEverHadCBV | kBufferViewEverHadSRV;
+    uint8_t bits = 0;
+    for (uint32_t i = 0; i < granule_count; i++) {
+      bits |= table->granules[first_granule + i].load(order);
+      if (bits == (kBufferViewEverHadCBV | kBufferViewEverHadSRV))
+        break;
+    }
+    return bits;
+  }
+
+  BufferViewUsageRef
+  Subrange(uint64_t byte_offset, uint64_t byte_length) const {
+    if (!*this)
+      return {};
+    if (!is_placed || granule_count == 1)
+      return *this;
+    if (!byte_length || byte_offset > UINT64_MAX - heap_offset)
+      return *this;
+    const uint64_t start_byte = heap_offset + byte_offset;
+    const uint64_t end_byte = start_byte > UINT64_MAX - byte_length ? UINT64_MAX : start_byte + byte_length;
+    const uint64_t first = start_byte / BufferViewUsageTable::kGranuleSize;
+    const uint64_t last = (end_byte - 1) / BufferViewUsageTable::kGranuleSize;
+    const uint64_t max_g = uint64_t(first_granule) + granule_count - 1;
+    if (first < first_granule || last > max_g || first > last)
+      return *this;
+    return {table, uint32_t(first), uint32_t(last - first + 1), start_byte, true};
+  }
+
+  void
+  MarkSubrange(
+      uint64_t byte_offset, uint64_t byte_length, uint64_t resource_length, uint8_t bits,
+      std::memory_order order = std::memory_order_seq_cst
+  ) const {
+    if (!*this)
+      return;
+    if (!is_placed || granule_count == 1) {
+      table->granules[first_granule].fetch_or(bits, order);
+      return;
+    }
+    if (!byte_length || byte_offset >= resource_length || byte_offset > UINT64_MAX - heap_offset) {
+      table->MarkRange(first_granule, first_granule + granule_count - 1, bits, order);
+      return;
+    }
+    const uint64_t clamped = std::min(byte_length, resource_length - byte_offset);
+    const uint64_t start_byte = heap_offset + byte_offset;
+    const uint64_t end_byte = start_byte > UINT64_MAX - clamped ? UINT64_MAX : start_byte + clamped;
+    const uint64_t first = start_byte / BufferViewUsageTable::kGranuleSize;
+    const uint64_t last = (end_byte - 1) / BufferViewUsageTable::kGranuleSize;
+    const uint64_t max_g = uint64_t(first_granule) + granule_count - 1;
+    if (first < first_granule || last > max_g || first > last) {
+      table->MarkRange(first_granule, first_granule + granule_count - 1, bits, order);
+      return;
+    }
+    table->MarkRange(uint32_t(first), uint32_t(last), bits, order);
+  }
+};
+
 class MTLD3D12Resource : public ID3D12Resource2 {
 public:
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
   Rc<Texture> texture;
   Rc<Buffer> buffer;
-  // per-buffer descriptor view creation flags; null for textures and for placed, reserved, imported or shared buffers,
-  // which report both bits conservatively so aliasing cannot bypass upload-hoist hazard checks
-  static constexpr uint8_t kEverHadCBV = 1u << 0;
-  static constexpr uint8_t kEverHadSRV = 1u << 1;
-  std::shared_ptr<std::atomic<uint8_t>> buffer_view_usage;
+  // per-buffer (or placed-heap 64 KiB granule) descriptor view creation flags; empty for textures and for reserved,
+  // imported, shared, cross-adapter or write-watch buffers, which report both bits conservatively
+  static constexpr uint8_t kEverHadCBV = kBufferViewEverHadCBV;
+  static constexpr uint8_t kEverHadSRV = kBufferViewEverHadSRV;
+  BufferViewUsageRef buffer_view_usage;
   uint8_t
-  BufferViewUsage() const {
-    return buffer_view_usage ? buffer_view_usage->load(std::memory_order_acquire)
-                             : uint8_t(kEverHadCBV | kEverHadSRV);
+  BufferViewUsage(uint64_t offset, uint64_t length) const {
+    return buffer_view_usage.Subrange(offset, length).Load(std::memory_order_acquire);
   }
   // which of a reserved texture's tiles are mapped, as D3D12 numbers them (MTLD3D12CommandQueue::Settle)
   std::vector<bool> mapped_tiles;
@@ -380,6 +493,11 @@ public:
   // a heap of textures alone that the CPU never reaches is private, as its textures then are (Metal places only
   // resources of the heap's storage mode)
   bool private_storage = false;
+  // 64 KiB granule view-usage table for non-shared DEFAULT heaps that can hold placed buffers
+  std::shared_ptr<BufferViewUsageTable> buffer_view_usage;
+  uint64_t buffer_view_usage_size = 0;
+  // Metal GPU VA base registered in MTLD3D12DeviceImpl::view_usage_map_ under va_lock_
+  uint64_t view_usage_va_base = 0;
 };
 
 // the event object an app's handle names, for a signal that may come after the app has closed its handle: Windows
@@ -543,6 +661,19 @@ public:
   // (version 1.0 tables, version 1.1 DESCRIPTORS_VOLATILE ranges, or directly indexed resource heaps)
   bool LateCBVs = false;
   bool LateSRVs = false;
+  // bounded CBV/SRV descriptor-table ranges for exact VA overlap checks; unbounded ranges or directly indexed heaps
+  // set the corresponding opaque flags below
+  struct TableViewRange {
+    uint32_t param_index = 0;
+    uint32_t offset = 0;
+    uint32_t count = 0;
+    bool is_cbv = false;
+    bool is_srv = false;
+  };
+  std::span<const TableViewRange> TableViewRanges;
+  bool UnboundedCBVTable = false;
+  bool UnboundedSRVTable = false;
+  bool DirectlyIndexedResources = false;
   // the root argument holding the lock table of 64-bit atomics (MTLD3D12Device::GetAtomicLocks), in every one
   uint32_t AtomicLocksQword;
   // the most any root signature uploads: a qword per parameter (a DWORD of root cost at least), then the two heaps and
@@ -860,9 +991,67 @@ struct PsoPatchList {
 };
 
 struct DeferredHoistCheck {
-  std::shared_ptr<std::atomic<uint8_t>> usage;
+  BufferViewUsageRef usage;
+  uint64_t dst_va_begin = 0;
+  uint64_t dst_va_end = 0;
   uint8_t required_absent = 0;
 };
+
+struct DeferredHoistTableSlice {
+  Com<MTLD3D12DescriptorHeap, false> heap;
+  uint32_t start_index = 0;
+  uint32_t descriptor_count = 0;
+  bool is_cbv = false;
+  bool is_srv = false;
+};
+
+struct DeferredHoistExactCheck {
+  uint64_t begin = 0;
+  uint64_t end = 0;
+  bool need_cbv = false;
+  bool need_srv = false;
+};
+
+// true if any CBV or buffer SRV descriptor in `slices` overlaps (or fails closed on) any matching check in `checks`
+inline bool
+TableSlicesOverlapChecks(
+    std::span<const DeferredHoistTableSlice> slices, std::span<const DeferredHoistExactCheck> checks
+) {
+  bool need_any_cbv = false;
+  bool need_any_srv = false;
+  for (const auto &check : checks) {
+    if (check.begin >= check.end)
+      return true;
+    need_any_cbv |= check.need_cbv;
+    need_any_srv |= check.need_srv;
+  }
+  if (!need_any_cbv && !need_any_srv)
+    return false;
+  for (const auto &slice : slices) {
+    const bool slice_cbv = slice.is_cbv && need_any_cbv;
+    const bool slice_srv = slice.is_srv && need_any_srv;
+    if (!slice_cbv && !slice_srv)
+      continue;
+    if (!slice.heap)
+      return true;
+    for (uint32_t j = 0; j < slice.descriptor_count; j++) {
+      uint64_t va_begin = 0, va_end = 0;
+      const auto res =
+          slice.heap->GetDescriptorBufferRange(slice.start_index + j, slice_cbv, slice_srv, va_begin, va_end);
+      if (res == DescriptorBufferRangeResult::Unknown)
+        return true;
+      if (res == DescriptorBufferRangeResult::None)
+        continue;
+      for (const auto &check : checks) {
+        const bool match = (res == DescriptorBufferRangeResult::CBV && check.need_cbv) ||
+                           (res == DescriptorBufferRangeResult::SRV && check.need_srv);
+        if (match && va_begin < check.end && check.begin < va_end)
+          return true;
+      }
+    }
+  }
+  return false;
+}
 
 // immutable candidate recorded on a closed list when a trailing upload blit failed record-time hoisting solely because
 // the preceding render pass used volatile/directly-indexed CBV or SRV tables; evaluated synchronously at
@@ -873,6 +1062,9 @@ struct DeferredHoistCandidate {
   // trailing ordered Null encoder appended by Close(), omitted when `blit` hoists and no other ordering point remains
   EncoderData *trailing_order_null = nullptr;
   std::vector<DeferredHoistCheck> checks;
+  std::vector<DeferredHoistTableSlice> table_slices;
+  bool cbv_table_opaque = false;
+  bool srv_table_opaque = false;
 };
 
 // timestamp queries sample the GPU's clock into counter sample buffers. Metal makes few of them, with few samples
@@ -1157,6 +1349,8 @@ public:
   virtual HRESULT UnregisterResidencyAndVA(BufferAllocation *allocation) = 0;
   // the address alone, and what ends with it (the buffer's acceleration structures)
   virtual void UnregisterVA(BufferAllocation *allocation) = 0;
+  virtual void RegisterHeapViewUsage(MTLD3D12Heap *heap, uint64_t offset, uint64_t buffer_va) = 0;
+  virtual void UnregisterHeapViewUsage(MTLD3D12Heap *heap) = 0;
 
   // committed textures made with D3D12_HEAP_FLAG_CREATE_NOT_ZEROED and released lately, with their memory still
   // resident: a texture of the same description made so next takes one instead of new memory, which the kernel wires

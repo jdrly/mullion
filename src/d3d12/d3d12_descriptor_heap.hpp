@@ -138,8 +138,18 @@ struct ShaderVisibleDescriptorCPUStorage {
   ShaderVisibleDescriptorCPUStorage() : type(ShaderVisibleDescriptorType::Null) {}
 };
 
+enum class DescriptorBufferRangeResult : uint8_t {
+  None,
+  CBV,
+  SRV,
+  Unknown,
+};
+
 class alignas(MULLION_PAGE_SIZE) MTLD3D12DescriptorHeap : public ID3D12DescriptorHeap {
 public:
+  virtual void AddRefPrivate() = 0;
+  virtual void ReleasePrivate() = 0;
+
   virtual HRESULT AddShaderResourceView(
       UINT Index, Texture *Texture, TextureViewKey View, FLOAT ResourceMinLODClamp, std::array<float, 2> BorderRange,
       bool Multisample
@@ -171,6 +181,12 @@ public:
   virtual HRESULT AddUnorderedAccessView(UINT Index, D3D12_UNORDERED_ACCESS_VIEW_DESC const *pDesc) = 0;
 
   virtual ShaderVisibleDescriptorCPUStorage const &GetDescriptor(UINT Index) = 0;
+
+  // exact GPU VA range [va_begin, va_end) of a CBV or buffer SRV descriptor without dereferencing Buffer *, or Unknown
+  // when out of bounds or the buffer VA/range cannot be determined
+  virtual DescriptorBufferRangeResult GetDescriptorBufferRange(
+      UINT Index, bool check_cbv, bool check_srv, uint64_t &va_begin, uint64_t &va_end
+  ) const = 0;
 };
 
 class alignas(MULLION_PAGE_SIZE) MTLD3D12SamplerDescriptorHeap : public ID3D12DescriptorHeap {

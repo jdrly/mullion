@@ -2023,12 +2023,23 @@ public:
         patches.push_back(list->pso_patches);
       if (const auto &cand = list->deferred_hoist; cand && cand->render && cand->blit) {
         bool ok = true;
+        std::vector<DeferredHoistExactCheck> exact_checks;
         for (const auto &check : cand->checks) {
-          if (!check.usage || (check.usage->load(std::memory_order_acquire) & check.required_absent)) {
+          const uint8_t live_usage = check.usage.Load(std::memory_order_acquire);
+          const uint8_t conflict = live_usage & check.required_absent;
+          if (!conflict)
+            continue;
+          const bool need_cbv = (conflict & MTLD3D12Resource::kEverHadCBV) != 0;
+          const bool need_srv = (conflict & MTLD3D12Resource::kEverHadSRV) != 0;
+          if ((need_cbv && cand->cbv_table_opaque) || (need_srv && cand->srv_table_opaque) ||
+              !check.usage.IsLinearVA() || check.dst_va_begin >= check.dst_va_end) {
             ok = false;
             break;
           }
+          exact_checks.push_back({check.dst_va_begin, check.dst_va_end, need_cbv, need_srv});
         }
+        if (ok && !exact_checks.empty() && TableSlicesOverlapChecks(cand->table_slices, exact_checks))
+          ok = false;
         if (ok) {
           if (hoists.empty())
             hoists.resize(Count);

@@ -117,12 +117,31 @@ public:
       buffer->rename(buffer->allocate(flags));
     if (!buffer->current()->buffer())
       return FAIL(E_OUTOFMEMORY);
-    // placed, reserved, imported, shared and write-watch buffers leave buffer_view_usage null so they stay conservative
+    // reserved, imported, shared, cross-adapter and write-watch buffers leave buffer_view_usage empty so they stay
+    // conservative; placed buffers on eligible DEFAULT heaps bind to the heap's 64 KiB granules so aliased buffers
+    // share atomic state while disjoint ones track independently
     const bool may_alias =
-        Reserved || pHeap ||
-        (HeapFlags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER | D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH));
-    if (!may_alias)
-      buffer_view_usage = std::make_shared<std::atomic<uint8_t>>(0);
+        Reserved ||
+        (HeapFlags &
+         (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER | D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH));
+    if (!may_alias) {
+      if (!pHeap) {
+        buffer_view_usage = {std::make_shared<BufferViewUsageTable>(1), 0, 1, 0, false};
+      } else if (!pHeap->memory && pHeap->buffer_view_usage && pHeap->buffer_view_usage_size) {
+        const uint64_t alloc_len = buffer->current()->info().length;
+        if (alloc_len && Offset <= pHeap->buffer_view_usage_size &&
+            alloc_len <= pHeap->buffer_view_usage_size - Offset) {
+          const uint64_t first_g = Offset / BufferViewUsageTable::kGranuleSize;
+          const uint64_t last_g = (Offset + alloc_len - 1) / BufferViewUsageTable::kGranuleSize;
+          if (last_g < pHeap->buffer_view_usage->count) {
+            buffer_view_usage = {
+                pHeap->buffer_view_usage, uint32_t(first_g), uint32_t(last_g - first_g + 1), Offset, true
+            };
+            device_->RegisterHeapViewUsage(pHeap, Offset, buffer->current()->gpuAddress());
+          }
+        }
+      }
+    }
     device_->RegisterResidencyAndVA(buffer->current(), this);
     if ((imported_ = pHeap && pHeap->memory))
       device_->ImportedBuffer(true);
@@ -241,8 +260,17 @@ public:
       Slice.elementCount = ViewDesc.Buffer.NumElements;
       Slice.byteOffset = ViewDesc.Buffer.FirstElement * Stride;
       Slice.byteLength = ViewBytes(ViewDesc.Buffer.NumElements, Stride);
-      if (buffer_view_usage)
-        buffer_view_usage->fetch_or(kEverHadSRV, std::memory_order_seq_cst);
+      if (buffer_view_usage) {
+        const uint64_t alloc_len = buffer->current()->info().length;
+        const bool off_overflow = Stride && ViewDesc.Buffer.FirstElement > UINT64_MAX / Stride;
+        const uint64_t full_len = Stride && ViewDesc.Buffer.NumElements > UINT64_MAX / Stride
+                                      ? alloc_len
+                                      : uint64_t(ViewDesc.Buffer.NumElements) * Stride;
+        buffer_view_usage.MarkSubrange(
+            off_overflow ? alloc_len : Slice.byteOffset, off_overflow ? 0 : full_len, alloc_len, kEverHadSRV,
+            std::memory_order_seq_cst
+        );
+      }
       return Heap->AddShaderResourceView(Index, buffer.ptr(), Slice);
     }
 
@@ -264,8 +292,18 @@ public:
     Slice.byteLength = ViewBytes(ViewDesc.Buffer.NumElements, Format.BytesPerTexel);
 
     auto view = buffer->createView(view_descriptor);
-    if (buffer_view_usage)
-      buffer_view_usage->fetch_or(kEverHadSRV, std::memory_order_seq_cst);
+    if (buffer_view_usage) {
+      const uint64_t alloc_len = buffer->current()->info().length;
+      const uint64_t stride = Format.BytesPerTexel;
+      const bool off_overflow = stride && ViewDesc.Buffer.FirstElement > UINT64_MAX / stride;
+      const uint64_t full_len = stride && ViewDesc.Buffer.NumElements > UINT64_MAX / stride
+                                    ? alloc_len
+                                    : uint64_t(ViewDesc.Buffer.NumElements) * stride;
+      buffer_view_usage.MarkSubrange(
+          off_overflow ? alloc_len : Slice.byteOffset, off_overflow ? 0 : full_len, alloc_len, kEverHadSRV,
+          std::memory_order_seq_cst
+      );
+    }
     return Heap->AddShaderResourceView(Index, buffer.ptr(), view, Slice);
   };
 

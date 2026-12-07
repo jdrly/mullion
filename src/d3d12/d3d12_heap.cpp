@@ -32,6 +32,7 @@ public:
 
   // with what is placed on it, which work in flight may use
   ~MTLD3D12HeapImpl() {
+    device_->UnregisterHeapViewUsage(this);
     if (heap)
       EndAfterWorkInFlight(device_, [device = device_, heap = std::move(heap)] { device->UnregisterResidency(heap); });
   }
@@ -114,6 +115,16 @@ public:
       return FAIL(E_OUTOFMEMORY);
 
     device_->RegisterResidency(heap);
+
+    if (desc_.Properties.Type == D3D12_HEAP_TYPE_DEFAULT &&
+        !(desc_.Flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER |
+                         D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH | D3D12_HEAP_FLAG_DENY_BUFFERS))) {
+      const uint64_t granules = (size_aligned - 1) / BufferViewUsageTable::kGranuleSize + 1;
+      if (granules <= UINT32_MAX) {
+        buffer_view_usage = std::make_shared<BufferViewUsageTable>(uint32_t(granules));
+        buffer_view_usage_size = size_aligned;
+      }
+    }
 
     return S_OK;
   }
