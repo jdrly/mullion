@@ -108,6 +108,12 @@ test('host_position_invariance',
                 dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
+test('host_dead_vertex_outputs',
+     executable('host_dead_vertex_outputs', 'dead_vertex_outputs.cpp',
+                include_directories : llvm_include_path_darwin,
+                dependencies : airconv_host_dep,
+                cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host', timeout : 120)
 test('host_metallib_header',
      executable('host_metallib_header', 'metallib_header.cpp', include_directories : llvm_include_path_darwin,
                 dependencies : airconv_host_dep,

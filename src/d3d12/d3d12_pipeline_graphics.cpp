@@ -535,7 +535,8 @@ CompileFunction(
     }
     case SM50_SHADER_GS_PASS_THROUGH: {
       auto &data = *(SM50_SHADER_GS_PASS_THROUGH_DATA *)arg;
-      hash(data.DataEncoded, data.RasterizationDisabled, data.ClipDistanceVaryings, data.CullDistanceVaryings);
+      hash(data.DataEncoded, data.RasterizationDisabled, data.ClipDistanceVaryings, data.CullDistanceVaryings,
+           data.DeadOutputs);
       break;
     }
     case SM50_SHADER_PSO_TESSELLATOR: {
@@ -1816,6 +1817,10 @@ public:
     clip_data.DataEncoded = ~0u;
     clip_data.ClipDistanceVaryings = clips;
     clip_data.CullDistanceVaryings = culls;
+    clip_data.DeadOutputs = !mesh_shader && !geometry_shader && !tessellation && !stream_output && !conservative &&
+                                    pixel_shader && !ref_ps.PixelShader.Barycentrics
+                                ? ref_vs.UserVaryingOutputs & ~ref_ps.PixelShader.UsedInputs
+                                : 0;
     clip_data.next = &common;
     uses_uav = (mesh_shader ? ref_ms.UAVSlotMask | (AS.pShaderBytecode ? ref_as.UAVSlotMask : 0) : ref_vs.UAVSlotMask) ||
                (tessellation && (ref_hs.UAVSlotMask || ref_ds.UAVSlotMask)) ||
