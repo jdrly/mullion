@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "nt/air_builder.hpp"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
@@ -433,8 +434,27 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
 
   // MPM.addPass(VerifierPass());
 
+  // IPSCCPPass and GlobalOptPass assume single-threaded ownership of local globals when barriers do not take their
+  // addresses; keep defined threadgroup (address space 3) globals external across MPM.run() and demote them back
+  // afterward so emitted AIR still has internal addrspace(3) globals
+  constexpr unsigned kThreadgroupAddressSpace = 3;
+  for (auto &G : M.globals())
+    if (G.getAddressSpace() == kThreadgroupAddressSpace && !G.isDeclaration() && G.hasLocalLinkage())
+      G.setLinkage(GlobalValue::ExternalLinkage);
+
   // Optimize the IR!
   MPM.run(M, MAM);
+
+  for (auto &G : make_early_inc_range(M.globals())) {
+    if (G.getAddressSpace() != kThreadgroupAddressSpace || G.isDeclaration())
+      continue;
+    G.removeDeadConstantUsers();
+    if (G.use_empty()) {
+      G.eraseFromParent();
+      continue;
+    }
+    G.setLinkage(GlobalValue::InternalLinkage);
+  }
   ContractOutsidePosition(M);
   AvoidNarrowedSignBitCounts(M);
   AvoidConstantDividends(M);

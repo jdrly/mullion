@@ -475,6 +475,17 @@ feedback_merge_skipped() {
   return skipped;
 }
 
+// MULLION_AIRCONV_SKIP=dxil-tgsm-volatile: leaves DXIL groupshared loads, stores and memory intrinsics non-volatile
+// in functions that contain an air.wg.barrier (it is in the shader cache's key)
+bool
+dxil_tgsm_volatile_skipped() {
+  static const bool skipped = [] {
+    auto names = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
+    return names && strstr(names, "dxil-tgsm-volatile");
+  }();
+  return skipped;
+}
+
 // SM 6.6 annotates every handle with its resource's properties, which the handle's range says already: what uses the
 // annotation uses the handle
 void
@@ -5362,28 +5373,50 @@ convert_dxil(
     I->replaceAllUsesWith(ret);
     I->eraseFromParent();
   }
-  // groupshared (address space 3) accesses match DXBC: volatile loads and stores, air.atomic.local.* for 32-bit RMW
-  // atomics, and monotonic strong cmpxchg (dxbc_converter_base.cpp, AIRBuilder::CreateAtomicRMW)
+  // groupshared (address space 3) accesses match DXBC by default: volatile loads and stores, air.atomic.local.* for
+  // 32-bit RMW atomics, and monotonic strong cmpxchg (dxbc_converter_base.cpp, AIRBuilder::CreateAtomicRMW). strip
+  // !tbaa metadata so type-punned groupshared accesses cannot misalias. MULLION_AIRCONV_SKIP=dxil-tgsm-volatile skips
+  // volatile marking in functions that have an air.wg.barrier
   constexpr unsigned threadgroup_space = (unsigned)air::AddressSpace::threadgroup;
+  const bool skip_volatile = dxil_tgsm_volatile_skipped();
+  bool has_wg_barrier = false;
+  if (skip_volatile)
+    for (auto &I : instructions(*ctx.function))
+      if (auto call = dyn_cast<CallInst>(&I);
+          call && call->getCalledFunction() && call->getCalledFunction()->getName() == "air.wg.barrier") {
+        has_wg_barrier = true;
+        break;
+      }
+  const bool mark_tgsm_volatile = !skip_volatile || !has_wg_barrier;
   SmallVector<AtomicRMWInst *> local_rmws;
   for (auto &BB : *ctx.function)
     for (auto &I : BB) {
       if (auto load = dyn_cast<LoadInst>(&I); load && load->getPointerAddressSpace() == threadgroup_space) {
-        load->setVolatile(true);
+        load->setMetadata(LLVMContext::MD_tbaa, nullptr);
+        if (mark_tgsm_volatile)
+          load->setVolatile(true);
       } else if (auto store = dyn_cast<StoreInst>(&I); store && store->getPointerAddressSpace() == threadgroup_space) {
-        store->setVolatile(true);
+        store->setMetadata(LLVMContext::MD_tbaa, nullptr);
+        if (mark_tgsm_volatile)
+          store->setVolatile(true);
       } else if (auto transfer = dyn_cast<MemTransferInst>(&I);
                  transfer && (transfer->getDestAddressSpace() == threadgroup_space ||
                               transfer->getSourceAddressSpace() == threadgroup_space)) {
-        transfer->setVolatile(ir.getTrue());
+        transfer->setMetadata(LLVMContext::MD_tbaa, nullptr);
+        transfer->setMetadata(LLVMContext::MD_tbaa_struct, nullptr);
+        if (mark_tgsm_volatile)
+          transfer->setVolatile(ir.getTrue());
       } else if (auto set = dyn_cast<MemSetInst>(&I); set && set->getDestAddressSpace() == threadgroup_space) {
-        set->setVolatile(ir.getTrue());
+        set->setMetadata(LLVMContext::MD_tbaa, nullptr);
+        if (mark_tgsm_volatile)
+          set->setVolatile(ir.getTrue());
       } else if (auto rmw = dyn_cast<AtomicRMWInst>(&I);
                  rmw && rmw->getPointerAddressSpace() == threadgroup_space && rmw->getType()->isIntegerTy(32)) {
         local_rmws.push_back(rmw);
       } else if (auto cx = dyn_cast<AtomicCmpXchgInst>(&I);
                  cx && cx->getPointerAddressSpace() == threadgroup_space &&
                  cx->getCompareOperand()->getType()->isIntegerTy(32)) {
+        cx->setMetadata(LLVMContext::MD_tbaa, nullptr);
         cx->setSuccessOrdering(AtomicOrdering::Monotonic);
         cx->setFailureOrdering(AtomicOrdering::Monotonic);
         cx->setSyncScopeID(SyncScope::System);

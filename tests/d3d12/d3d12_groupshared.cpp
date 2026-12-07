@@ -7,7 +7,9 @@
 // input value", InterlockedCompareExchange) and the others find that thread's number; thread 0 writes the words out.
 // a second shader checks cross-thread visibility of a plain groupshared store: thread 0 loads a value from a buffer
 // into groupshared memory, all 64 threads synchronize with GroupMemoryBarrierWithGroupSync, and every thread 0..63
-// writes the loaded value out
+// writes the loaded value out. a third shader checks a scalar groupshared uint flag cleared to 0 by thread 0 and
+// conditionally set to constant 1 by one thread in the second SIMD group, synchronized with
+// GroupMemoryBarrierWithGroupSync, for both false and true groups across all 64 threads
 #include "d3d12_test.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -62,6 +64,23 @@ void broadcast(uint i : SV_GroupIndex, uint3 group : SV_GroupID) {
 }
 )hlsl";
 
+static const char flag_hlsl[] = R"hlsl(
+StructuredBuffer<uint> flag_in : register(t0);
+RWStructuredBuffer<uint> flag_out : register(u0);
+groupshared uint flag;
+[numthreads(GROUP, 1, 1)]
+void flag_broadcast(uint i : SV_GroupIndex, uint3 group : SV_GroupID) {
+  uint g = group.x;
+  if (i == 0)
+    flag = 0;
+  GroupMemoryBarrierWithGroupSync();
+  if (i == flag_in[g])
+    flag = 1;
+  GroupMemoryBarrierWithGroupSync();
+  flag_out[g * GROUP + i] = flag ? 0x11111111u : 0x22222222u;
+}
+)hlsl";
+
 int
 main(int argc, char **argv) {
   Compiler compiler;
@@ -80,7 +99,8 @@ main(int argc, char **argv) {
        "MULTIPLIER=" + std::to_string(multiplier) + "u"}
   );
   auto broadcast_cs = compiler.compile(broadcast_hlsl, "broadcast", "cs", {"GROUP=" + std::to_string(group)});
-  if (cs.empty() || broadcast_cs.empty()) {
+  auto flag_cs = compiler.compile(flag_hlsl, "flag_broadcast", "cs", {"GROUP=" + std::to_string(group)});
+  if (cs.empty() || broadcast_cs.empty() || flag_cs.empty()) {
     printf("failed: HLSL did not compile\n");
     return 1;
   }
@@ -99,6 +119,9 @@ main(int argc, char **argv) {
   D3D12_COMPUTE_PIPELINE_STATE_DESC broadcast_desc{broadcast_rs.Get(), bytecode(broadcast_cs)};
   ComPtr<ID3D12PipelineState> broadcast_pso;
   CHECK(device->CreateComputePipelineState(&broadcast_desc, IID_PPV_ARGS(&broadcast_pso)));
+  D3D12_COMPUTE_PIPELINE_STATE_DESC flag_desc{broadcast_rs.Get(), bytecode(flag_cs)};
+  ComPtr<ID3D12PipelineState> flag_pso;
+  CHECK(device->CreateComputePipelineState(&flag_desc, IID_PPV_ARGS(&flag_pso)));
   const UINT64 bytes = UINT64(groups) * words * sizeof(uint32_t);
   auto results = buffer(
       device.Get(), D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -116,11 +139,25 @@ main(int argc, char **argv) {
   auto broadcast_readback =
       buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, broadcast_out_bytes, D3D12_RESOURCE_STATE_COPY_DEST);
   CHECK(forget(broadcast_readback.Get()));
+  auto flag_in =
+      buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, broadcast_in_bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+  auto flag_out = buffer(
+      device.Get(), D3D12_HEAP_TYPE_DEFAULT, broadcast_out_bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+  );
+  auto flag_readback =
+      buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, broadcast_out_bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+  CHECK(forget(flag_readback.Get()));
   uint32_t *in_mapped;
   CHECK(broadcast_in->Map(0, nullptr, (void **)&in_mapped));
   for (UINT g = 0; g < groups; g++)
     in_mapped[g] = (g + 1) * multiplier;
   broadcast_in->Unmap(0, nullptr);
+  uint32_t *flag_in_mapped;
+  CHECK(flag_in->Map(0, nullptr, (void **)&flag_in_mapped));
+  for (UINT g = 0; g < groups; g++)
+    flag_in_mapped[g] = (g & 1) ? (group / 2 + (g % (group / 2))) : group;
+  flag_in->Unmap(0, nullptr);
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> list;
@@ -136,14 +173,22 @@ main(int argc, char **argv) {
   list->SetComputeRootShaderResourceView(0, broadcast_in->GetGPUVirtualAddress());
   list->SetComputeRootUnorderedAccessView(1, broadcast_out->GetGPUVirtualAddress());
   list->Dispatch(groups, 1, 1);
+  list->SetPipelineState(flag_pso.Get());
+  list->SetComputeRootSignature(broadcast_rs.Get());
+  list->SetComputeRootShaderResourceView(0, flag_in->GetGPUVirtualAddress());
+  list->SetComputeRootUnorderedAccessView(1, flag_out->GetGPUVirtualAddress());
+  list->Dispatch(groups, 1, 1);
   transition(list.Get(), results.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
   transition(list.Get(), broadcast_out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  transition(list.Get(), flag_out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
   list->CopyBufferRegion(readback.Get(), 0, results.Get(), 0, bytes);
   list->CopyBufferRegion(broadcast_readback.Get(), 0, broadcast_out.Get(), 0, broadcast_out_bytes);
+  list->CopyBufferRegion(flag_readback.Get(), 0, flag_out.Get(), 0, broadcast_out_bytes);
   CHECK(submit(device.Get(), queue.Get(), list.Get()));
-  uint32_t *got, *broadcast_got;
+  uint32_t *got, *broadcast_got, *flag_got;
   CHECK(readback->Map(0, nullptr, (void **)&got));
   CHECK(broadcast_readback->Map(0, nullptr, (void **)&broadcast_got));
+  CHECK(flag_readback->Map(0, nullptr, (void **)&flag_got));
 
   unsigned failures = 0;
   const char *names[] = {"the count",   "the first 32 bits",          "the other 32 bits",          "the maximum",
@@ -164,13 +209,18 @@ main(int argc, char **argv) {
     for (UINT i = 0; i < group; i++)
       if (broadcast_got[g * group + i] != broadcast_want && failures++ < 12)
         printf("group %u, thread %u broadcast: %#x, want %#x\n", g, i, broadcast_got[g * group + i], broadcast_want);
+    const uint32_t flag_want = (g & 1) ? 0x11111111u : 0x22222222u;
+    for (UINT i = 0; i < group; i++)
+      if (flag_got[g * group + i] != flag_want && failures++ < 12)
+        printf("group %u, thread %u flag broadcast: %#x, want %#x\n", g, i, flag_got[g * group + i], flag_want);
   }
   readback->Unmap(0, nullptr);
   broadcast_readback->Unmap(0, nullptr);
+  flag_readback->Unmap(0, nullptr);
   if (failures) {
     printf("failed: %u wrong results\n", failures);
     return 1;
   }
-  printf("passed: %u groups of %u threads, %u adds and broadcast each\n", groups, group, rounds);
+  printf("passed: %u groups of %u threads, %u adds, broadcast, and flag broadcast each\n", groups, group, rounds);
   return 0;
 }
