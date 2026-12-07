@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <functional>
@@ -453,8 +454,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     bool saw_common = false;
     bool blocked = false;
   };
-  static constexpr size_t kMaxPassBufferRanges = 256;
-  // GPU VA ranges touched by earlier draws or hoisted copies in the open render pass (fail closed if capped/opaque)
+  static constexpr size_t kMaxPassBufferRanges = 4096;
+  // sorted, non-overlapping GPU VA ranges touched by earlier draws or hoisted copies in the open render pass
+  // (fail closed if capped/opaque)
   std::vector<BufferRange> pass_buffer_ranges_;
   std::unordered_map<ID3D12Resource *, PassBarrierState> pass_barriers_;
   bool pass_used_cbv_table_ = false;
@@ -484,18 +486,28 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   RecordPassBufferRange(uint64_t begin, uint64_t end) {
     if (pass_opaque_buffer_reads_ || begin >= end)
       return;
-    for (auto &r : pass_buffer_ranges_) {
-      if (begin <= r.end && r.begin <= end) {
-        r.begin = std::min(r.begin, begin);
-        r.end = std::max(r.end, end);
-        return;
+    auto first = std::lower_bound(
+        pass_buffer_ranges_.begin(), pass_buffer_ranges_.end(), begin,
+        [](const BufferRange &r, uint64_t val) { return r.end < val; }
+    );
+    if (first != pass_buffer_ranges_.end() && first->begin <= end) {
+      first->begin = std::min(first->begin, begin);
+      uint64_t merged_end = std::max(first->end, end);
+      auto last = first + 1;
+      while (last != pass_buffer_ranges_.end() && last->begin <= merged_end) {
+        merged_end = std::max(merged_end, last->end);
+        ++last;
       }
+      first->end = merged_end;
+      if (last != first + 1)
+        pass_buffer_ranges_.erase(first + 1, last);
+      return;
     }
     if (pass_buffer_ranges_.size() >= kMaxPassBufferRanges) {
       pass_opaque_buffer_reads_ = true;
       return;
     }
-    pass_buffer_ranges_.push_back({begin, end});
+    pass_buffer_ranges_.insert(first, {begin, end});
   }
 
   void
@@ -521,10 +533,13 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   bool
   OverlapsPassBufferRange(uint64_t begin, uint64_t end) const {
-    for (const auto &r : pass_buffer_ranges_)
-      if (r.begin < end && begin < r.end)
-        return true;
-    return false;
+    if (begin >= end)
+      return false;
+    auto it = std::upper_bound(
+        pass_buffer_ranges_.begin(), pass_buffer_ranges_.end(), begin,
+        [](uint64_t val, const BufferRange &r) { return val < r.end; }
+    );
+    return it != pass_buffer_ranges_.end() && it->begin < end;
   }
 
   void
@@ -538,15 +553,19 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       uint64_t va = rootarg_graphics_staging_[sig->SlotQwordOffsets[i]];
       if (!va || va == null_buf)
         continue;
-      if (type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
-        RecordPassBufferRange(va, SatAdd(va, uint64_t(D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT) * 16));
-      } else {
-        uint64_t off = 0;
-        if (auto *alloc = LookupBuffer(va, &off))
-          RecordPassBufferRange(va, SatAdd(alloc->gpuAddress(), alloc->info().length));
-        else
-          pass_opaque_buffer_reads_ = true;
+      uint64_t off = 0;
+      auto *alloc = LookupBuffer(va, &off);
+      if (!alloc) {
+        pass_opaque_buffer_reads_ = true;
+        return;
       }
+      uint64_t alloc_end = SatAdd(alloc->gpuAddress(), alloc->info().length);
+      uint64_t end = type == D3D12_ROOT_PARAMETER_TYPE_CBV
+                         ? std::min(SatAdd(va, uint64_t(D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT) * 16), alloc_end)
+                         : alloc_end;
+      RecordPassBufferRange(va, end);
+      if (pass_opaque_buffer_reads_)
+        return;
     }
   }
 
