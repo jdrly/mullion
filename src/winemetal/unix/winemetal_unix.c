@@ -6265,12 +6265,19 @@ API_AVAILABLE(macos(26.0)) metal4_pool(id<MTL4CommandQueue> queue, const void *k
 }
 
 // the queue's allocators that no work holds: a new one costs its command buffer tens of microseconds to make, and its
-// commit as long again before the GPU starts it, where a reset one costs neither
+// commit as long again before the GPU starts it, where a reset one costs neither. cap the pool count and backing size
+// so a burst of large command buffers does not keep peak allocator heaps pinned on the queue
+static const NSUInteger kMaxMetal4Allocators = 8;
+static const uint64_t kMaxMetal4AllocatorBytes = 16ull * 1024 * 1024;
+
 static NSMutableArray *
 API_AVAILABLE(macos(26.0)) metal4_allocators(id<MTL4CommandQueue> queue) {
   static char key;
   return metal4_pool(queue, &key);
 }
+
+// cap idle residency sets and argument tables retained on the queue after burst submissions
+static const NSUInteger kMaxMetal4Parts = 8;
 
 static NSMutableArray *
 API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
@@ -6340,7 +6347,8 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
     parts->bindings = bindings;
     NSMutableArray *pool = metal4_parts(queue);
     @synchronized(pool) {
-      [pool addObject:parts];
+      if ([pool count] < kMaxMetal4Parts)
+        [pool addObject:parts];
     }
     [parts release];
   }
@@ -6350,11 +6358,12 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   [allocations release];
   [residency release];
   [buffer release];
-  if (allocator && done) {
+  if (allocator && done && [allocator allocatedSize] <= kMaxMetal4AllocatorBytes) {
     [allocator reset];
     NSMutableArray *pool = metal4_allocators(queue);
     @synchronized(pool) {
-      [pool addObject:allocator];
+      if ([pool count] < kMaxMetal4Allocators)
+        [pool addObject:allocator];
     }
   }
   [allocator release];
