@@ -18,6 +18,7 @@
 
 #pragma once
 #include "d3d12.h"
+#include "d3d12_buffer_pool.hpp"
 #include "d3d12_command_encoder.hpp"
 #include "d3d12_deferred_pipeline.hpp"
 #include "d3d12_descriptor_heap.hpp"
@@ -368,6 +369,8 @@ public:
   std::optional<D3D12_RESOURCE_DESC1> feedback;
   // the format of each of a compressed texture's twins, texture->twins (MTLD3D12Texture::MakeTwins)
   std::vector<DXGI_FORMAT> twin_formats;
+  // true once the underlying Metal object was handed out via ExportMetalResource (D3D11On12): never recycle it
+  std::atomic<bool> exported_metal{false};
 
   HRESULT STDMETHODCALLTYPE
   GetProtectedResourceSession(REFIID riid, void **ppProtectedSession) override {
@@ -1383,7 +1386,30 @@ public:
 
   virtual HRESULT UnregisterResidency(WMT::Allocation allocation) = 0;
 
-  virtual HRESULT RegisterResidencyAndVA(BufferAllocation *allocation, MTLD3D12Resource *resource = nullptr) = 0;
+  // Metal 4 pipeline states conform to MTLAllocation; keeping them in the global residency set avoids per-command-buffer
+  // residency commits on steady-state passes. Metal 3 (macOS 15) pipeline states are not allocations
+  void
+  RegisterPipelineResidency(WMT::Object pipeline) {
+    if (!pipeline || !UsesMetal4())
+      return;
+    WMT::Allocation alloc;
+    alloc.handle = pipeline.handle;
+    RegisterResidency(alloc);
+  }
+
+  void
+  UnregisterPipelineResidency(WMT::Object pipeline) {
+    if (!pipeline || !UsesMetal4())
+      return;
+    WMT::Allocation alloc;
+    alloc.handle = pipeline.handle;
+    UnregisterResidency(alloc);
+  }
+
+  virtual HRESULT
+  RegisterResidencyAndVA(
+      BufferAllocation *allocation, MTLD3D12Resource *resource = nullptr, bool already_resident = false
+  ) = 0;
 
   virtual HRESULT UnregisterResidencyAndVA(BufferAllocation *allocation) = 0;
   // the address alone, and what ends with it (the buffer's acceleration structures)
@@ -1408,6 +1434,15 @@ public:
   bool PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&allocation, uint64_t size);
   // gives back what was pooled before `age` milliseconds ago, everything with 0
   void AgeTexturePool(uint64_t age);
+  // committed buffers released after GPU work completed, kept resident in residency_set_ and bucketed by size and
+  // Metal resource options so reuse avoids both MTLDevice_newBuffer and residency_set_.commit() churn;
+  // MULLION_D3D12_BUFFER_POOL=0 disables it
+  static constexpr uint64_t kMaxPooledBufferSize = CommittedBufferPool<Rc<BufferAllocation>>::kMaxBufferSize;
+  static constexpr uint64_t kBufferPoolAge = CommittedBufferPool<Rc<BufferAllocation>>::kMaxAgeMs;
+  Rc<BufferAllocation> TakePooledBuffer(PooledBufferKey key);
+  bool PoolBuffer(PooledBufferKey key, Rc<BufferAllocation> &&allocation);
+  void AgeBufferPool(uint64_t age);
+
   // a cheap check, made with each submission
   void
   AgeTexturePool() {
@@ -1416,6 +1451,14 @@ public:
       AgeTexturePool(0);
     else if (oldest && GetTickCount64() - oldest > kTexturePoolAge)
       AgeTexturePool(kTexturePoolAge);
+    uint64_t buf_oldest = buffer_pool_.Oldest();
+    if (buf_oldest && memory::Governing())
+      AgeBufferPool(0);
+    else if (buf_oldest) {
+      const uint64_t now = GetTickCount64();
+      if (now > buf_oldest && now - buf_oldest > kBufferPoolAge)
+        AgeBufferPool(kBufferPoolAge);
+    }
   }
   static constexpr uint64_t kTexturePoolAge = 2000;
 
@@ -1430,6 +1473,8 @@ private:
   std::deque<PooledTexture> texture_pool_;
   uint64_t texture_pool_bytes_ = 0;
   std::atomic<uint64_t> texture_pool_oldest_ = 0;
+  mullion::mutex buffer_pool_lock_;
+  CommittedBufferPool<Rc<BufferAllocation>> buffer_pool_;
 
 public:
 

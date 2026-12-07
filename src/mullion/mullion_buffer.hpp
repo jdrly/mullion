@@ -161,6 +161,18 @@ public:
     obj_.updateContents(suballocation * suballocation_size_ + offset, data, length);
   }
 
+  // clears per-Buffer cached texture views and tracking state before returning to a device recycle pool after GPU
+  // completion, so a later Buffer wrapping this Metal buffer builds its own views cleanly
+  void
+  resetForPool() noexcept {
+    cached_view_.clear();
+    version_ = 0;
+    current_suballocation_ = 0;
+    residencyState = {};
+    for (auto &tracker : fenceTrackers)
+      tracker = {};
+  }
+
   MULLION_RESOURCE_RESIDENCY_STATE residencyState;
   uint64_t sparse_tile_bytes = 0;
   uint64_t sparse_tile_count = 0;

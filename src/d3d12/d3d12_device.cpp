@@ -187,6 +187,7 @@ public:
       return S_OK;
     }
     if (resource->buffer && resource->buffer->current()) {
+      resource->exported_metal.store(true, std::memory_order_release);
       auto allocation = resource->buffer->current();
       pInfo->buffer = allocation->buffer().handle;
       pInfo->buffer_info = allocation->info();
@@ -423,6 +424,7 @@ public:
   ~MTLD3D12DeviceImpl() {
     heartbeat::Forget(heartbeat_);
     AgeTexturePool(0);
+    AgeBufferPool(0);
     if (archive_opener_)
       archive_opener_->Cancel();
     if (archive_writer_.joinable()) {
@@ -527,6 +529,13 @@ public:
       ERR("Failed to create the query pipelines: ", err.description().getUTF8String());
       return E_FAIL;
     }
+    for (WMT::Object p :
+         {WMT::Object(occlusion_sum), WMT::Object(binary_occlusion_resolve), WMT::Object(depth_bounds_samples[0]),
+          WMT::Object(depth_bounds_samples[1]), WMT::Object(depth_bounds_samples[2]),
+          WMT::Object(depth_bounds_samples[3]), WMT::Object(pipeline_statistics_sum), WMT::Object(predicate),
+          WMT::Object(acceleration_structure_instances), WMT::Object(resize_upscale_depth),
+          WMT::Object(downscale_motion), WMT::Object(acceleration_structure_transforms)})
+      RegisterPipelineResidency(p);
     // a compute pipeline's thread execution width is the SIMD-group width
     simd_width_ = occlusion_sum.threadExecutionWidth();
     // each GPU core runs four SIMD groups at once; Metal reports neither, so it is an estimate, as on other drivers
@@ -1905,8 +1914,9 @@ public:
       D3D12_RESOURCE_ALLOCATION_INFO info;
       return AllocationInfo(&info, 1, pDesc, nullptr, &Castable)->SizeInBytes;
     };
-    // the pooled textures (TakePooledTexture) go first
-    if (!memory::Admit(GetMTLDevice(), size) && (AgeTexturePool(0), !memory::Admit(GetMTLDevice(), size)))
+    // the pooled textures and buffers (TakePooledTexture, TakePooledBuffer) go first
+    if (!memory::Admit(GetMTLDevice(), size) &&
+        (AgeTexturePool(0), AgeBufferPool(0), !memory::Admit(GetMTLDevice(), size)))
       return FAIL(E_OUTOFMEMORY);
     switch (pDesc->Dimension) {
     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
@@ -3016,7 +3026,9 @@ public:
   }
 
   HRESULT
-  RegisterResidencyAndVA(BufferAllocation *allocation, MTLD3D12Resource *resource = nullptr) {
+  RegisterResidencyAndVA(
+      BufferAllocation *allocation, MTLD3D12Resource *resource = nullptr, bool already_resident = false
+  ) {
     {
       std::unique_lock<mullion::shared_mutex> lock(va_lock_);
       interval_map_.emplace(allocation->gpuAddress(), MappedBuffer{allocation, resource});
@@ -3035,7 +3047,7 @@ public:
         cached_sparse_mappings_ = nullptr;
       }
     }
-    if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+    if (already_resident || allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
       return S_OK;
     AddResidency(allocation->buffer());
     return S_OK;

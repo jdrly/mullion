@@ -158,10 +158,16 @@ Calls() {
 // the GPU's driver statistics at a frame's end, as the device's IORegistry entry has them
 inline std::string
 Statistics(WMT::Device device) {
-  std::string text;
-  for (uint64_t length = 0; text.size() != (length = WMTGPUStatistics(device.handle, text.data(), text.size()));)
-    text.resize(length);
-  return "gpu" + text + '\n';
+  thread_local std::string buffer(4096, '\0');
+  uint64_t length = 0;
+  while ((length = WMTGPUStatistics(device.handle, buffer.data(), buffer.size())) > buffer.size())
+    buffer.resize(length + 256);
+  std::string out;
+  out.reserve(length + 4);
+  out.append("gpu", 3);
+  out.append(buffer.data(), length);
+  out.push_back('\n');
+  return out;
 }
 
 // MULLION_DIAG=profile, or Metal's capture: the application's debug events name the passes recorded in them
