@@ -143,6 +143,7 @@ constexpr uint64_t kGPUTimestampFrequency = 1'000'000'000;
 class MTLD3D12CommandAllocator;
 class MTLD3D12Device;
 struct DeferredHoistCandidate;
+struct RenderPassReadSummary;
 struct PsoPatchList;
 
 class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList9 {
@@ -156,6 +157,8 @@ public:
   // trailing buffer-upload blit eligible to hoist ahead of its render pass at ExecuteCommandLists if no CBV/SRV was
   // created on its destination buffers
   std::shared_ptr<DeferredHoistCandidate> deferred_hoist;
+  // immutable read summary of this closed list's trailing continuable render pass for cross-list hoist verification
+  std::shared_ptr<RenderPassReadSummary> pass_read_summary;
   // whether a command on an acceleration structure that is not there is left for the queue (LaterEncoderData),
   // which records it on a list that leaves nothing
   bool leaves_for_later = true;
@@ -990,11 +993,33 @@ struct PsoPatchList {
   std::vector<Com<MTLD3D12PipelineState, false>> kept_pipelines;
 };
 
+struct BufferVaRange {
+  uint64_t begin = 0;
+  uint64_t end = 0;
+};
+
+inline bool
+BufferRangesOverlap(std::span<const BufferVaRange> sorted_ranges, uint64_t begin, uint64_t end) {
+  if (begin >= end)
+    return true;
+  auto it = std::upper_bound(
+      sorted_ranges.begin(), sorted_ranges.end(), begin,
+      [](uint64_t val, const BufferVaRange &r) { return val < r.end; }
+  );
+  return it != sorted_ranges.end() && it->begin < end;
+}
+
 struct DeferredHoistCheck {
   BufferViewUsageRef usage;
   uint64_t dst_va_begin = 0;
   uint64_t dst_va_end = 0;
   uint8_t required_absent = 0;
+};
+
+struct DeferredHoistDstRange {
+  BufferViewUsageRef usage;
+  uint64_t dst_va_begin = 0;
+  uint64_t dst_va_end = 0;
 };
 
 struct DeferredHoistTableSlice {
@@ -1053,6 +1078,20 @@ TableSlicesOverlapChecks(
   return false;
 }
 
+// immutable buffer-read and descriptor-table summary recorded for a closed list's trailing render pass; evaluated
+// synchronously at ExecuteCommandLists when verifying whether a later list's deferred-hoist blit is hazard-free ahead
+// of this render pass
+struct RenderPassReadSummary {
+  const RenderEncoderData *render = nullptr;
+  std::vector<BufferVaRange> buffer_ranges;
+  std::vector<DeferredHoistTableSlice> table_slices;
+  bool used_cbv_table = false;
+  bool used_srv_table = false;
+  bool cbv_table_opaque = false;
+  bool srv_table_opaque = false;
+  bool opaque_buffer_reads = false;
+};
+
 // immutable candidate recorded on a closed list when a trailing upload blit failed record-time hoisting solely because
 // the preceding render pass used volatile/directly-indexed CBV or SRV tables; evaluated synchronously at
 // ExecuteCommandLists without mutating the recorded EncoderData chain
@@ -1062,9 +1101,9 @@ struct DeferredHoistCandidate {
   // trailing ordered Null encoder appended by Close(), omitted when `blit` hoists and no other ordering point remains
   EncoderData *trailing_order_null = nullptr;
   std::vector<DeferredHoistCheck> checks;
-  std::vector<DeferredHoistTableSlice> table_slices;
-  bool cbv_table_opaque = false;
-  bool srv_table_opaque = false;
+  // every destination VA range written by `blit` (checked against earlier render passes in multi-list chains)
+  std::vector<DeferredHoistDstRange> dst_ranges;
+  std::shared_ptr<RenderPassReadSummary> pass_reads;
 };
 
 // timestamp queries sample the GPU's clock into counter sample buffers. Metal makes few of them, with few samples

@@ -128,7 +128,17 @@ struct StatisticsBlock {
   StatisticsBlock *next;
 };
 
+// pure legacy RTV/DSV transition barrier adjacent to a render pass, used to bridge matching rest-state round-trips
+// across consecutive command lists while keeping ordering intact when the next list does not re-acquire those targets
+struct RenderTargetBarrier {
+  obj_handle_t texture = 0;
+  uint32_t subresource = 0;
+  uint32_t state = 0;
+  bool is_dsv = false;
+};
+
 struct RenderEncoderData : EncoderData {
+  static constexpr uint8_t kMaxTargetBarriers = 9; // 8 RTVs + 1 DSV
   EncoderData *previous;
   std::array<RenderEncoderColorAttachmentData, 8> colors;
   RenderEncoderDepthAttachmentData depth;
@@ -180,6 +190,16 @@ struct RenderEncoderData : EncoderData {
   bool used_depth_bounds = false;
   // a clear pass's: what another clear needs to join it (JoinableClear)
   uint8_t clear_sample_count = 0;
+  // pure legacy acquire transitions (before_state -> RENDER_TARGET / DEPTH_WRITE) immediately before this pass
+  std::array<RenderTargetBarrier, kMaxTargetBarriers> leading_target_acquire{};
+  uint8_t leading_target_acquire_count = 0;
+  // true when this pass is Ordered solely because of `leading_target_acquire`
+  bool ordered_only_by_target_acquire = false;
+  // pure legacy rest-state transitions (RENDER_TARGET / DEPTH_WRITE -> rest_state) immediately after this pass
+  std::array<RenderTargetBarrier, kMaxTargetBarriers> trailing_target_rest{};
+  uint8_t trailing_target_rest_count = 0;
+  // trailing ordered Null encoder emitted by Close() solely for `trailing_target_rest` (skipped only when bridged)
+  EncoderData *trailing_rest_null = nullptr;
 };
 
 struct BlitEncoderData : EncoderData {
