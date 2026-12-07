@@ -636,8 +636,15 @@ public:
         for (unsigned j = 0; free && j < parameter.DescriptorTable.NumDescriptorRanges; j++) {
           auto &range = parameter.DescriptorTable.pDescriptorRanges[j];
           if (range.NumDescriptors) {
-            HasCBVDescriptorTable |= range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
-            HasSRVDescriptorTable |= range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            bool is_cbv = range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+            bool is_srv = range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            HasCBVDescriptorTable |= is_cbv;
+            HasSRVDescriptorTable |= is_srv;
+            // a version 1.0 range is deserialized with D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+            if (range.Flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE) {
+              LateCBVs |= is_cbv;
+              LateSRVs |= is_srv;
+            }
           }
           free = !range.NumDescriptors || bind(range.RangeType, range.RegisterSpace, range.BaseShaderRegister,
                                                range.NumDescriptors, parameter.ShaderVisibility);
@@ -708,6 +715,8 @@ public:
       ResourceHeapQword = total_qwords++;
       HasCBVDescriptorTable = true;
       HasSRVDescriptorTable = true;
+      LateCBVs = true;
+      LateSRVs = true;
     }
     if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED)
       SamplerHeapQword = total_qwords++;

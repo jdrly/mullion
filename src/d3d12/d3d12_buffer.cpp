@@ -117,7 +117,13 @@ public:
       buffer->rename(buffer->allocate(flags));
     if (!buffer->current()->buffer())
       return FAIL(E_OUTOFMEMORY);
-    device_->RegisterResidencyAndVA(buffer->current());
+    // placed, reserved, imported, shared and write-watch buffers leave buffer_view_usage null so they stay conservative
+    const bool may_alias =
+        Reserved || pHeap ||
+        (HeapFlags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER | D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH));
+    if (!may_alias)
+      buffer_view_usage = std::make_shared<std::atomic<uint8_t>>(0);
+    device_->RegisterResidencyAndVA(buffer->current(), this);
     if ((imported_ = pHeap && pHeap->memory))
       device_->ImportedBuffer(true);
 
@@ -235,6 +241,8 @@ public:
       Slice.elementCount = ViewDesc.Buffer.NumElements;
       Slice.byteOffset = ViewDesc.Buffer.FirstElement * Stride;
       Slice.byteLength = ViewBytes(ViewDesc.Buffer.NumElements, Stride);
+      if (buffer_view_usage)
+        buffer_view_usage->fetch_or(kEverHadSRV, std::memory_order_seq_cst);
       return Heap->AddShaderResourceView(Index, buffer.ptr(), Slice);
     }
 
@@ -256,6 +264,8 @@ public:
     Slice.byteLength = ViewBytes(ViewDesc.Buffer.NumElements, Format.BytesPerTexel);
 
     auto view = buffer->createView(view_descriptor);
+    if (buffer_view_usage)
+      buffer_view_usage->fetch_or(kEverHadSRV, std::memory_order_seq_cst);
     return Heap->AddShaderResourceView(Index, buffer.ptr(), view, Slice);
   };
 

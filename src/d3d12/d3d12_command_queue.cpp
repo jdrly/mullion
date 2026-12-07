@@ -589,13 +589,20 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     }
   }
 
+  // non-mutating per-submission decision to encode a trailing upload blit ahead of its render pass
+  struct ApprovedHoist {
+    RenderEncoderData *render = nullptr;
+    BlitEncoderData *blit = nullptr;
+    EncoderData *trailing_order_null = nullptr;
+  };
+
   // a list's first and last passes that encode, each null where a Null pass that orders or has timestamps is between
   // it and the list's end (MTLD3D12GraphicsCommandList's StartRecord and Close)
   static std::pair<EncoderData *, EncoderData *>
-  Ends(EncoderData *list) {
+  Ends(EncoderData *list, const ApprovedHoist &hoist = {}) {
     EncoderData *first = nullptr, *last = nullptr;
     bool open = true;
-    for (auto pass = list; pass; pass = pass->next) {
+    auto visit = [&](EncoderData *pass) {
       bool orders = pass->type == EncoderType::Null && (pass->overlap == PassOverlap::Ordered || pass->stamps);
       if (pass->type != EncoderType::Null && !first && open)
         first = pass;
@@ -604,6 +611,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         last = pass;
       else if (orders)
         last = nullptr;
+    };
+    for (auto pass = list; pass; pass = pass->next) {
+      if (pass == hoist.blit || pass == hoist.trailing_order_null)
+        continue;
+      if (pass == hoist.render) {
+        visit(hoist.blit);
+        visit(hoist.render);
+      } else {
+        visit(pass);
+      }
     }
     return {first, last};
   }
@@ -1992,6 +2009,7 @@ public:
     std::vector<EncoderData *> recorded(Count);
     std::vector<Com<MTLD3D12CommandAllocator>> allocators(Count);
     std::vector<std::shared_ptr<PsoPatchList>> patches;
+    std::vector<ApprovedHoist> hoists;
     for (UINT i = 0; i < Count; i++) {
       auto list = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
       recorded[i] = list->entry;
@@ -1999,13 +2017,27 @@ public:
         allocators[i]->pending++;
       if (list->pso_patches && (list->pso_patches->left_out.load(std::memory_order_acquire) & live))
         patches.push_back(list->pso_patches);
+      if (const auto &cand = list->deferred_hoist; cand && cand->render && cand->blit) {
+        bool ok = true;
+        for (const auto &check : cand->checks) {
+          if (!check.usage || (check.usage->load(std::memory_order_acquire) & check.required_absent)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          if (hoists.empty())
+            hoists.resize(Count);
+          hoists[i] = {cand->render, cand->blit, cand->trailing_order_null};
+        }
+      }
     }
     Trace("ExecuteCommandLists of ", Count);
     FLIGHT_HEAVY(Sync, "queue %p: ExecuteCommandLists of %llu", this, uint64_t(Count));
     auto work = [this, recorded = std::move(recorded), allocators = std::move(allocators),
-                 patches = std::move(patches), live]() mutable {
+                 patches = std::move(patches), hoists = std::move(hoists), live]() mutable {
       auto began = profile_ ? diag::Now() : 0;
-      Commit(recorded, std::move(allocators), patches, live);
+      Commit(recorded, std::move(allocators), patches, live, hoists);
       if (profile_)
         diag::Write(diag::Line("span", "execute", recorded.size(), GetCurrentThreadId(), began, diag::Now() - began));
     };
@@ -2121,7 +2153,8 @@ public:
   void
   Commit(
       const std::vector<EncoderData *> &recorded, std::vector<Com<MTLD3D12CommandAllocator>> &&allocators = {},
-      const std::vector<std::shared_ptr<PsoPatchList>> &patches = {}, unsigned live = 0
+      const std::vector<std::shared_ptr<PsoPatchList>> &patches = {}, unsigned live = 0,
+      const std::vector<ApprovedHoist> &hoists = {}
   ) {
     if (!patches.empty())
       PatchCommandLists(patches, live);
@@ -2201,8 +2234,9 @@ public:
     // not where something of the queue's is between passes
     std::vector<std::pair<EncoderData *, EncoderData *>> ends(recorded.size());
     std::vector<char> joins(recorded.size());
+    auto hoist_for = [&](size_t i) -> ApprovedHoist { return i < hoists.size() ? hoists[i] : ApprovedHoist{}; };
     for (uint32_t i = 0; i < recorded.size(); i++)
-      ends[i] = Ends(recorded[i]);
+      ends[i] = Ends(recorded[i], hoist_for(i));
     bool batch_continued = BatchContinuePass() && !isolate && !record_totals_ && unresolved_.empty() &&
                            !recorded.empty() && CanContinueBatchPass(ends[0].first, sparse_mappings.handle);
     if (!batch_continued)
@@ -2241,7 +2275,8 @@ public:
     } close_open_guard{open};
     // a list's passes, and those of the list the queue records on. `kept` goes on in the next list's first
     auto encode = [&](auto &encode, EncoderData *current, MTLD3D12CommandAllocator *allocator,
-                      const EncoderData *kept = nullptr, std::span<EncoderData *const> joined = {}) -> void {
+                      const EncoderData *kept = nullptr, std::span<EncoderData *const> joined = {},
+                      ApprovedHoist hoist = {}) -> void {
       auto records = record_totals_
                          ? static_cast<MTLD3D12CommandAllocatorImpl *>(allocator)->GPURecordsFor(current) : nullptr;
       // records commands on the queue's list, which is free once what it recorded before has run, as are that
@@ -2283,38 +2318,38 @@ public:
         own--;
       };
       const uint32_t *decided = nullptr;
-      while (current) {
+      auto encode_one = [&](EncoderData *&pass, bool force_ordered) -> bool {
         // with MULLION_D3D12_ISOLATE set every pass is a command buffer that is waited for, and the trace names each:
         // the last one named is the one the GPU does not finish
         if (isolate) {
           settle();
-          Trace("pass ", current->id, " of kind ", uint32_t(current->type), " starts");
+          Trace("pass ", pass->id, " of kind ", uint32_t(pass->type), " starts");
         }
         // indirect dimensions and bindings are read only after their resolver has finished
-        if (current->type == EncoderType::ComputeParts && static_cast<ComputePartsEncoderData *>(current)->indirect)
+        if (pass->type == EncoderType::ComputeParts && static_cast<ComputePartsEncoderData *>(pass)->indirect)
           settle();
-        if (record_totals_ && current->type != EncoderType::Render && current->type != EncoderType::Compute)
-          SnapshotGPURecords(records, current, "unlabelled", scope.inflight->records);
-        scope.inflight->encoders[size_t(current->type)]++;
+        if (record_totals_ && pass->type != EncoderType::Render && pass->type != EncoderType::Compute)
+          SnapshotGPURecords(records, pass, "unlabelled", scope.inflight->records);
+        scope.inflight->encoders[size_t(pass->type)]++;
         WMTSampleBufferAttachmentInfo attachment{};
         typename ProfileBuffer::Pass *profiled = nullptr;
         auto &pool = device_->timestamp_samples;
         uint32_t profile_samples =
             BatchSubmit() && profile_ ? profile_->buffers[inflight_cmdbuf_seq_.load() % kCommandQueueSize].samples : 0;
         // a command buffer has one buffer of samples: when it is full the next begins
-        if (current->stamps && scope.inflight->samples &&
+        if (pass->stamps && scope.inflight->samples &&
             scope.inflight->sampled.size() + profile_samples >= pool.limit) {
           scope.End();
           scope.Start();
           cmdbuf = scope.inflight->cmdbuf;
           if constexpr (Metal4)
             if (!cmdbuf)
-              return;
+              return false;
         }
         // acquire a timestamp sample buffer before profile_ records the pass; if the pool is exhausted, flush any
         // open batch on this queue (which may hold a Signal another queue's Wait needs before returning its buffer)
         // and on sibling queues before blocking
-        if (current->stamps && !scope.inflight->samples) {
+        if (pass->stamps && !scope.inflight->samples) {
           scope.inflight->samples = pool.Take(device_->GetMTLDevice(), false, Metal4);
           if (!scope.inflight->samples) {
             if (batch_lists_ > 0 || batch_has_signal_) {
@@ -2323,7 +2358,7 @@ public:
               cmdbuf = scope.inflight->cmdbuf;
               if constexpr (Metal4)
                 if (!cmdbuf)
-                  return;
+                  return false;
             }
             FlushBatchedCommandQueues(device_);
             scope.inflight->samples = pool.Take(device_->GetMTLDevice(), true, Metal4);
@@ -2332,16 +2367,16 @@ public:
         // a pass in the open encoder is in its events
         std::string event;
         if (diag::events && !open.encoder.handle)
-          scope.inflight->groups.Enter(cmdbuf, event = queue_events_ + (current->event_path ? current->event_path : ""));
+          scope.inflight->groups.Enter(cmdbuf, event = queue_events_ + (pass->event_path ? pass->event_path : ""));
         if (profile_ &&
-            (current->type == EncoderType::Clear || current->type == EncoderType::Render ||
-             current->type == EncoderType::Blit || current->type == EncoderType::Compute ||
-             current->type == EncoderType::ComputeParts ||
-             current->type == EncoderType::Resolve || current->type == EncoderType::AccelerationStructure)) {
+            (pass->type == EncoderType::Clear || pass->type == EncoderType::Render ||
+             pass->type == EncoderType::Blit || pass->type == EncoderType::Compute ||
+             pass->type == EncoderType::ComputeParts ||
+             pass->type == EncoderType::Resolve || pass->type == EncoderType::AccelerationStructure)) {
           auto &buffer = profile_->buffers[inflight_cmdbuf_seq_.load() % kCommandQueueSize];
           if (!scope.inflight->samples && buffer.passes.empty())
             scope.inflight->samples = pool.Take(device_->GetMTLDevice(), false, Metal4);
-          auto count = current->type == EncoderType::Render ? WMTRenderTimestampSamples : WMTTimestampSamplesPerStage;
+          auto count = pass->type == EncoderType::Render ? WMTRenderTimestampSamples : WMTTimestampSamplesPerStage;
           uint32_t first = ~0u;
           // queries keep their slots; extra profile passes stay unsampled instead of splitting a command buffer
           uint64_t reserved = std::min<uint64_t>(scope.inflight->sampled.size() + queries, pool.limit);
@@ -2351,11 +2386,11 @@ public:
             first = pool.limit - buffer.samples;
             attachment = {scope.inflight->samples, first, first + count - 1};
           }
-          buffer.passes.push_back({current, current->id, current->type, first, uint32_t(count),
+          buffer.passes.push_back({pass, pass->id, pass->type, first, uint32_t(count),
                                    uint32_t(attachment.end_of_encoder_sample_index), diag::Now(), event});
           profiled = &buffer.passes.back();
         }
-        if (current->stamps) {
+        if (pass->stamps) {
           if (profile_)
             queries--;
           if (!scope.inflight->samples) {
@@ -2366,14 +2401,14 @@ public:
               attachment = {scope.inflight->samples, ~0ull /* MTLCounterDontSample */, scope.inflight->sampled.size()};
             auto &[slot, taken] = scope.inflight->sampled.emplace_back();
             slot = attachment.end_of_encoder_sample_index;
-            for (auto stamp = current->stamps; stamp; stamp = stamp->next)
+            for (auto stamp = pass->stamps; stamp; stamp = stamp->next)
               taken.push_back({stamp->heap, stamp->query});
           }
         }
         // what a pass of Metal's waits for and updates, in the order the passes are submitted. one of none orders the
         // next where it is Ordered (a list's end, MTLD3D12GraphicsCommandList's Close)
         PassSync sync;
-        switch (current->type) {
+        switch (pass->type) {
         case EncoderType::Null:
         case EncoderType::Clear:
         case EncoderType::Render:
@@ -2381,13 +2416,15 @@ public:
         case EncoderType::Compute:
         case EncoderType::ComputeParts:
         case EncoderType::Resolve:
+          if (force_ordered && !open.encoder.handle)
+            order_next_ = true;
           // a pass that goes on in the open encoder is ordered as the one it goes on in
-          sync = open.encoder.handle ? PassSync{} : NextSync(current);
+          sync = open.encoder.handle ? PassSync{} : NextSync(pass);
           break;
         default:
           break;
         }
-        switch (current->type) {
+        switch (pass->type) {
         case EncoderType::Null:
           break;
         case EncoderType::Clear:
@@ -2396,16 +2433,16 @@ public:
         case EncoderType::Compute:
         case EncoderType::ComputeParts:
         case EncoderType::Resolve:
-          if (!EncodePass(cmdbuf, current, attachment, sparse_mappings, *scope.inflight, records, sync, open,
-                          current == kept && unresolved_.empty(), joined))
-            return;
+          if (!EncodePass(cmdbuf, pass, attachment, sparse_mappings, *scope.inflight, records, sync, open,
+                          pass == kept && unresolved_.empty(), joined))
+            return false;
           // its encoder began with an aliasing barrier the queue carried (OrderAliases)
           order_aliases_ = false;
           break;
         case EncoderType::AccelerationStructure: {
           // which structures are built is the device's, and another queue's builds change it
           wait_while(gate_->closed, true);
-          auto data = static_cast<AccelerationStructureEncoderData *>(current);
+          auto data = static_cast<AccelerationStructureEncoderData *>(pass);
           for (auto filled = data->filled; filled; filled = filled->next) {
             auto &structure = *filled->structure;
             structure.built = true;
@@ -2436,7 +2473,7 @@ public:
           // MetalFX after all the work before it, and the work after it after MetalFX: an encoder that waits for
           // the queue's fences updates the scaler's, which MetalFX waits for and updates, and one that waits for that
           // updates the queue's (as the D3D11 context's scaler boundaries)
-          auto data = static_cast<UpscaleEncoderData *>(current);
+          auto data = static_cast<UpscaleEncoderData *>(pass);
           WMT::Fence scaler_fence = data->temporal   ? data->temporal->fence()
                                     : data->spatial  ? data->spatial->fence()
                                     : data->denoised ? data->denoised->fence()
@@ -2470,7 +2507,7 @@ public:
           break;
         }
         case EncoderType::ResolveTimestamps: {
-          auto data = static_cast<ResolveTimestampsData *>(current);
+          auto data = static_cast<ResolveTimestampsData *>(pass);
           if (data->readback) {
             scope.inflight->resolves.push_back({data->heap, data->start, data->count, data->readback,
                                                 static_cast<char *>(data->memory) + data->dst_offset,
@@ -2513,15 +2550,15 @@ public:
           break;
         case EncoderType::Predicate: {
           // what its region's kernel decided is in memory once the command buffer with the kernel has completed
-          auto data = static_cast<PredicateEncoderData *>(current);
+          auto data = static_cast<PredicateEncoderData *>(pass);
           if (std::exchange(decided, data->skips) != data->skips)
             settle();
           if (*data->skips)
-            current = data->end;
+            pass = data->end;
           break;
         }
         case EncoderType::Later: {
-          auto data = static_cast<LaterEncoderData *>(current);
+          auto data = static_cast<LaterEncoderData *>(pass);
           // GPU memory, read once the work so far has run
           auto read = [&](D3D12_GPU_VIRTUAL_ADDRESS address, uint64_t length) {
             uint64_t offset;
@@ -2582,6 +2619,22 @@ public:
           if (profiled->first != ~0u)
             profiled->first = uint32_t(attachment.start_of_encoder_sample_index);
         }
+        return true;
+      };
+      while (current) {
+        if (current == hoist.blit || current == hoist.trailing_order_null) {
+          current = current->next;
+          continue;
+        }
+        if (current == hoist.render) {
+          EncoderData *blit = hoist.blit;
+          if (!encode_one(blit, false))
+            return;
+          if (!encode_one(current, true))
+            return;
+        } else if (!encode_one(current, false)) {
+          return;
+        }
         current = current->next;
         // what an application's pass has filled may be what a deserialized top-level structure waited for
         for (size_t i = 0; !own && i < unresolved_.size();) {
@@ -2612,6 +2665,7 @@ public:
     std::vector<std::pair<EncoderData *, uint64_t>> passes;
     // which of them goes on in the next list's first, and the passes that go on in a list's last
     std::vector<char> kept;
+    std::vector<char> force_ordered;
     std::vector<EncoderData *> chain;
     bool parallel = EncodeThreads() > 1 && !profile_ && !record_totals_ && !isolate &&
                     !diag::trace_encoders;
@@ -2620,18 +2674,38 @@ public:
       uint64_t commands = 0;
       passes.clear();
       kept.clear();
+      force_ordered.clear();
       for (; parallel && unresolved_.empty() && j < recorded.size(); j++) {
         auto first = passes.size();
-        auto pass = recorded[j];
-        for (; pass && Parallel(pass); pass = pass->next) {
+        const auto hoist = hoist_for(j);
+        auto push_pass = [&](EncoderData *pass, bool ordered) {
+          if (!Parallel(pass))
+            return false;
           commands += passes.emplace_back(pass, Commands(pass)).second;
           kept.push_back(j + 1 < recorded.size() && joins[j + 1] && pass == ends[j].second);
+          force_ordered.push_back(ordered);
+          return true;
+        };
+        bool ok = true;
+        for (auto pass = recorded[j]; pass; pass = pass->next) {
+          if (pass == hoist.blit || pass == hoist.trailing_order_null)
+            continue;
+          if (pass == hoist.render) {
+            if (!push_pass(hoist.blit, false) || !push_pass(hoist.render, true)) {
+              ok = false;
+              break;
+            }
+          } else if (!push_pass(pass, false)) {
+            ok = false;
+            break;
+          }
         }
-        if (pass) {
+        if (!ok) {
           for (auto k = first; k < passes.size(); k++)
             commands -= passes[k].second;
           passes.resize(first);
           kept.resize(first);
+          force_ordered.resize(first);
           break;
         }
       }
@@ -2646,7 +2720,7 @@ public:
           batch_continued = false;
         }
         CloseOpenPass(open);
-        if (!EncodeParallel(scope, passes, kept, commands, sparse_mappings))
+        if (!EncodeParallel(scope, passes, kept, force_ordered, commands, sparse_mappings))
           return;
         cmdbuf = scope.inflight->cmdbuf;
         i = j;
@@ -2668,7 +2742,7 @@ public:
         const EncoderData *kept_pass = !chain.empty()                                             ? ends[i].second
                                        : (i + 1 == recorded.size() && may_keep_batch_pass)        ? ends[i].second
                                                                                                   : nullptr;
-        encode(encode, recorded[i], keeps.allocators[i].ptr(), kept_pass, chain);
+        encode(encode, recorded[i], keeps.allocators[i].ptr(), kept_pass, chain, hoist_for(i));
       }
     }
     if (BatchSubmit() && scope.inflight && scope.inflight->cmdbuf && SUCCEEDED(device_->RemovedReason())) {
@@ -3037,7 +3111,8 @@ public:
   bool
   EncodeParallel(
       CommittingScope &scope, const std::vector<std::pair<EncoderData *, uint64_t>> &passes,
-      const std::vector<char> &kept, uint64_t commands, WMT::Buffer sparse_mappings
+      const std::vector<char> &kept, const std::vector<char> &force_ordered, uint64_t commands,
+      WMT::Buffer sparse_mappings
   ) {
     auto parts = unsigned(std::min<uint64_t>({EncodeThreads(), commands / std::max<uint64_t>(kChunkCommands, 1), passes.size()}));
     if (encode_threads_.size() + 1 < parts) {
@@ -3063,6 +3138,8 @@ public:
     going = false;
     for (size_t i = 0; i < passes.size(); i++) {
       auto pass = passes[i].first;
+      if (force_ordered[i] && !going)
+        order_next_ = true;
       syncs.push_back(going ? PassSync{} : NextSync(pass));
       if (pass->type == EncoderType::Render)
         going = kept[i];
