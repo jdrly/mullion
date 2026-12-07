@@ -4359,10 +4359,12 @@ public:
     }
     ~SharedComputePass() {
       list->allocator_->share_compute_ = false;
-      if (shared)
+      if (shared) {
+        list->compute_root_buf_ = 0;
         list->dirty_state_.set(
             DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature
         );
+      }
     }
   };
 
@@ -4932,6 +4934,7 @@ public:
         cmd = allocator_->EncodeComputeResolver(sig, MaxCommandCount);
         if (!BeginRays(ray_flags)) {
           cmd->max_count = 0;
+          dirty_state_.set(DirtyState::ComputePipelineState);
           return;
         }
       } else {
@@ -4977,6 +4980,8 @@ public:
         static_samplers = EncodeStaticSamplers(rootsig_compute_.ptr());
         cmd->static_samplers = static_samplers + allocator_->gpu_heap_buffer_address_;
         ResetIndirectState(sig, true);
+        compute_root_buf_ = 0;
+        dirty_state_.set(DirtyState::ComputeRootSignature);
       }
       if (parts) {
         auto [mapped, at] = allocator_->AllocateGPUHeap(MaxCommandCount * sizeof(D3D12_DISPATCH_ARGUMENTS),
@@ -6444,6 +6449,8 @@ public:
         binding.offset = 0;
         binding.index = index;
       }
+      compute_root_buf_ = 0;
+      dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
     }
     auto &functions = allocator_->EncodeComputeCommand<wmtcmd_compute_setvisiblefunctiontable>();
     functions.type = WMTComputeCommandSetVisibleFunctionTable;
