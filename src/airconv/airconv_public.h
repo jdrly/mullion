@@ -628,6 +628,8 @@ enum SM50_SHADER_FLAG {
   /* no anisotropic sampler (MaxAnisotropy > 1) has a non-zero encoded LOD bias: SampleImplicit leaves out anisotropic
      gradient emulation when a sample's only bias is the sampler's own */
   SM50_SHADER_FLAG_NO_ANISO_SAMPLER_BIAS = 1 << 15,
+  /* no shader resource view clamps past its last mip (D3D11.3 5.8.5): ClampSample leaves out its mip-count query */
+  SM50_SHADER_FLAG_NO_EMPTY_SRV_CLAMP = 1 << 16,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */

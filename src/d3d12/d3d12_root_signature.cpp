@@ -589,6 +589,10 @@ public:
               return FAIL(E_INVALIDARG);
             switch (range.RangeType) {
             case D3D12_DESCRIPTOR_RANGE_TYPE_SRV:
+              is_normal_range = true;
+              // a version 1.0 range is deserialized as volatile
+              LateSRVs |= bool(flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
+              break;
             case D3D12_DESCRIPTOR_RANGE_TYPE_UAV:
             case D3D12_DESCRIPTOR_RANGE_TYPE_CBV:
               is_normal_range = true;
@@ -708,6 +712,7 @@ public:
       ResourceHeapQword = total_qwords++;
       HasCBVDescriptorTable = true;
       HasSRVDescriptorTable = true;
+      LateSRVs = true;
     }
     if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) {
       SamplerHeapQword = total_qwords++;

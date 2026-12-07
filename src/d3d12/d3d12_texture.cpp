@@ -1486,8 +1486,11 @@ public:
     // a clamp past the view's last mip removes every mip of the view (D3D11.3 5.8.5), and a load of any reads zeros:
     // Windows has that with the clamp counted in 256ths, rounded (vkd3d-proton, test_view_min_lod). the count of the
     // view's mips stands for such a clamp: every mip is below it
-    if (std::floor(ResourceMinLODClamp * 256 + 0.5f) > (view_descriptor.miplevelCount - 1) * 256.0f)
+    if (std::floor(ResourceMinLODClamp * 256 + 0.5f) > (view_descriptor.miplevelCount - 1) * 256.0f) {
       ResourceMinLODClamp = view_descriptor.miplevelCount;
+      if (!(device_->sampler_emulations & SM50_SHADER_FLAG_NO_EMPTY_SRV_CLAMP))
+        device_->sampler_emulations |= SM50_SHADER_FLAG_NO_EMPTY_SRV_CLAMP;
+    }
 
     return Heap->AddShaderResourceView(
         Index, texture, View, ResourceMinLODClamp, BorderColorRange(metal_format),
