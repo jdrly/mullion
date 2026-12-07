@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 154
+#define AIRCONV_VERSION 155
 
 #ifdef __cplusplus
 #include <string>
@@ -625,6 +625,9 @@ enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS = 1 << 13,
   /* pixel shader discard instructions are converted as no-ops (MULLION_AIRCONV_NO_DISCARD=1, for diagnostics) */
   SM50_SHADER_FLAG_NO_DISCARD = 1 << 14,
+  /* no anisotropic sampler (MaxAnisotropy > 1) has a non-zero encoded LOD bias: SampleImplicit leaves out anisotropic
+     gradient emulation when a sample's only bias is the sampler's own */
+  SM50_SHADER_FLAG_NO_ANISO_SAMPLER_BIAS = 1 << 15,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */

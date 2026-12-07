@@ -207,15 +207,18 @@ GetSampler(
   if (made.sampler->metadata >> SM50_SAMPLER_METADATA_REDUCTION & ((1 << SM50_SAMPLER_METADATA_REDUCTION_BITS) - 1))
     made.emulations |= SM50_SHADER_FLAG_NO_MINMAX_FILTER;
   // read off the metadata as the shaders test it: a point comparison by Equal or NotEqual (ComparePointAtZero), an
-  // anisotropy past 1 (SampleImplicit)
+  // anisotropy past 1 (SampleImplicit), and an anisotropic sampler's own non-zero LOD bias
   auto metadata = made.sampler->metadata;
   auto compare = metadata >> SM50_SAMPLER_METADATA_COMPARE &
                  ((1ull << (SM50_SAMPLER_METADATA_ADDRESS - SM50_SAMPLER_METADATA_COMPARE)) - 1);
   if (!(metadata & (1ull << SM50_SAMPLER_METADATA_MIN_LINEAR | 1ull << SM50_SAMPLER_METADATA_MAG_LINEAR)) &&
       (compare == WMTCompareFunctionEqual || compare == WMTCompareFunctionNotEqual))
     made.emulations |= SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO;
-  if ((metadata >> SM50_SAMPLER_METADATA_ANISOTROPY & ((1ull << SM50_SAMPLER_METADATA_ANISOTROPY_BITS) - 1)) > 1)
+  if ((metadata >> SM50_SAMPLER_METADATA_ANISOTROPY & ((1ull << SM50_SAMPLER_METADATA_ANISOTROPY_BITS) - 1)) > 1) {
     made.emulations |= SM50_SHADER_FLAG_NO_ANISO_BIAS;
+    if (metadata & 0xffff)
+      made.emulations |= SM50_SHADER_FLAG_NO_ANISO_SAMPLER_BIAS;
+  }
 
   std::unique_lock lock(samplers.mutex);
   // descriptions an application never repeats (a LOD bias that follows a changing resolution) would be kept for the
