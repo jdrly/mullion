@@ -2274,7 +2274,8 @@ static int SM50InitializeUncached(
   declare_dispatch_origin(sm50_shader);
 
   if (sm50_shader->shader_type == microsoft::D3D11_SB_HULL_SHADER &&
-      !sm50_shader->shader_info.no_control_point_phase_passthrough) {
+      !sm50_shader->shader_info.no_control_point_phase_passthrough &&
+      sm50_shader->dxil.empty()) {
     assert(sm50_shader->max_output_register == 0);
     uint32_t num_input_params = inputParser.GetNumParameters();
     D3D11_SIGNATURE_PARAMETER const * params;

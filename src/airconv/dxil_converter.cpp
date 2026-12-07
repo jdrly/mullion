@@ -1139,6 +1139,92 @@ link_libraries(Module &M, StringRef entry, ArrayRef<SM50ShaderInternal *> librar
   return Error::success();
 }
 
+// whether a DXIL hull shader's control-point entry function copies every declared output control-point component
+// verbatim from the matching input control point's same register and component, with no side effects or control flow:
+// strictly equivalent to a DXBC pass-through hull shader (no_control_point_phase_passthrough == false)
+bool
+is_hull_passthrough(const Entry &entry, const SM50ShaderInternal *shader) {
+  if (!entry.function || entry.function->isDeclaration() || entry.function->size() != 1)
+    return false;
+  if (!shader->input_control_point_count || shader->input_control_point_count != shader->output_control_point_count)
+    return false;
+  if (entry.output.empty() || !shader->max_output_register)
+    return false;
+
+  std::set<std::pair<uint32_t, uint32_t>> expected, stored;
+  for (const auto &e : entry.output) {
+    if (e.row == ~0u || e.col == ~0u || !e.rows || !e.cols || e.col > 4 || e.cols > 4 - e.col ||
+        e.row > shader->max_output_register || e.rows > shader->max_output_register - e.row)
+      return false;
+    for (uint32_t r = 0; r < e.rows; r++)
+      for (uint32_t c = 0; c < e.cols; c++)
+        expected.insert({e.row + r, e.col + c});
+  }
+  if (expected.empty())
+    return false;
+
+  for (const llvm::Instruction &I : entry.function->getEntryBlock()) {
+    if (auto ret = dyn_cast<ReturnInst>(&I); ret && !ret->getReturnValue())
+      continue;
+    if (isa<DbgInfoIntrinsic>(&I))
+      continue;
+    auto call = dyn_cast<CallInst>(&I);
+    if (!call || !is_dx_op(call) || call->arg_size() < 1 || !isa<ConstantInt>(call->getArgOperand(0)))
+      return false;
+    auto op = opcode(call);
+    if (op == OutputControlPointID || op == LoadInput)
+      continue;
+    if (op != StoreOutput || call->arg_size() < 5)
+      return false;
+
+    auto out_id_ci = dyn_cast<ConstantInt>(call->getArgOperand(1));
+    auto out_row_ci = dyn_cast<ConstantInt>(call->getArgOperand(2));
+    auto out_col_ci = dyn_cast<ConstantInt>(call->getArgOperand(3));
+    if (!out_id_ci || !out_row_ci || !out_col_ci)
+      return false;
+    uint64_t out_id = out_id_ci->getZExtValue();
+    uint64_t out_row = out_row_ci->getZExtValue();
+    uint64_t out_col = out_col_ci->getZExtValue();
+    if (out_id >= entry.output.size())
+      return false;
+    const auto &e_out = entry.output[out_id];
+    if (out_row >= e_out.rows || out_col >= e_out.cols)
+      return false;
+
+    // value must be a 32-bit loadInput from the same register, component, and outputControlPointID
+    auto val = call->getArgOperand(4);
+    if (val->getType()->getPrimitiveSizeInBits() != 32)
+      return false;
+    auto load = dyn_cast<CallInst>(val);
+    if (!load || !is_dx_op(load) || load->arg_size() < 5 || !isa<ConstantInt>(load->getArgOperand(0)) ||
+        opcode(load) != LoadInput)
+      return false;
+    auto in_id_ci = dyn_cast<ConstantInt>(load->getArgOperand(1));
+    auto in_row_ci = dyn_cast<ConstantInt>(load->getArgOperand(2));
+    auto in_col_ci = dyn_cast<ConstantInt>(load->getArgOperand(3));
+    auto cp = dyn_cast<CallInst>(load->getArgOperand(4));
+    if (!in_id_ci || !in_row_ci || !in_col_ci || !cp || !is_dx_op(cp) || cp->arg_size() < 1 ||
+        !isa<ConstantInt>(cp->getArgOperand(0)) || opcode(cp) != OutputControlPointID)
+      return false;
+    uint64_t in_id = in_id_ci->getZExtValue();
+    uint64_t in_row = in_row_ci->getZExtValue();
+    uint64_t in_col = in_col_ci->getZExtValue();
+    if (in_id >= entry.input.size())
+      return false;
+    const auto &e_in = entry.input[in_id];
+    if (e_in.row == ~0u || e_in.col == ~0u || !e_in.rows || !e_in.cols || e_in.col > 4 || e_in.cols > 4 - e_in.col ||
+        in_row >= e_in.rows || in_col >= e_in.cols)
+      return false;
+    if (uint64_t(e_out.row) + out_row != uint64_t(e_in.row) + in_row ||
+        uint64_t(e_out.col) + out_col != uint64_t(e_in.col) + in_col)
+      return false;
+
+    stored.insert({uint32_t(e_out.row + out_row), uint32_t(e_out.col + out_col)});
+  }
+
+  return stored == expected;
+}
+
 } // namespace
 
 // the part holds DxilProgramHeader (version, size in words) and in it DxilBitcodeHeader (magic, version, the bitcode's
@@ -1559,12 +1645,13 @@ read_dxil(
     // the control-point function runs once per output point, the patch-constant function once
     shader->hull_maximum_threads_per_patch =
         std::max({shader->input_control_point_count, shader->output_control_point_count, 1u});
-    info.no_control_point_phase_passthrough = true;
     info.output_control_point_read = used_ops.count(LoadOutputControlPoint);
+    info.no_control_point_phase_passthrough = !(patch_constant && is_hull_passthrough(entry, shader));
   }
 
   // the stage runs its entry function where the DXBC path runs its instructions. a hull shader runs it as DXBC's
-  // control-point phase, then its patch-constant function as one fork phase, each ending in a threadgroup barrier
+  // control-point phase (unless it is a pure pass-through), then its patch-constant function as one fork phase, each
+  // ending in a threadgroup barrier
   auto block = [&](const char *name) { return shader->bbs.emplace_back(std::make_unique<BasicBlock>(name)).get(); };
   auto phase = [&](BasicBlock *from, uint32_t instances, Function *function) {
     auto active = block("dxil_phase"), sync = block("dxil_phase_end");
@@ -1585,9 +1672,13 @@ read_dxil(
     start->target = BasicBlockDXIL{shader, entry.function->getName().str(), end};
     return Error::success();
   }
-  auto last = phase(phase(start, shader->output_control_point_count, entry.function), 1, patch_constant);
-  // control points the patch-constant function reads were kept in threadgroup memory; they are copied out last
-  if (info.output_control_point_read)
+  auto after_cp = info.no_control_point_phase_passthrough
+                      ? phase(start, shader->output_control_point_count, entry.function)
+                      : start;
+  auto last = phase(after_cp, 1, patch_constant);
+  // control points the patch-constant function reads, or a pass-through hull shader's, wait in threadgroup memory and
+  // are copied out last
+  if (info.output_control_point_read || !info.no_control_point_phase_passthrough)
     last->target = BasicBlockHullShaderWriteOutput{shader->output_control_point_count, end};
   else
     last->target = BasicBlockUnconditionalBranch{end};
