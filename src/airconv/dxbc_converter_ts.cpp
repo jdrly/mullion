@@ -138,8 +138,10 @@ get_final_maxtessfactor(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_
 // a mesh threadgroup takes as many of a patch's workloads as fit its mesh (tessellation_group_size), and all its
 // threads make their primitives together, one SIMD group of 32 as on every GPU with mesh shaders. not with a geometry
 // shader, which takes a workload's primitives one a threadgroup, nor where threadgroups share a workload's primitives
-uint32_t
-tessellation_group_limit(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int) {
+static uint32_t
+tessellation_base_group_limit(
+    SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int
+) {
   SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
   SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
   if (!tessellation_groups() ||
@@ -177,18 +179,30 @@ tessellation_templates_enabled() {
 
 // whether a patch whose factors all have the same points is drawn from the device's template of it
 // (air_tessellation.metal's tess_template): with groups, for a tessellator of triangles, where a mesh has room for a
-// template's meshlet. its object and mesh stages then read the templates (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES)
+// template's meshlet together with the group limit. its object and mesh stages then read the templates
+// (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES)
 bool
 tessellation_templates(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int) {
   SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
-  if (!tessellation_templates_enabled() || !tessellation_group_limit(pHullStage, pArgs, factor_int) ||
+  uint32_t base_limit = tessellation_base_group_limit(pHullStage, pArgs, factor_int);
+  if (!tessellation_templates_enabled() || !base_limit ||
       !args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess))
     return false;
-  auto primitive = pHullStage->tessellator_output_primitive;
-  return (primitive == microsoft::D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW ||
-          primitive == microsoft::D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CCW) &&
-         mesh_size(tessellation_template_vertices, pso_tess->mesh_vertex_size, tessellation_template_primitives) <=
-             mesh_size_limit;
+  return tessellation_templates_fit(
+      base_limit, pHullStage->tessellation_domain, pHullStage->tessellator_output_primitive, pso_tess->mesh_vertex_size
+  );
+}
+
+// the group limit shared by both the hull/object and domain/mesh stages: when templates are enabled, InputMesh already
+// reserves room for a template meshlet, so non-template workload groups pack up to that same room
+uint32_t
+tessellation_group_limit(
+    SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int
+) {
+  uint32_t base_limit = tessellation_base_group_limit(pHullStage, pArgs, factor_int);
+  if (!base_limit)
+    return 0;
+  return tessellation_group_size_with_templates(base_limit, tessellation_templates(pHullStage, pArgs, factor_int));
 }
 
 // the payload the hull stage leaves the mesh stage: the control points and patch constants of an object threadgroup's
@@ -1232,11 +1246,11 @@ convert_dxbc_tesselator_domain_shader(
                            : group_limit     ? group_limit & 0xffff
                                              : get_max_workload_vertices(factor_int, pHullStage->tessellation_domain);
   uint32_t mesh_primitives = pieces.primitives ? pieces.primitives : group_limit ? group_limit >> 16 : mesh_vertices;
-  // a template's meshlet takes the mesh too
-  if (templates) {
-    mesh_vertices = std::max(mesh_vertices, tessellation_template_vertices);
-    mesh_primitives = std::max(mesh_primitives, tessellation_template_primitives);
-  }
+  // when templates are enabled, tessellation_group_limit already includes the template meshlet's size
+  assert(
+      !templates ||
+      (mesh_vertices >= tessellation_template_vertices && mesh_primitives >= tessellation_template_primitives)
+  );
   switch (pHullStage->tessellator_output_primitive) {
   case microsoft::D3D11_SB_TESSELLATOR_OUTPUT_POINT: {
     func_signature.DefineInput(air::InputMesh{mesh_vertices, mesh_primitives, air::MeshOutputTopology::Point});
