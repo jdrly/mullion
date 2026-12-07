@@ -813,6 +813,7 @@ public:
       if (stats::on)
         stats::counters.pipelines.fetch_add(1, std::memory_order_relaxed);
       hitch::Timed timed(hitch::counters.pipelines, hitch::counters.pipeline_ns);
+      late_fence::CompilingScope compiling;
       return make(info, error);
     }
     info.binary_archives_for_lookup.set(archives.data());
@@ -828,6 +829,7 @@ public:
       stats::counters.pipelines.fetch_add(1, std::memory_order_relaxed);
     auto made = [&] {
       hitch::Timed timed(hitch::counters.pipelines, hitch::counters.pipeline_ns);
+      late_fence::CompilingScope compiling;
       return make(info, error);
     }();
     if (made)

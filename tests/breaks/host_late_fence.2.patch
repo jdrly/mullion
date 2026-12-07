@@ -1,0 +1,11 @@
+# MULLION_LATE_FENCE_MS default raised from 150 ms to 500 ms
+--- a/src/mullion/mullion_late_fence.hpp
++++ b/src/mullion/mullion_late_fence.hpp
+@@ -25,6 +25,6 @@
+ namespace mullion::late_fence {
+ 
+ // MULLION_LATE_FENCE_MS default and upper bound (0 disables)
+-constexpr unsigned kDefaultMs = 150;
++constexpr unsigned kDefaultMs = 500;
+ constexpr unsigned kMaxMs = 60'000;
+ // every fork log line stays under 900 bytes (mullion_session.hpp)

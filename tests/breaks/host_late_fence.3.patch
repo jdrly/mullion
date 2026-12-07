@@ -1,0 +1,15 @@
+# MULLION-LATE-FENCE: line drops the metal= field
+--- a/src/mullion/mullion_late_fence.hpp
++++ b/src/mullion/mullion_late_fence.hpp
+@@ -178,9 +178,9 @@
+   char line[256];
+   std::snprintf(
+       line, sizeof(line),
+-      "MULLION-LATE-FENCE: at=%02u:%02u:%02u.%03u wait=%llums queue=%s metal=%u seq=%llu pending=%llu compiling=%llu",
++      "MULLION-LATE-FENCE: at=%02u:%02u:%02u.%03u wait=%llums queue=%s seq=%llu pending=%llu compiling=%llu",
+       event.at.hour % 100, event.at.minute % 100, event.at.second % 100, event.at.millisecond % 1000,
+-      (unsigned long long)event.wait_ms, event.queue ? event.queue : "other", event.metal,
++      (unsigned long long)event.wait_ms, event.queue ? event.queue : "other",
+       (unsigned long long)event.seq, (unsigned long long)event.pending, (unsigned long long)event.compiling
+   );
+   if (!event.suppressed)
