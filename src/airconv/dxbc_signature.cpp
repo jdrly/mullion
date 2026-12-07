@@ -61,15 +61,13 @@ define_varyings(SM50ShaderInternal *sm50_shader, uint32_t reg, RegisterComponent
     define(c, varying_name(reg, c), varying_type(types[c]));
 }
 
-// the same from a stage that sets its vertices as a mesh's
+// the same from a stage that sets its vertices as a mesh's: defined on the per-compile signature in mesh_handlers so
+// dead user outputs can be omitted without mutating SM50ShaderInternal
 static void
 define_mesh_varyings(SM50ShaderInternal *sm50_shader, uint32_t reg, RegisterComponentType declared) {
   define_varyings(sm50_shader, reg, declared, [=](unsigned c, std::string name, air::MSLScalerOrVectorType type) {
-    auto index = sm50_shader->num_mesh_vertex_data++;
-    sm50_shader->func_signature.DefineMeshVertexOutput(OutputMeshData{.user = name, .type = type, .index = index});
-    sm50_shader->mesh_output_handlers.push_back([=](MeshOutputContext &output) -> IREffect {
-      return pop_mesh_output_vertex_data(reg, 1 << c, index, output.vertex_id, type);
-    });
+    sm50_shader->num_mesh_vertex_data++;
+    sm50_shader->mesh_varyings.push_back({reg, c, std::move(name), type});
   });
 }
 
@@ -372,6 +370,8 @@ void handle_signature_ps(
   auto &func_signature = sm50_shader->func_signature;
   // the components of an input register the shader declares, as varyings
   auto varyings = [&](uint32_t reg, uint32_t mask, RegisterComponentType type, air::Interpolation interpolation) {
+    if (reg < 32)
+      sm50_shader->ps_used_input_mask |= 1u << reg;
     if (interpolation == air::Interpolation::flat || type != RegisterComponentType::Float)
       sm50_shader->ps_flat_input_mask |= 1u << reg;
     else if (interpolation == air::Interpolation::center_no_perspective ||
@@ -1064,6 +1064,8 @@ void handle_signature_ds(
     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
     auto siv = Inst.m_OutputDeclSIV.Name;
+    if (reg < 32)
+      sm50_shader->system_value_output_registers |= 1u << reg;
     switch (siv) {
     case D3D10_SB_NAME_CLIP_DISTANCE: {
       for (unsigned i = 0; i < 4; i++) {
@@ -1293,6 +1295,8 @@ handle_signature_gs(
     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
     auto siv = Inst.m_OpCode == D3D10_SB_OPCODE_DCL_OUTPUT_SGV ? Inst.m_OutputDeclSGV.Name : Inst.m_OutputDeclSIV.Name;
+    if (reg < 32)
+      sm50_shader->system_value_output_registers |= 1u << reg;
     switch (siv) {
     // what the pixel shader reads as the primitive ID (D3D11.3 8.17), a primitive's from its leading vertex
     case D3D10_SB_NAME_PRIMITIVE_ID: {

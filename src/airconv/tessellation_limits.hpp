@@ -3,6 +3,7 @@
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
 #include "airconv_public.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <utility>
@@ -93,6 +94,13 @@ constexpr uint32_t mesh_size_limit = 32768;
 inline uint32_t
 mesh_size(uint32_t vertices, uint32_t vertex_size, uint32_t primitives) {
   return (vertices + 3) / 4 * 4 * vertex_size + primitives * sizeof(uint32_t);
+}
+
+// a domain shader's vertex size in a mesh after stripping user varying registers not read by the pixel shader
+inline uint32_t
+tessellation_mesh_vertex_size(uint32_t full_vertex_size, uint32_t user_outputs, uint32_t dead_outputs) {
+  uint32_t stripped = uint32_t(std::popcount(user_outputs & dead_outputs)) * sizeof(float[4]);
+  return full_vertex_size > stripped ? full_vertex_size - stripped : 0;
 }
 
 // the vertices of a primitive the tessellator outputs

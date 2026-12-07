@@ -2,7 +2,9 @@
 // matching input control point (with or without the patch-constant function reading OutputPatch, and whether it keeps
 // all VS output registers or a prefix of them) passes every control point and patch constant identically to the domain
 // shader, while a hull shader whose control-point function modifies, zeros, sets constants on, or swizzles any output
-// component preserves those changes (D3D11.3 11.6).
+// component preserves those changes (D3D11.3 11.6). In addition, a domain shader paired with pixel shaders reading
+// different subsets of its user TEXCOORD outputs (or none, or with an unread SV_ClipDistance output) produces exact
+// pixel results for each pipeline without shader-cache collisions and without stripping system values (D3D11.3 22.12).
 #include "d3d12_test.hpp"
 #include <array>
 #include <cmath>
@@ -119,6 +121,52 @@ DSO ds_sub(PC pc, float2 uv : SV_DomainLocation, const OutputPatch<CPSub, 4> p) 
   return o;
 }
 float4 ps(DSO i) : SV_Target { return i.color; }
+struct DSWide {
+  float4 pos : SV_Position;
+  float4 t0 : TEXCOORD0;
+  float4 t1 : TEXCOORD1;
+  float4 t2 : TEXCOORD2;
+  float4 t3 : TEXCOORD3;
+  float4 t4 : TEXCOORD4;
+  float4 t5 : TEXCOORD5;
+};
+[domain("quad")]
+DSWide ds_wide(PC pc, float2 uv : SV_DomainLocation, const OutputPatch<CP, 4> p) {
+  DSWide o;
+  o.pos = lerp(lerp(p[0].pos, p[1].pos, uv.x), lerp(p[2].pos, p[3].pos, uv.x), uv.y);
+  o.t0 = float4(uv.x, uv.y, 0.125, 1.0);
+  o.t1 = float4(1.0 - uv.x, uv.y * 0.5, 0.25, 0.75);
+  o.t2 = float4(0.375, 0.625, uv.x, uv.y);
+  o.t3 = float4(0.25, 0.5 * uv.x, 0.75 * uv.y, 0.5);
+  o.t4 = float4(0.875, 0.125, 0.25, 0.5);
+  o.t5 = float4(0.125 + 0.5 * uv.y, 0.25 + 0.25 * uv.x, 0.5, 0.25);
+  return o;
+}
+float4 ps_wide_a(DSWide i) : SV_Target {
+  return float4(i.t0.x + i.t3.x, i.t0.y + i.t3.y, i.t0.z + i.t3.z, i.t3.w);
+}
+float4 ps_wide_b(DSWide i) : SV_Target {
+  return float4(i.t1.x + i.t5.x, i.t1.y + i.t5.y, i.t1.z + i.t5.z, i.t1.w + i.t5.w);
+}
+float4 ps_wide_none(DSWide i) : SV_Target {
+  return float4(0.25, 0.5, 0.75, 1.0);
+}
+struct DSClip {
+  float4 pos : SV_Position;
+  float4 t0 : TEXCOORD0;
+  float4 t1 : TEXCOORD1;
+  float clip : SV_ClipDistance0;
+};
+[domain("quad")]
+DSClip ds_clip(PC pc, float2 uv : SV_DomainLocation, const OutputPatch<CP, 4> p) {
+  DSClip o;
+  o.pos = lerp(lerp(p[0].pos, p[1].pos, uv.x), lerp(p[2].pos, p[3].pos, uv.x), uv.y);
+  o.t0 = float4(uv.x, uv.y, 0.5, 1.0);
+  o.t1 = float4(0.9, 0.8, 0.7, 0.6);
+  o.clip = uv.x - 0.5;
+  return o;
+}
+float4 ps_clip(DSClip i) : SV_Target { return i.t0; }
 )hlsl";
 
 int
@@ -130,8 +178,12 @@ main(int argc, char **argv) {
   }
   auto vs = compiler.compile(hlsl, "vs", "vs");
   auto ds = compiler.compile(hlsl, "ds", "ds"), ds_sub = compiler.compile(hlsl, "ds_sub", "ds");
-  auto ps = compiler.compile(hlsl, "ps", "ps");
-  if (vs.empty() || ds.empty() || ds_sub.empty() || ps.empty()) {
+  auto ds_wide = compiler.compile(hlsl, "ds_wide", "ds"), ds_clip = compiler.compile(hlsl, "ds_clip", "ds");
+  auto ps = compiler.compile(hlsl, "ps", "ps"), ps_wide_a = compiler.compile(hlsl, "ps_wide_a", "ps");
+  auto ps_wide_b = compiler.compile(hlsl, "ps_wide_b", "ps"), ps_wide_none = compiler.compile(hlsl, "ps_wide_none", "ps");
+  auto ps_clip = compiler.compile(hlsl, "ps_clip", "ps");
+  if (vs.empty() || ds.empty() || ds_sub.empty() || ds_wide.empty() || ds_clip.empty() || ps.empty() ||
+      ps_wide_a.empty() || ps_wide_b.empty() || ps_wide_none.empty() || ps_clip.empty()) {
     printf("failed: HLSL did not compile\n");
     return 1;
   }
@@ -139,22 +191,53 @@ main(int argc, char **argv) {
   struct Case {
     const char *name;
     const char *hs_entry;
-    bool subset;
-    std::function<std::array<float, 4>(float)> expected;
+    const std::string *ds_code;
+    const std::string *ps_code;
+    std::function<std::array<float, 4>(float, float)> expected;
   };
   const Case cases[] = {
-      {"passthrough", "hs_passthrough", false,
-       [](float lin) { return std::array<float, 4>{0.25f * lin, 0.125f * lin, 0.5f, 1.21f}; }},
-      {"passthrough with OutputPatch read", "hs_passthrough_ocp", false,
-       [](float lin) { return std::array<float, 4>{0.25f * lin, 0.125f * lin, 0.5f, 1.21f}; }},
-      {"passthrough prefix subset", "hs_passthrough_sub", true,
-       [](float lin) { return std::array<float, 4>{0.25f * lin, 0.125f * lin, 0.5f, 0.75f}; }},
-      {"modified output", "hs_modify", false,
-       [](float lin) { return std::array<float, 4>{0.125f * lin + 0.1f, 0.125f * lin, 0.5f, 1.41f}; }},
-      {"zeroed and constant output", "hs_zero", false,
-       [](float lin) { return std::array<float, 4>{0.25f * lin, 0.0f, 0.25f, 1.21f}; }},
-      {"swizzled output", "hs_swizzle", false,
-       [](float lin) { return std::array<float, 4>{0.125f * lin, 0.25f * lin, 0.75f, 0.96f}; }},
+      {"passthrough", "hs_passthrough", &ds, &ps,
+       [](float u, float v) {
+         float lin = 1.0f + u + 2.0f * v;
+         return std::array<float, 4>{0.25f * lin, 0.125f * lin, 0.5f, 1.21f};
+       }},
+      {"passthrough with OutputPatch read", "hs_passthrough_ocp", &ds, &ps,
+       [](float u, float v) {
+         float lin = 1.0f + u + 2.0f * v;
+         return std::array<float, 4>{0.25f * lin, 0.125f * lin, 0.5f, 1.21f};
+       }},
+      {"passthrough prefix subset", "hs_passthrough_sub", &ds_sub, &ps,
+       [](float u, float v) {
+         float lin = 1.0f + u + 2.0f * v;
+         return std::array<float, 4>{0.25f * lin, 0.125f * lin, 0.5f, 0.75f};
+       }},
+      {"modified output", "hs_modify", &ds, &ps,
+       [](float u, float v) {
+         float lin = 1.0f + u + 2.0f * v;
+         return std::array<float, 4>{0.125f * lin + 0.1f, 0.125f * lin, 0.5f, 1.41f};
+       }},
+      {"zeroed and constant output", "hs_zero", &ds, &ps,
+       [](float u, float v) {
+         float lin = 1.0f + u + 2.0f * v;
+         return std::array<float, 4>{0.25f * lin, 0.0f, 0.25f, 1.21f};
+       }},
+      {"swizzled output", "hs_swizzle", &ds, &ps,
+       [](float u, float v) {
+         float lin = 1.0f + u + 2.0f * v;
+         return std::array<float, 4>{0.125f * lin, 0.25f * lin, 0.75f, 0.96f};
+       }},
+      {"strip dead varyings subset A (TEXCOORD0,3)", "hs_passthrough", &ds_wide, &ps_wide_a,
+       [](float u, float v) { return std::array<float, 4>{u + 0.25f, v + 0.5f * u, 0.125f + 0.75f * v, 0.5f}; }},
+      {"strip dead varyings subset B (TEXCOORD1,5)", "hs_passthrough", &ds_wide, &ps_wide_b,
+       [](float u, float v) {
+         return std::array<float, 4>{1.125f - u + 0.5f * v, 0.25f + 0.25f * u + 0.5f * v, 0.75f, 1.0f};
+       }},
+      {"strip all user varyings", "hs_passthrough", &ds_wide, &ps_wide_none,
+       [](float, float) { return std::array<float, 4>{0.25f, 0.5f, 0.75f, 1.0f}; }},
+      {"keep SV_ClipDistance when stripping dead varyings", "hs_passthrough", &ds_clip, &ps_clip,
+       [](float u, float v) {
+         return u < 0.5f ? std::array<float, 4>{-1.0f, -1.0f, -1.0f, -1.0f} : std::array<float, 4>{u, v, 0.5f, 1.0f};
+       }},
   };
 
   const UINT size = 16;
@@ -179,8 +262,8 @@ main(int argc, char **argv) {
     desc.pRootSignature = rs.Get();
     desc.VS = bytecode(vs);
     desc.HS = bytecode(hs);
-    desc.DS = bytecode(c.subset ? ds_sub : ds);
-    desc.PS = bytecode(ps);
+    desc.DS = bytecode(*c.ds_code);
+    desc.PS = bytecode(*c.ps_code);
     desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     desc.SampleMask = ~0u;
     desc.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
@@ -251,7 +334,7 @@ main(int argc, char **argv) {
       for (UINT x = 0; x < size; x++) {
         auto got = (const float *)(pixels + y * footprint.Footprint.RowPitch) + 4 * x;
         float u = (x + 0.5f) / size, v = (y + 0.5f) / size;
-        auto want = c.expected(1.0f + u + 2.0f * v);
+        auto want = c.expected(u, v);
         bool match = true;
         for (int k = 0; k < 4; k++)
           match = match && std::abs(got[k] - want[k]) <= tolerance;

@@ -3231,6 +3231,7 @@ struct SM50_SHADER_PSO_TESSELLATOR_DATA32 {
   uint32_t flat_inputs;
   uint32_t noperspective_inputs;
   bool barycentrics;
+  uint32_t dead_outputs;
 };
 
 struct SM50_SHADER_ROOT_SIGNATURE_DATA32 {
@@ -3403,6 +3404,7 @@ sm50_compilation_argument32_convert(
       data->flat_inputs = src->flat_inputs;
       data->noperspective_inputs = src->noperspective_inputs;
       data->barycentrics = src->barycentrics;
+      data->dead_outputs = src->dead_outputs;
       break;
     }
     case SM50_SHADER_ROOT_SIGNATURE:

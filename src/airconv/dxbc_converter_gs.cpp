@@ -3076,8 +3076,10 @@ pass_through_geometry(const SM50ShaderInternal &domain, uint32_t corners) {
   geometry->clip_distance_scalars = domain.clip_distance_scalars;
   geometry->cull_distance_scalars = domain.cull_distance_scalars;
   geometry->mesh_output_handlers = domain.mesh_output_handlers;
+  geometry->mesh_varyings = domain.mesh_varyings;
   geometry->num_mesh_vertex_data = domain.num_mesh_vertex_data;
   geometry->varying_registers = domain.varying_registers;
+  geometry->system_value_output_registers = domain.system_value_output_registers;
   geometry->gs_input_primitive = corners == 1   ? D3D10_SB_PRIMITIVE_POINT
                                  : corners == 2 ? D3D10_SB_PRIMITIVE_LINE
                                                 : D3D10_SB_PRIMITIVE_TRIANGLE;
