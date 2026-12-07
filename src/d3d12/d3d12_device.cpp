@@ -354,8 +354,14 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
     BufferAllocation *allocation;
     MTLD3D12Resource *resource;
   };
+  struct ViewUsageSpan {
+    uint64_t end = 0;
+    std::shared_ptr<BufferViewUsageTable> table;
+    bool is_heap = false;
+  };
   mullion::shared_mutex va_lock_;
   std::map<uint64_t, MappedBuffer> interval_map_;
+  std::map<uint64_t, ViewUsageSpan> view_usage_map_;
   std::map<uint64_t, std::vector<uint64_t>> sparse_buffer_mappings_;
   WMT::Reference<WMT::Buffer> cached_sparse_mappings_;
   // whether a tile of a reserved buffer has ever been mapped, by UpdateTileMappings on any queue: never false again
@@ -1597,15 +1603,32 @@ public:
   HRESULT STDMETHODCALLTYPE
   TryCreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) final {
     if (pDesc && pDesc->BufferLocation) {
+      const uint64_t cbv_begin = pDesc->BufferLocation;
+      const uint64_t cbv_len = pDesc->SizeInBytes ? uint64_t(pDesc->SizeInBytes) : 1ull;
+      const uint64_t cbv_end = cbv_begin > UINT64_MAX - cbv_len ? UINT64_MAX : cbv_begin + cbv_len;
       std::shared_lock<mullion::shared_mutex> lock(va_lock_);
-      auto iter = interval_map_.upper_bound(pDesc->BufferLocation);
-      if (iter != interval_map_.begin()) {
-        --iter;
-        if (pDesc->BufferLocation - iter->first < iter->second.allocation->info().length &&
-            iter->second.resource && iter->second.resource->buffer_view_usage)
-          iter->second.resource->buffer_view_usage->fetch_or(
-              MTLD3D12Resource::kEverHadCBV, std::memory_order_seq_cst
-          );
+      auto it = view_usage_map_.upper_bound(cbv_begin);
+      if (it != view_usage_map_.begin()) {
+        auto prev = std::prev(it);
+        if (prev->second.end > cbv_begin)
+          it = prev;
+      }
+      for (; it != view_usage_map_.end() && it->first < cbv_end; ++it) {
+        if (!it->second.table || !it->second.table->count)
+          continue;
+        if (!it->second.is_heap) {
+          it->second.table->granules[0].fetch_or(MTLD3D12Resource::kEverHadCBV, std::memory_order_seq_cst);
+        } else {
+          const uint64_t ov_begin = std::max(cbv_begin, it->first);
+          const uint64_t ov_end = std::min(cbv_end, it->second.end);
+          if (ov_begin < ov_end) {
+            const uint64_t rel_begin = ov_begin - it->first;
+            const uint64_t rel_end = ov_end - it->first;
+            const uint32_t first_g = uint32_t(rel_begin / BufferViewUsageTable::kGranuleSize);
+            const uint32_t last_g = uint32_t((rel_end - 1) / BufferViewUsageTable::kGranuleSize);
+            it->second.table->MarkRange(first_g, last_g, MTLD3D12Resource::kEverHadCBV, std::memory_order_seq_cst);
+          }
+        }
       }
     }
     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(this, Descriptor);
@@ -2997,6 +3020,14 @@ public:
     {
       std::unique_lock<mullion::shared_mutex> lock(va_lock_);
       interval_map_.emplace(allocation->gpuAddress(), MappedBuffer{allocation, resource});
+      if (resource && resource->buffer_view_usage && !resource->buffer_view_usage.is_placed) {
+        const uint64_t va = allocation->gpuAddress();
+        const uint64_t len = allocation->info().length;
+        if (va && len) {
+          const uint64_t end = va > UINT64_MAX - len ? UINT64_MAX : va + len;
+          view_usage_map_[va] = {end, resource->buffer_view_usage.table, false};
+        }
+      }
       if (allocation->sparse_tile_bytes) {
         sparse_buffer_mappings_.emplace(
             allocation->gpuAddress(), std::vector<uint64_t>(allocation->sparse_tile_count)
@@ -3008,6 +3039,56 @@ public:
       return S_OK;
     AddResidency(allocation->buffer());
     return S_OK;
+  }
+
+  void
+  RegisterHeapViewUsage(MTLD3D12Heap *heap, uint64_t offset, uint64_t buffer_va) {
+    if (!heap || !heap->buffer_view_usage || !heap->buffer_view_usage_size)
+      return;
+    std::unique_lock<mullion::shared_mutex> lock(va_lock_);
+    auto poison = [&] {
+      heap->buffer_view_usage->linear_va.store(false, std::memory_order_release);
+      heap->buffer_view_usage->MarkAll(
+          MTLD3D12Resource::kEverHadCBV | MTLD3D12Resource::kEverHadSRV, std::memory_order_seq_cst
+      );
+    };
+    if (!buffer_va || buffer_va < offset) {
+      poison();
+      return;
+    }
+    const uint64_t heap_base = buffer_va - offset;
+    if (heap_base > UINT64_MAX - heap->buffer_view_usage_size) {
+      poison();
+      return;
+    }
+    if (heap->view_usage_va_base) {
+      if (heap->view_usage_va_base != heap_base)
+        poison();
+      return;
+    }
+    const uint64_t heap_end = heap_base + heap->buffer_view_usage_size;
+    auto it = view_usage_map_.lower_bound(heap_base);
+    bool overlaps = (it != view_usage_map_.end() && it->first < heap_end) ||
+                    (it != view_usage_map_.begin() && std::prev(it)->second.end > heap_base);
+    if (overlaps) {
+      poison();
+      return;
+    }
+    heap->view_usage_va_base = heap_base;
+    view_usage_map_.emplace(heap_base, ViewUsageSpan{heap_end, heap->buffer_view_usage, true});
+  }
+
+  void
+  UnregisterHeapViewUsage(MTLD3D12Heap *heap) {
+    if (!heap)
+      return;
+    std::unique_lock<mullion::shared_mutex> lock(va_lock_);
+    if (!heap->view_usage_va_base)
+      return;
+    auto it = view_usage_map_.find(heap->view_usage_va_base);
+    if (it != view_usage_map_.end() && it->second.table == heap->buffer_view_usage)
+      view_usage_map_.erase(it);
+    heap->view_usage_va_base = 0;
   }
 
   HRESULT
@@ -3035,6 +3116,9 @@ public:
       acceleration_structures_.erase(first, last);
     }
     interval_map_.erase(allocation->gpuAddress());
+    if (auto uit = view_usage_map_.find(allocation->gpuAddress());
+        uit != view_usage_map_.end() && !uit->second.is_heap)
+      view_usage_map_.erase(uit);
     if (sparse_buffer_mappings_.erase(allocation->gpuAddress()))
       cached_sparse_mappings_ = nullptr;
   }

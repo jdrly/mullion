@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <functional>
 #include "d3d12_command_allocator.hpp"
 #include "d3d12_acceleration_structure.hpp"
@@ -204,6 +205,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   // GPU addresses of the bound CBV/SRV/UAV and sampler heaps (SetDescriptorHeaps)
   uint64_t resource_heap_ = 0, sampler_heap_ = 0;
+  Com<MTLD3D12DescriptorHeap, false> resource_heap_obj_;
+  uint32_t resource_heap_count_ = 0;
+  std::bitset<MTLD3D12RootSignature::kMaxUploadQwords> graphics_table_bound_;
 
   // a bundle keeps its calls, and ExecuteBundle replays them on the calling list: they read the state the caller set and
   // leave theirs set, as bundles inherit and pass state
@@ -523,20 +527,30 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     bool blocked = false;
   };
   static constexpr size_t kMaxPassBufferRanges = 4096;
+  static constexpr size_t kMaxPassTableSlices = 512;
+  static constexpr uint32_t kMaxPassTableDescriptors = 4096;
   // sorted, non-overlapping GPU VA ranges touched by earlier draws or hoisted copies in the open render pass
   // (fail closed if capped/opaque)
   std::vector<BufferRange> pass_buffer_ranges_;
   std::unordered_map<ID3D12Resource *, PassBarrierState> pass_barriers_;
+  std::vector<DeferredHoistTableSlice> pass_table_slices_;
   bool pass_used_cbv_table_ = false;
   bool pass_used_srv_table_ = false;
   bool pass_used_late_cbv_table_ = false;
   bool pass_used_late_srv_table_ = false;
+  bool pass_cbv_table_opaque_ = false;
+  bool pass_srv_table_opaque_ = false;
+  bool pass_tables_dirty_ = true;
+  uint32_t pass_cbv_table_descriptors_ = 0;
+  uint32_t pass_srv_table_descriptors_ = 0;
   bool pass_opaque_buffer_reads_ = false;
   bool pass_has_other_order_ = false;
   std::unordered_set<ID3D12Resource *> pass_pending_copy_dest_;
   std::unordered_set<ID3D12Resource *> pass_hoisted_buffers_;
   RenderEncoderData *deferred_hoist_render_ = nullptr;
   BlitEncoderData *deferred_hoist_blit_ = nullptr;
+  BlitEncoderData *deferred_hoist_tail_blit_ = nullptr;
+  bool deferred_hoist_sealed_ = false;
   std::vector<DeferredHoistCheck> deferred_hoist_checks_;
   bool used_enhanced_barriers_ = false;
   uint64_t pass_last_ib_va_ = 0;
@@ -553,6 +567,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       pass_has_other_order_ = true;
     deferred_hoist_render_ = nullptr;
     deferred_hoist_blit_ = nullptr;
+    deferred_hoist_tail_blit_ = nullptr;
+    deferred_hoist_sealed_ = false;
     deferred_hoist_checks_.clear();
   }
 
@@ -563,30 +579,42 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   }
 
   void
-  AddDeferredHoistCheck(const std::shared_ptr<std::atomic<uint8_t>> &usage, uint8_t required_absent) {
+  AddDeferredHoistCheck(
+      const BufferViewUsageRef &usage, uint64_t dst_va_begin, uint64_t dst_va_end, uint8_t required_absent
+  ) {
     for (auto &check : deferred_hoist_checks_) {
-      if (check.usage == usage) {
+      if (check.usage.table == usage.table && check.usage.first_granule == usage.first_granule &&
+          check.usage.granule_count == usage.granule_count && check.dst_va_begin == dst_va_begin &&
+          check.dst_va_end == dst_va_end) {
         check.required_absent |= required_absent;
         return;
       }
     }
-    deferred_hoist_checks_.push_back({usage, required_absent});
+    deferred_hoist_checks_.push_back({usage, dst_va_begin, dst_va_end, required_absent});
   }
 
   void
   ResetPassUploadTracking() {
     pass_buffer_ranges_.clear();
     pass_barriers_.clear();
+    pass_table_slices_.clear();
     pass_used_cbv_table_ = false;
     pass_used_srv_table_ = false;
     pass_used_late_cbv_table_ = false;
     pass_used_late_srv_table_ = false;
+    pass_cbv_table_opaque_ = false;
+    pass_srv_table_opaque_ = false;
+    pass_tables_dirty_ = true;
+    pass_cbv_table_descriptors_ = 0;
+    pass_srv_table_descriptors_ = 0;
     pass_opaque_buffer_reads_ = false;
     pass_has_other_order_ = false;
     pass_pending_copy_dest_.clear();
     pass_hoisted_buffers_.clear();
     deferred_hoist_render_ = nullptr;
     deferred_hoist_blit_ = nullptr;
+    deferred_hoist_tail_blit_ = nullptr;
+    deferred_hoist_sealed_ = false;
     deferred_hoist_checks_.clear();
     pass_last_ib_va_ = 0;
     pass_last_ib_size_ = 0;
@@ -676,6 +704,155 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       RecordPassBufferRange(va, end);
       if (pass_opaque_buffer_reads_)
         return;
+    }
+  }
+
+  void
+  AddPassTableSlice(MTLD3D12DescriptorHeap *heap, uint32_t start, uint32_t count, bool is_cbv, bool is_srv) {
+    if (!count)
+      return;
+    is_cbv &= !pass_cbv_table_opaque_;
+    is_srv &= !pass_srv_table_opaque_;
+    if (!is_cbv && !is_srv)
+      return;
+    const uint64_t new_end = uint64_t(start) + count;
+    for (auto &slice : pass_table_slices_) {
+      if (slice.heap.ptr() != heap)
+        continue;
+      const uint64_t ex_end = uint64_t(slice.start_index) + slice.descriptor_count;
+      if (slice.start_index <= start && ex_end >= new_end) {
+        if ((!is_cbv || slice.is_cbv) && (!is_srv || slice.is_srv))
+          return;
+        if (slice.start_index == start && slice.descriptor_count == count) {
+          if (is_cbv && !slice.is_cbv) {
+            if (count > kMaxPassTableDescriptors - pass_cbv_table_descriptors_) {
+              pass_cbv_table_opaque_ = true;
+            } else {
+              slice.is_cbv = true;
+              pass_cbv_table_descriptors_ += count;
+            }
+          }
+          if (is_srv && !slice.is_srv) {
+            if (count > kMaxPassTableDescriptors - pass_srv_table_descriptors_) {
+              pass_srv_table_opaque_ = true;
+            } else {
+              slice.is_srv = true;
+              pass_srv_table_descriptors_ += count;
+            }
+          }
+          if (pass_cbv_table_opaque_ && pass_srv_table_opaque_)
+            pass_table_slices_.clear();
+          return;
+        }
+      }
+    }
+    for (auto &slice : pass_table_slices_) {
+      if (slice.heap.ptr() != heap || slice.is_cbv != is_cbv || slice.is_srv != is_srv)
+        continue;
+      const uint64_t ex_end = uint64_t(slice.start_index) + slice.descriptor_count;
+      if (start <= ex_end && slice.start_index <= new_end) {
+        const uint32_t merged_start = std::min(slice.start_index, start);
+        const uint64_t merged_end = std::max(ex_end, new_end);
+        const uint64_t merged_count = merged_end - merged_start;
+        const uint64_t added = merged_count - slice.descriptor_count;
+        if (merged_count > UINT32_MAX ||
+            (is_cbv && added > kMaxPassTableDescriptors - pass_cbv_table_descriptors_) ||
+            (is_srv && added > kMaxPassTableDescriptors - pass_srv_table_descriptors_)) {
+          if (is_cbv)
+            pass_cbv_table_opaque_ = true;
+          if (is_srv)
+            pass_srv_table_opaque_ = true;
+          if (pass_cbv_table_opaque_ && pass_srv_table_opaque_)
+            pass_table_slices_.clear();
+          return;
+        }
+        slice.start_index = merged_start;
+        slice.descriptor_count = uint32_t(merged_count);
+        if (is_cbv)
+          pass_cbv_table_descriptors_ += uint32_t(added);
+        if (is_srv)
+          pass_srv_table_descriptors_ += uint32_t(added);
+        return;
+      }
+    }
+    if (is_cbv && count > kMaxPassTableDescriptors - pass_cbv_table_descriptors_) {
+      pass_cbv_table_opaque_ = true;
+      is_cbv = false;
+    }
+    if (is_srv && count > kMaxPassTableDescriptors - pass_srv_table_descriptors_) {
+      pass_srv_table_opaque_ = true;
+      is_srv = false;
+    }
+    if (!is_cbv && !is_srv) {
+      if (pass_cbv_table_opaque_ && pass_srv_table_opaque_)
+        pass_table_slices_.clear();
+      return;
+    }
+    if (pass_table_slices_.size() >= kMaxPassTableSlices) {
+      pass_cbv_table_opaque_ = true;
+      pass_srv_table_opaque_ = true;
+      pass_table_slices_.clear();
+      return;
+    }
+    pass_table_slices_.push_back({Com<MTLD3D12DescriptorHeap, false>(heap), start, count, is_cbv, is_srv});
+    if (is_cbv)
+      pass_cbv_table_descriptors_ += count;
+    if (is_srv)
+      pass_srv_table_descriptors_ += count;
+  }
+
+  void
+  RecordPassTableSlices() {
+    auto *sig = rootsig_graphics_.ptr();
+    if (!sig || sig->TableViewRanges.empty())
+      return;
+    constexpr uint64_t kStep = 1ull << EMBEDDED_DESCRIPTOR_HANDLE::kIncrementBits;
+    for (const auto &range : sig->TableViewRanges) {
+      const bool need_cbv = range.is_cbv && !pass_cbv_table_opaque_;
+      const bool need_srv = range.is_srv && !pass_srv_table_opaque_;
+      if (!need_cbv && !need_srv)
+        continue;
+      if (range.param_index >= sig->ParameterSlots) {
+        if (need_cbv)
+          pass_cbv_table_opaque_ = true;
+        if (need_srv)
+          pass_srv_table_opaque_ = true;
+        continue;
+      }
+      const uint32_t qword_slot = sig->SlotQwordOffsets[range.param_index];
+      if (!graphics_table_bound_.test(qword_slot))
+        continue;
+      const uint64_t handle = rootarg_graphics_staging_[qword_slot];
+      if (!resource_heap_obj_ || !resource_heap_ || !resource_heap_count_ || handle < resource_heap_ ||
+          ((handle - resource_heap_) & (kStep - 1)) != 0) {
+        if (need_cbv)
+          pass_cbv_table_opaque_ = true;
+        if (need_srv)
+          pass_srv_table_opaque_ = true;
+        continue;
+      }
+      const uint64_t table_base = (handle - resource_heap_) / kStep;
+      if (table_base > UINT64_MAX - range.offset) {
+        if (need_cbv)
+          pass_cbv_table_opaque_ = true;
+        if (need_srv)
+          pass_srv_table_opaque_ = true;
+        continue;
+      }
+      const uint64_t start_index = table_base + range.offset;
+      if (start_index >= resource_heap_count_) {
+        if (need_cbv)
+          pass_cbv_table_opaque_ = true;
+        if (need_srv)
+          pass_srv_table_opaque_ = true;
+        continue;
+      }
+      const uint32_t count = uint32_t(std::min<uint64_t>(range.count, resource_heap_count_ - start_index));
+      AddPassTableSlice(resource_heap_obj_.ptr(), uint32_t(start_index), count, need_cbv, need_srv);
+      if (pass_cbv_table_opaque_ && pass_srv_table_opaque_) {
+        pass_table_slices_.clear();
+        return;
+      }
     }
   }
 
@@ -1181,6 +1358,10 @@ public:
     rootsig_graphics_ = nullptr;
     memset(rootarg_graphics_staging_, 0, sizeof(rootarg_graphics_staging_));
     rootarg_graphics_uploaded_ = {};
+    graphics_table_bound_.reset();
+    resource_heap_obj_ = nullptr;
+    resource_heap_count_ = 0;
+    pass_tables_dirty_ = true;
 
     rootsig_compute_ = nullptr;
     memset(rootarg_compute_staging_, 0, sizeof(rootarg_compute_staging_));
@@ -1308,17 +1489,26 @@ public:
     // the next list of the call follows this one's last pass as a pass of this list would (Overlap), or a pass that
     // encodes nothing orders it after all before
     auto last = allocator_->encoder_current ? allocator_->encoder_current : allocator_->encoder_last;
+    const bool deferred_unsealed_ok =
+        deferred_hoist_render_ && deferred_hoist_blit_ && !deferred_hoist_sealed_ && last == deferred_hoist_blit_ &&
+        (allocator_->encoder_current == deferred_hoist_blit_
+             ? allocator_->encoder_last == deferred_hoist_render_
+             : deferred_hoist_render_->next == deferred_hoist_blit_);
+    const bool deferred_sealed_ok =
+        deferred_hoist_render_ && deferred_hoist_blit_ && deferred_hoist_sealed_ && deferred_hoist_tail_blit_ &&
+        last == deferred_hoist_tail_blit_ && deferred_hoist_render_->next == deferred_hoist_blit_ &&
+        (allocator_->encoder_current == deferred_hoist_tail_blit_
+             ? allocator_->encoder_last == deferred_hoist_blit_
+             : deferred_hoist_blit_->next == deferred_hoist_tail_blit_);
     const bool valid_deferred = deferred_hoist_blit_ && deferred_hoist_render_ && !deferred_hoist_checks_.empty() &&
-                                last == deferred_hoist_blit_ && !deferred_hoist_blit_->stamps &&
-                                deferred_hoist_blit_->cmd_head.next.ptr != nullptr &&
-                                (allocator_->encoder_current == deferred_hoist_blit_
-                                     ? allocator_->encoder_last == deferred_hoist_render_
-                                     : deferred_hoist_render_->next == deferred_hoist_blit_);
+                                !deferred_hoist_blit_->stamps && deferred_hoist_blit_->cmd_head.next.ptr != nullptr &&
+                                (deferred_unsealed_ok || deferred_sealed_ok);
     const bool hoist_only_orders =
         !pass_has_other_order_ && pass_pending_copy_dest_.empty() && !pass_hoisted_buffers_.empty();
     if (valid_deferred) {
       const bool can_continue_if_hoisted =
-          plain_pass_ == deferred_hoist_render_ && (order_serial_ == plain_serial_ || hoist_only_orders);
+          deferred_unsealed_ok && plain_pass_ == deferred_hoist_render_ &&
+          (order_serial_ == plain_serial_ || hoist_only_orders);
       allocator_->InvalidateCurrentPass();
       auto *end_null = allocator_->AllocatePass<EncoderData>();
       end_null->type = EncoderType::Null;
@@ -1327,6 +1517,9 @@ public:
       candidate->blit = deferred_hoist_blit_;
       candidate->trailing_order_null = can_continue_if_hoisted ? end_null : nullptr;
       candidate->checks = std::move(deferred_hoist_checks_);
+      candidate->table_slices = std::move(pass_table_slices_);
+      candidate->cbv_table_opaque = pass_cbv_table_opaque_;
+      candidate->srv_table_opaque = pass_srv_table_opaque_;
       deferred_hoist = std::move(candidate);
     } else if (!plain_pass_ || last != plain_pass_ || (order_serial_ != plain_serial_ && !hoist_only_orders)) {
       allocator_->InvalidateCurrentPass();
@@ -1334,7 +1527,10 @@ public:
     }
     deferred_hoist_render_ = nullptr;
     deferred_hoist_blit_ = nullptr;
+    deferred_hoist_tail_blit_ = nullptr;
+    deferred_hoist_sealed_ = false;
     deferred_hoist_checks_.clear();
+    pass_table_slices_.clear();
     pass_pso_records_.clear();
     pass_blocked_dsv_textures_.clear();
     pass_dsv_promotable_ = false;
@@ -2255,9 +2451,24 @@ public:
         pass_used_srv_table_ |= rootsig_graphics_->HasSRVDescriptorTable;
         pass_used_late_cbv_table_ |= rootsig_graphics_->LateCBVs;
         pass_used_late_srv_table_ |= rootsig_graphics_->LateSRVs;
+        if (rootsig_graphics_->DirectlyIndexedResources) {
+          pass_cbv_table_opaque_ = true;
+          pass_srv_table_opaque_ = true;
+          pass_table_slices_.clear();
+        }
+        if (rootsig_graphics_->UnboundedCBVTable)
+          pass_cbv_table_opaque_ = true;
+        if (rootsig_graphics_->UnboundedSRVTable)
+          pass_srv_table_opaque_ = true;
       }
       if (!pass_opaque_buffer_reads_ && (dirty_state_.test(DirtyState::GraphicsRootArguments) || SkipResourceBinding))
         RecordPassRootBuffers();
+      if ((pass_tables_dirty_ || dirty_state_.test(DirtyState::GraphicsRootArguments) ||
+           dirty_state_.test(DirtyState::GraphicsRootSignature) || SkipResourceBinding) &&
+          (!pass_cbv_table_opaque_ || !pass_srv_table_opaque_)) {
+        RecordPassTableSlices();
+        pass_tables_dirty_ = false;
+      }
     }
 
     if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding) {
@@ -3299,7 +3510,25 @@ public:
     blit->cmd_tail = (wmtcmd_base *)&blit->cmd_head;
     deferred_hoist_render_ = render;
     deferred_hoist_blit_ = blit;
+    deferred_hoist_tail_blit_ = nullptr;
+    deferred_hoist_sealed_ = false;
     deferred_hoist_checks_.clear();
+    return true;
+  }
+
+  bool
+  SealDeferredHoistAndBeginTailBlit() {
+    if (!deferred_hoist_blit_ || deferred_hoist_sealed_ || allocator_->encoder_current != deferred_hoist_blit_)
+      return PreBlit();
+    allocator_->InvalidateCurrentPass();
+    deferred_hoist_sealed_ = true;
+    pass_has_other_order_ = true;
+    auto *tail = allocator_->AllocatePass<BlitEncoderData>();
+    tail->type = EncoderType::Blit;
+    tail->cmd_head.type = WMTBlitCommandNop;
+    tail->cmd_head.next.set(0);
+    tail->cmd_tail = (wmtcmd_base *)&tail->cmd_head;
+    deferred_hoist_tail_blit_ = tail;
     return true;
   }
 
@@ -3577,22 +3806,51 @@ public:
                                       uint32_t(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
     if (before & unsafe_write)
       return HoistDecision::Refuse;
-    const uint8_t dst_usage = dst_res->BufferViewUsage();
-    if ((before & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) && pass_used_cbv_table_) {
-      if (dst_usage & MTLD3D12Resource::kEverHadCBV)
+    const bool check_cbv = (before & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) && pass_used_cbv_table_;
+    const bool check_srv =
+        (before & (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) &&
+        pass_used_srv_table_;
+    if (check_cbv || check_srv) {
+      // keep reserved, imported, shared, cross-adapter and write-watch buffers conservative
+      if (!dst_res->buffer_view_usage)
         return HoistDecision::Refuse;
-      if (pass_used_late_cbv_table_)
-        required_absent |= MTLD3D12Resource::kEverHadCBV;
+      const uint8_t dst_usage = dst_res->BufferViewUsage(DstOffset, ByteCount);
+      bool immediate_exact_cbv = false;
+      bool immediate_exact_srv = false;
+      if (check_cbv) {
+        if ((dst_usage & MTLD3D12Resource::kEverHadCBV) == 0) {
+          if (pass_used_late_cbv_table_)
+            required_absent |= MTLD3D12Resource::kEverHadCBV;
+        } else {
+          if (pass_cbv_table_opaque_ || !dst_res->buffer_view_usage.IsLinearVA())
+            return HoistDecision::Refuse;
+          if (pass_used_late_cbv_table_)
+            required_absent |= MTLD3D12Resource::kEverHadCBV;
+          else
+            immediate_exact_cbv = true;
+        }
+      }
+      if (check_srv) {
+        if ((dst_usage & MTLD3D12Resource::kEverHadSRV) == 0) {
+          if (pass_used_late_srv_table_)
+            required_absent |= MTLD3D12Resource::kEverHadSRV;
+        } else {
+          if (pass_srv_table_opaque_ || !dst_res->buffer_view_usage.IsLinearVA())
+            return HoistDecision::Refuse;
+          if (pass_used_late_srv_table_)
+            required_absent |= MTLD3D12Resource::kEverHadSRV;
+          else
+            immediate_exact_srv = true;
+        }
+      }
+      if (immediate_exact_cbv || immediate_exact_srv) {
+        const DeferredHoistExactCheck exact{dst_va_begin, dst_va_end, immediate_exact_cbv, immediate_exact_srv};
+        if (TableSlicesOverlapChecks(pass_table_slices_, std::span(&exact, 1)))
+          return HoistDecision::Refuse;
+      }
+      if (required_absent)
+        return HoistDecision::Deferred;
     }
-    if ((before & (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) &&
-        pass_used_srv_table_) {
-      if (dst_usage & MTLD3D12Resource::kEverHadSRV)
-        return HoistDecision::Refuse;
-      if (pass_used_late_srv_table_)
-        required_absent |= MTLD3D12Resource::kEverHadSRV;
-    }
-    if (required_absent)
-      return dst_res->buffer_view_usage ? HoistDecision::Deferred : HoistDecision::Refuse;
     return HoistDecision::Immediate;
   }
 
@@ -3609,41 +3867,52 @@ public:
     Hoisted hoisted{this};
     if (allow_hoist) {
       auto cur = allocator_->encoder_current;
-      const bool in_deferred = deferred_hoist_blit_ && cur == deferred_hoist_blit_;
-      EncoderData *render = in_deferred ? static_cast<EncoderData *>(deferred_hoist_render_) : cur;
-      D3D12_HEAP_PROPERTIES src_heap{};
-      bool src_is_upload = SUCCEEDED(pSrcBuffer->GetHeapProperties(&src_heap, nullptr)) &&
-                           src_heap.Type == D3D12_HEAP_TYPE_UPLOAD;
-      bool left_before_ok = !in_deferred && HoistsCopies() && render && render->type == EncoderType::Render &&
-                            render == targets_pass_ && !predication_region_ && allocator_->settle_after_ != render &&
-                            LeftBefore(pDstBuffer, 0, D3D12_RESOURCE_STATE_COPY_DEST) &&
-                            (src_is_upload || LeftBefore(pSrcBuffer, 0, D3D12_RESOURCE_STATE_COPY_SOURCE));
-      uint64_t dst_va_begin = 0, dst_va_end = 0;
-      uint8_t required_absent = 0;
-      if (left_before_ok) {
-        HoistIntoPrePass(hoisted, render);
-        if (HoistsBufferUploads()) {
-          RecordPassResourceRange(pDstBuffer, DstOffset, ByteCount);
-          MarkPassBufferHoisted(pDstBuffer);
-          if (!src_is_upload)
-            RecordPassResourceRange(pSrcBuffer, SrcOffset, ByteCount);
-        }
-      } else {
-        auto decision = CanHoistBufferUpload(render, pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, ByteCount,
-                                             src_is_upload, dst_va_begin, dst_va_end, required_absent);
-        if (!in_deferred && decision == HoistDecision::Immediate) {
+      const bool in_deferred = deferred_hoist_blit_ && !deferred_hoist_sealed_ && cur == deferred_hoist_blit_;
+      const bool in_deferred_tail =
+          deferred_hoist_sealed_ && deferred_hoist_tail_blit_ && cur == deferred_hoist_tail_blit_;
+      if (!in_deferred_tail) {
+        EncoderData *render = in_deferred ? static_cast<EncoderData *>(deferred_hoist_render_) : cur;
+        D3D12_HEAP_PROPERTIES src_heap{};
+        bool src_is_upload = SUCCEEDED(pSrcBuffer->GetHeapProperties(&src_heap, nullptr)) &&
+                             src_heap.Type == D3D12_HEAP_TYPE_UPLOAD;
+        bool left_before_ok = !in_deferred && HoistsCopies() && render && render->type == EncoderType::Render &&
+                              render == targets_pass_ && !predication_region_ && allocator_->settle_after_ != render &&
+                              LeftBefore(pDstBuffer, 0, D3D12_RESOURCE_STATE_COPY_DEST) &&
+                              (src_is_upload || LeftBefore(pSrcBuffer, 0, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        uint64_t dst_va_begin = 0, dst_va_end = 0;
+        uint8_t required_absent = 0;
+        if (left_before_ok) {
           HoistIntoPrePass(hoisted, render);
-          RecordPassBufferRange(dst_va_begin, dst_va_end);
-          MarkPassBufferHoisted(pDstBuffer);
-        } else if (decision == HoistDecision::Deferred || (in_deferred && decision == HoistDecision::Immediate)) {
-          if (!in_deferred && !BeginDeferredHoistBlit(static_cast<RenderEncoderData *>(render)))
+          if (HoistsBufferUploads()) {
+            RecordPassResourceRange(pDstBuffer, DstOffset, ByteCount);
+            MarkPassBufferHoisted(pDstBuffer);
+            if (!src_is_upload)
+              RecordPassResourceRange(pSrcBuffer, SrcOffset, ByteCount);
+          }
+        } else {
+          auto decision = CanHoistBufferUpload(render, pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, ByteCount,
+                                               src_is_upload, dst_va_begin, dst_va_end, required_absent);
+          if (!in_deferred && decision == HoistDecision::Immediate) {
+            HoistIntoPrePass(hoisted, render);
+            RecordPassBufferRange(dst_va_begin, dst_va_end);
+            MarkPassBufferHoisted(pDstBuffer);
+          } else if (decision == HoistDecision::Deferred || (in_deferred && decision == HoistDecision::Immediate)) {
+            if (!in_deferred && !BeginDeferredHoistBlit(static_cast<RenderEncoderData *>(render)))
+              return;
+            if (required_absent) {
+              auto *dst_res = static_cast<MTLD3D12Resource *>(pDstBuffer);
+              AddDeferredHoistCheck(
+                  dst_res->buffer_view_usage.Subrange(DstOffset, ByteCount), dst_va_begin, dst_va_end, required_absent
+              );
+            }
+            RecordPassBufferRange(dst_va_begin, dst_va_end);
+            MarkPassBufferHoisted(pDstBuffer);
+          } else if (in_deferred) {
+            if (!SealDeferredHoistAndBeginTailBlit())
+              return;
+          } else if (!PreBlit()) {
             return;
-          if (required_absent)
-            AddDeferredHoistCheck(static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer_view_usage, required_absent);
-          RecordPassBufferRange(dst_va_begin, dst_va_end);
-          MarkPassBufferHoisted(pDstBuffer);
-        } else if (!PreBlit()) {
-          return;
+          }
         }
       }
     } else if (!PreBlit()) {
@@ -4571,7 +4840,7 @@ public:
     const bool in_render_or_deferred =
         allocator_->encoder_current &&
         ((allocator_->encoder_current == targets_pass_ && allocator_->encoder_current->type == EncoderType::Render) ||
-         (deferred_hoist_blit_ && allocator_->encoder_current == deferred_hoist_blit_));
+         (deferred_hoist_blit_ && !deferred_hoist_sealed_ && allocator_->encoder_current == deferred_hoist_blit_));
     if (!std::ranges::all_of(std::span(barriers, Count), no_order)) {
       bool all_hoist_barriers = in_render_or_deferred && HoistsBufferUploads();
       if (all_hoist_barriers) {
@@ -4647,7 +4916,7 @@ public:
       bool in_render =
           allocator_->encoder_current &&
           ((allocator_->encoder_current == targets_pass_ && allocator_->encoder_current->type == EncoderType::Render) ||
-           (deferred_hoist_blit_ && allocator_->encoder_current == deferred_hoist_blit_));
+           (deferred_hoist_blit_ && !deferred_hoist_sealed_ && allocator_->encoder_current == deferred_hoist_blit_));
       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
         clear_joinable_ = false, va_found_ = nullptr;
         CancelDeferredHoist();
@@ -4725,12 +4994,27 @@ public:
     if (Bundled() && Record([heaps = std::vector<Com<ID3D12DescriptorHeap>>(Heaps, Heaps + HeapCount)](auto *l) { l->SetDescriptorHeaps(heaps.size(), reinterpret_cast<ID3D12DescriptorHeap *const *>(heaps.data())); }))
       return;
     // tables carry their full address in their root argument; only directly indexed heaps need the heaps
+    MTLD3D12DescriptorHeap *new_res_heap = nullptr;
+    uint32_t new_res_count = 0;
+    const uint64_t prev_res_gpu = resource_heap_;
     for (unsigned i = 0; i < HeapCount; i++) {
       D3D12_DESCRIPTOR_HEAP_DESC desc;
       D3D12_GPU_DESCRIPTOR_HANDLE start;
       Heaps[i]->GetDesc(&desc);
       Heaps[i]->GetGPUDescriptorHandleForHeapStart(&start);
-      (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? sampler_heap_ : resource_heap_) = start.ptr;
+      if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        sampler_heap_ = start.ptr;
+      } else {
+        resource_heap_ = start.ptr;
+        new_res_heap = static_cast<MTLD3D12DescriptorHeap *>(Heaps[i]);
+        new_res_count = desc.NumDescriptors;
+      }
+    }
+    if (resource_heap_obj_.ptr() != new_res_heap || resource_heap_ != prev_res_gpu ||
+        resource_heap_count_ != new_res_count) {
+      resource_heap_obj_ = new_res_heap;
+      resource_heap_count_ = new_res_count;
+      pass_tables_dirty_ = true;
     }
     WriteHeapArguments(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments);
     WriteHeapArguments(rootsig_compute_.ptr(), rootarg_compute_staging_, DirtyState::ComputeRootArguments);
@@ -4770,6 +5054,8 @@ public:
       rootsig_graphics_ = nullptr;
     }
     // another root signature uploads another number of arguments
+    graphics_table_bound_.reset();
+    pass_tables_dirty_ = true;
     RootArgumentsChanged(DirtyState::GraphicsRootArguments);
     dirty_state_.set(DirtyState::GraphicsRootSignature);
   };
@@ -4817,6 +5103,10 @@ public:
   SetGraphicsRootDescriptorTable(UINT Index, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
     if (Bundled() && Record([=](auto *l) { l->SetGraphicsRootDescriptorTable(Index, BaseDescriptor); }))
       return;
+    if (rootsig_graphics_ && Index < rootsig_graphics_->ParameterSlots) {
+      graphics_table_bound_.set(rootsig_graphics_->SlotQwordOffsets[Index]);
+      pass_tables_dirty_ = true;
+    }
     SetRootQword(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments, Index, BaseDescriptor.ptr);
   };
 

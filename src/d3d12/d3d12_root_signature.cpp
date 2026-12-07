@@ -452,6 +452,7 @@ class MTLD3D12RootSignatureImpl : public MTLD3D12DeviceChild<MTLD3D12RootSignatu
   std::vector<uint32_t> qword_offsets_;
   std::vector<D3D12_ROOT_PARAMETER_TYPE> slot_types_;
   std::vector<uint32_t> slot_constants_;
+  std::vector<TableViewRange> table_view_ranges_;
 
   std::vector<Rc<Sampler>> static_samplers_; // which is not really "static"
   /**
@@ -632,9 +633,21 @@ public:
       auto &parameter = desc.pParameters[i];
       bool free = true;
       switch (parameter.ParameterType) {
-      case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
+      case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
+        uint64_t next_offset = 0;
+        bool offset_known = true;
         for (unsigned j = 0; free && j < parameter.DescriptorTable.NumDescriptorRanges; j++) {
           auto &range = parameter.DescriptorTable.pDescriptorRanges[j];
+          uint64_t range_offset = 0;
+          bool this_offset_known = true;
+          if (range.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND) {
+            if (!offset_known)
+              this_offset_known = false;
+            else
+              range_offset = next_offset;
+          } else {
+            range_offset = range.OffsetInDescriptorsFromTableStart;
+          }
           if (range.NumDescriptors) {
             bool is_cbv = range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
             bool is_srv = range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -645,11 +658,28 @@ public:
               LateCBVs |= is_cbv;
               LateSRVs |= is_srv;
             }
+            if (is_cbv || is_srv) {
+              if (range.NumDescriptors == UINT32_MAX || !this_offset_known || range_offset > UINT32_MAX ||
+                  range.NumDescriptors > UINT32_MAX - range_offset) {
+                UnboundedCBVTable |= is_cbv;
+                UnboundedSRVTable |= is_srv;
+              } else {
+                table_view_ranges_.push_back({i, uint32_t(range_offset), range.NumDescriptors, is_cbv, is_srv});
+              }
+            }
+          }
+          if (!this_offset_known || range.NumDescriptors == UINT32_MAX ||
+              range_offset > UINT64_MAX - range.NumDescriptors) {
+            offset_known = false;
+          } else {
+            next_offset = range_offset + range.NumDescriptors;
+            offset_known = true;
           }
           free = !range.NumDescriptors || bind(range.RangeType, range.RegisterSpace, range.BaseShaderRegister,
                                                range.NumDescriptors, parameter.ShaderVisibility);
         }
         break;
+      }
       case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
         free = bind(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, parameter.Constants.RegisterSpace,
                     parameter.Constants.ShaderRegister, 1, parameter.ShaderVisibility);
@@ -717,6 +747,7 @@ public:
       HasSRVDescriptorTable = true;
       LateCBVs = true;
       LateSRVs = true;
+      DirectlyIndexedResources = true;
     }
     if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED)
       SamplerHeapQword = total_qwords++;
@@ -727,6 +758,7 @@ public:
     SlotQwordOffsets = qword_offsets_.data();
     SlotTypes = slot_types_.data();
     SlotConstants = slot_constants_.data();
+    TableViewRanges = table_view_ranges_;
     // the first parameter of constants a pixel shader can read, which MULLION_SPECIALIZE specializes it on
     for (UINT i = 0; i < desc.NumParameters && i < ParameterSlots; i++) {
       auto visibility = desc.pParameters[i].ShaderVisibility;

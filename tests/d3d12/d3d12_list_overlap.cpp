@@ -64,6 +64,10 @@ uint ps_cbv(float4 position : SV_Position) : SV_Target {
   uint v = slow(uint(position.x) ^ uint(position.y)) - value;
   return cb_val + (v & mask);
 }
+uint ps_srv(float4 position : SV_Position) : SV_Target {
+  uint v = slow(uint(position.x) ^ uint(position.y)) - value;
+  return source[0] + (v & mask);
+}
 [numthreads(GROUP, 1, 1)] void copy(uint3 tid : SV_DispatchThreadID) {
   read[tid.x] = written[tid.x] + 1;
 }
@@ -93,6 +97,16 @@ enum Case {
   DsvPromotionFailClosed,
   DsvSwitchDepthBounds,
   ArraySliceOverlap,
+  TrailingUploadPlacedGranule,
+  TrailingUploadPlacedAliasConflict,
+  TrailingUploadExactTableCBV,
+  TrailingUploadExactTableLateOverlap,
+  TrailingUploadExactTableReexecute,
+  TrailingUploadExactTableV11Static,
+  TrailingUploadExactTableV11Conflict,
+  TrailingUploadExactTableSRV,
+  TrailingUploadExactTableSRVLateOverlap,
+  TrailingUploadPerCopySplit,
   Cases
 };
 static const char *names[] = {
@@ -115,7 +129,17 @@ static const char *names[] = {
     "alternating DSV-off and DSV-on PSOs and OMSetRenderTargets DSV toggles (retroactive DSV promotion)",
     "retroactive DSV promotion fails closed when DSV dimensions are smaller than the open pass",
     "depth-bounds test recomputes samples after OMSetRenderTargets switches DSV",
-    "distinct 2D texture array slices overlap independently while repeated slice draws preserve order"};
+    "distinct 2D texture array slices overlap independently while repeated slice draws preserve order",
+    "trailing VB upload into disjoint placed-buffer 64 KiB granule hoists past v1.0 CBV+SRV tables",
+    "trailing upload into aliased placed buffer at same 64 KiB granule refuses hoist",
+    "trailing upload into disjoint slice of DEFAULT CBV slab hoists via exact v1.0 CBV table VA check",
+    "late v1.0 CBV overlapping DEFAULT slab after Close refuses hoist via exact table VA check",
+    "re-executing a closed list after overwriting v1.0 CBV table to overlap DEFAULT slab refuses hoist on run 2",
+    "trailing upload into disjoint slice of DEFAULT CBV slab hoists immediately past v1.1 static CBV table",
+    "trailing upload overlapping bound v1.1 static CBV table slice refuses record-time exact hoist",
+    "trailing upload into disjoint slice of DEFAULT SRV slab hoists via exact v1.0 SRV table VA check",
+    "late v1.0 SRV overlapping DEFAULT slab after Close refuses hoist via exact table VA check",
+    "refused trailing copy seals earlier deferred-hoist copy without cancelling it or skipping tail blit"};
 
 static std::string
 read_file(const std::filesystem::path &path) {
@@ -156,10 +180,10 @@ main(int argc, char **argv) {
        vs_vb = compiler.compile(hlsl, "vs_vb", "vs", defines), ps = compiler.compile(hlsl, "ps", "ps", defines),
        write = compiler.compile(hlsl, "write", "ps", defines),
        read_srv = compiler.compile(hlsl, "read_srv", "ps", defines), ps_vb = compiler.compile(hlsl, "ps_vb", "ps", defines),
-       ps_cbv = compiler.compile(hlsl, "ps_cbv", "ps", defines), copy = compiler.compile(hlsl, "copy", "cs", defines),
-       fill = compiler.compile(hlsl, "fill", "cs", defines);
+       ps_cbv = compiler.compile(hlsl, "ps_cbv", "ps", defines), ps_srv = compiler.compile(hlsl, "ps_srv", "ps", defines),
+       copy = compiler.compile(hlsl, "copy", "cs", defines), fill = compiler.compile(hlsl, "fill", "cs", defines);
   if (!expect(!vs.empty() && !vs_depth.empty() && !vs_vb.empty() && !ps.empty() && !write.empty() && !read_srv.empty() &&
-                  !ps_vb.empty() && !ps_cbv.empty() && !copy.empty() && !fill.empty(),
+                  !ps_vb.empty() && !ps_cbv.empty() && !ps_srv.empty() && !copy.empty() && !fill.empty(),
               "HLSL did not compile"))
     return verdict();
 
@@ -289,7 +313,8 @@ main(int argc, char **argv) {
       {UINT(std::size(table_params_v11)), table_params_v11, 0, nullptr,
        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
   CHECK(roots_table_v10 && roots_table_v11 ? S_OK : E_FAIL);
-  ComPtr<ID3D12PipelineState> reading_cbv_table_v10, reading_vb_table_v10, reading_cbv_table_v11, reading_vb_table_v11;
+  ComPtr<ID3D12PipelineState> reading_cbv_table_v10, reading_vb_table_v10, reading_cbv_table_v11, reading_vb_table_v11,
+      reading_srv_table_v10;
   D3D12_GRAPHICS_PIPELINE_STATE_DESC table_cbv_desc = desc;
   table_cbv_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
   table_cbv_desc.PS = bytecode(ps_cbv);
@@ -297,6 +322,10 @@ main(int argc, char **argv) {
   CHECK(device->CreateGraphicsPipelineState(&table_cbv_desc, IID_PPV_ARGS(&reading_cbv_table_v10)));
   table_cbv_desc.pRootSignature = roots_table_v11.Get();
   CHECK(device->CreateGraphicsPipelineState(&table_cbv_desc, IID_PPV_ARGS(&reading_cbv_table_v11)));
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC table_srv_desc = table_cbv_desc;
+  table_srv_desc.PS = bytecode(ps_srv);
+  table_srv_desc.pRootSignature = roots_table_v10.Get();
+  CHECK(device->CreateGraphicsPipelineState(&table_srv_desc, IID_PPV_ARGS(&reading_srv_table_v10)));
   D3D12_GRAPHICS_PIPELINE_STATE_DESC table_vb_desc = vb_desc;
   table_vb_desc.pRootSignature = roots_table_v10.Get();
   CHECK(device->CreateGraphicsPipelineState(&table_vb_desc, IID_PPV_ARGS(&reading_vb_table_v10)));
@@ -470,7 +499,7 @@ main(int argc, char **argv) {
 
   ComPtr<ID3D12DescriptorHeap> cbv_srv_heap;
   D3D12_DESCRIPTOR_HEAP_DESC cbv_srv_heap_desc{
-      D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+      D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
   CHECK(device->CreateDescriptorHeap(&cbv_srv_heap_desc, IID_PPV_ARGS(&cbv_srv_heap)));
   const UINT cbv_srv_step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
   auto table_cpu = [&](UINT slot) {
@@ -497,6 +526,46 @@ main(int argc, char **argv) {
     device->CreateShaderResourceView(srv_table_buf.Get(), &srv_desc, table_cpu(1));
   }
   bool cb_table_ready = false, pure_v11_ready = false, pure_v10_ready = false, other_cb_ready = false;
+
+  // placed 64 KiB buffers in one DEFAULT heap (two disjoint granules plus an alias at offset 0), a DEFAULT CBV slab
+  // with kEverHadCBV set, an UPLOAD-heap CBV buffer, and a conflicting VB for per-copy deferred-hoist split testing
+  D3D12_HEAP_DESC placed_granule_heap_desc{
+      128 * 1024, properties, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+  ComPtr<ID3D12Heap> placed_granule_heap;
+  CHECK(device->CreateHeap(&placed_granule_heap_desc, IID_PPV_ARGS(&placed_granule_heap)));
+  ComPtr<ID3D12Resource> placed_cb_a, placed_alias_a, placed_vb_b;
+  CHECK(device->CreatePlacedResource(placed_granule_heap.Get(), 0, &cb_placed_desc, D3D12_RESOURCE_STATE_COMMON,
+                                     nullptr, IID_PPV_ARGS(&placed_cb_a)));
+  CHECK(device->CreatePlacedResource(placed_granule_heap.Get(), 0, &cb_placed_desc, D3D12_RESOURCE_STATE_COMMON,
+                                     nullptr, IID_PPV_ARGS(&placed_alias_a)));
+  CHECK(device->CreatePlacedResource(placed_granule_heap.Get(), 65536, &cb_placed_desc, D3D12_RESOURCE_STATE_COMMON,
+                                     nullptr, IID_PPV_ARGS(&placed_vb_b)));
+  auto exact_cb_slab = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, 2 * slice_bytes, D3D12_RESOURCE_STATE_COMMON);
+  auto exact_srv_slab = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, 2 * slice_bytes, D3D12_RESOURCE_STATE_COMMON);
+  auto upload_cb_buf = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, slice_bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+  auto split_vb_conflict = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, slice_bytes, D3D12_RESOURCE_STATE_COMMON);
+  CHECK(exact_cb_slab && exact_srv_slab && upload_cb_buf && split_vb_conflict ? S_OK : E_FAIL);
+  {
+    D3D12_CONSTANT_BUFFER_VIEW_DESC placed_cbv_desc{placed_cb_a->GetGPUVirtualAddress(), UINT(slice_bytes)};
+    device->CreateConstantBufferView(&placed_cbv_desc, table_cpu(4));
+    D3D12_CONSTANT_BUFFER_VIEW_DESC slab0_cbv{exact_cb_slab->GetGPUVirtualAddress(), UINT(slice_bytes)};
+    device->CreateConstantBufferView(&slab0_cbv, table_cpu(5));
+    D3D12_CONSTANT_BUFFER_VIEW_DESC slab1_cbv{exact_cb_slab->GetGPUVirtualAddress() + slice_bytes, UINT(slice_bytes)};
+    device->CreateConstantBufferView(&slab1_cbv, table_cpu(6));
+    D3D12_CONSTANT_BUFFER_VIEW_DESC upload_cbv{upload_cb_buf->GetGPUVirtualAddress(), UINT(slice_bytes)};
+    device->CreateConstantBufferView(&upload_cbv, table_cpu(7));
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv_slab0{};
+    srv_slab0.Format = DXGI_FORMAT_UNKNOWN;
+    srv_slab0.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv_slab0.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv_slab0.Buffer = {0, 1, sizeof(UINT), D3D12_BUFFER_SRV_FLAG_NONE};
+    device->CreateShaderResourceView(exact_srv_slab.Get(), &srv_slab0, table_cpu(10));
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv_slab1 = srv_slab0;
+    srv_slab1.Buffer.FirstElement = slice_bytes / sizeof(UINT);
+    device->CreateShaderResourceView(exact_srv_slab.Get(), &srv_slab1, table_cpu(11));
+  }
+  bool placed_cb_a_ready = false, placed_vb_b_ready = false, exact_slab_ready = false, exact_srv_ready = false,
+       split_vb_ready = false;
 
   // depth targets for DSV toggle coalescing and fail-closed promotion cases, plus a 6-slice 2D array for subresource
   // overlap verification
@@ -663,6 +732,20 @@ main(int argc, char **argv) {
     constants(list, true, 0, iterations);
     list->DrawInstanced(3, 1, 0, 0);
   };
+  auto draw_table_srv = [&](ID3D12GraphicsCommandList *list, UINT srv_slot, UINT iterations, D3D12_RECT scissor) {
+    ID3D12DescriptorHeap *heaps[] = {cbv_srv_heap.Get()};
+    list->SetDescriptorHeaps(1, heaps);
+    list->SetGraphicsRootSignature(roots_table_v10.Get());
+    list->SetPipelineState(reading_srv_table_v10.Get());
+    list->SetGraphicsRootDescriptorTable(1, table_gpu(0));
+    list->SetGraphicsRootDescriptorTable(2, table_gpu(srv_slot));
+    list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    D3D12_VIEWPORT viewport{0, 0, float(size), float(size), 0, 1};
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &scissor);
+    constants(list, true, 0, iterations);
+    list->DrawInstanced(3, 1, 0, 0);
+  };
   auto fill_buffer = [&](ID3D12GraphicsCommandList *list, ID3D12Resource *dst, UINT value, UINT iterations) {
     list->SetPipelineState(filling.Get());
     list->SetComputeRootUnorderedAccessView(1, dst->GetGPUVirtualAddress());
@@ -701,6 +784,26 @@ main(int argc, char **argv) {
       first_case = DsvToggleNoDsvFirst, last_case = DsvToggleNoDsvFirst + 1;
     else if (!strcmp(trace_case, "dsv-promotion-fail-closed"))
       first_case = DsvPromotionFailClosed, last_case = DsvPromotionFailClosed + 1;
+    else if (!strcmp(trace_case, "placed-granule"))
+      first_case = TrailingUploadPlacedGranule, last_case = TrailingUploadPlacedGranule + 1;
+    else if (!strcmp(trace_case, "placed-alias-conflict"))
+      first_case = TrailingUploadPlacedAliasConflict, last_case = TrailingUploadPlacedAliasConflict + 1;
+    else if (!strcmp(trace_case, "exact-table-cbv"))
+      first_case = TrailingUploadExactTableCBV, last_case = TrailingUploadExactTableCBV + 1;
+    else if (!strcmp(trace_case, "exact-table-late-overlap"))
+      first_case = TrailingUploadExactTableLateOverlap, last_case = TrailingUploadExactTableLateOverlap + 1;
+    else if (!strcmp(trace_case, "exact-table-reexecute"))
+      first_case = TrailingUploadExactTableReexecute, last_case = TrailingUploadExactTableReexecute + 1;
+    else if (!strcmp(trace_case, "exact-table-v11-static"))
+      first_case = TrailingUploadExactTableV11Static, last_case = TrailingUploadExactTableV11Static + 1;
+    else if (!strcmp(trace_case, "exact-table-v11-conflict"))
+      first_case = TrailingUploadExactTableV11Conflict, last_case = TrailingUploadExactTableV11Conflict + 1;
+    else if (!strcmp(trace_case, "exact-table-srv"))
+      first_case = TrailingUploadExactTableSRV, last_case = TrailingUploadExactTableSRV + 1;
+    else if (!strcmp(trace_case, "exact-table-srv-late-overlap"))
+      first_case = TrailingUploadExactTableSRVLateOverlap, last_case = TrailingUploadExactTableSRVLateOverlap + 1;
+    else if (!strcmp(trace_case, "per-copy-split"))
+      first_case = TrailingUploadPerCopySplit, last_case = TrailingUploadPerCopySplit + 1;
     else {
       expect(false, "unknown trace case: %s", trace_case);
       return verdict();
@@ -862,6 +965,108 @@ main(int argc, char **argv) {
         const float zero[4] = {};
         for (UINT s = 0; s < array_slices; s++)
           setup->ClearRenderTargetView(array_rtvs[s], zero, 0, nullptr);
+        CHECK(submit(device.Get(), queue.Get(), setup));
+      } else if (c >= TrailingUploadPlacedGranule && c <= TrailingUploadPerCopySplit) {
+        BYTE *mapped_up;
+        CHECK(table_upload->Map(0, nullptr, (void **)&mapped_up));
+        memset(mapped_up, 0, 4 * slice_bytes);
+        auto write_table_slice = [&](UINT idx, UINT v) {
+          UINT verts[3] = {v, v, v};
+          memcpy(mapped_up + idx * slice_bytes, verts, sizeof(verts));
+        };
+        write_table_slice(0, value + 1);
+        write_table_slice(1, value + 2);
+        write_table_slice(2, value + 20);
+        write_table_slice(3, value + 99);
+        table_upload->Unmap(0, nullptr);
+
+        BYTE *mapped_cb;
+        CHECK(upload_cb_buf->Map(0, nullptr, (void **)&mapped_cb));
+        memset(mapped_cb, 0, slice_bytes);
+        UINT upload_cb_val = value + 1;
+        memcpy(mapped_cb, &upload_cb_val, sizeof(upload_cb_val));
+        upload_cb_buf->Unmap(0, nullptr);
+
+        CHECK(begin(2));
+        auto setup = lists[2].Get();
+        if (c == TrailingUploadPlacedGranule || c == TrailingUploadPlacedAliasConflict) {
+          if (placed_cb_a_ready)
+            transition(setup, placed_cb_a.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(placed_cb_a.Get(), 0, table_upload.Get(), 0 * slice_bytes, slice_bytes);
+          transition(setup, placed_cb_a.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          placed_cb_a_ready = true;
+          if (c == TrailingUploadPlacedGranule) {
+            if (placed_vb_b_ready)
+              transition(setup, placed_vb_b.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                         D3D12_RESOURCE_STATE_COPY_DEST);
+            setup->CopyBufferRegion(placed_vb_b.Get(), 0, table_upload.Get(), 1 * slice_bytes, slice_bytes);
+            transition(setup, placed_vb_b.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                       D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+            placed_vb_b_ready = true;
+          }
+        } else if (c == TrailingUploadExactTableCBV || c == TrailingUploadExactTableLateOverlap ||
+                   c == TrailingUploadExactTableReexecute || c == TrailingUploadExactTableV11Static ||
+                   c == TrailingUploadExactTableV11Conflict) {
+          if (exact_slab_ready)
+            transition(setup, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(exact_cb_slab.Get(), 0, table_upload.Get(), 0 * slice_bytes, slice_bytes);
+          const UINT slice1_src = (c == TrailingUploadExactTableCBV || c == TrailingUploadExactTableV11Static) ? 1 : 0;
+          setup->CopyBufferRegion(exact_cb_slab.Get(), slice_bytes, table_upload.Get(), slice1_src * slice_bytes,
+                                  slice_bytes);
+          transition(setup, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          exact_slab_ready = true;
+          D3D12_CONSTANT_BUFFER_VIEW_DESC upload_cbv{upload_cb_buf->GetGPUVirtualAddress(), UINT(slice_bytes)};
+          if (c == TrailingUploadExactTableLateOverlap)
+            device->CreateConstantBufferView(&upload_cbv, table_cpu(8));
+          else if (c == TrailingUploadExactTableReexecute)
+            device->CreateConstantBufferView(&upload_cbv, table_cpu(9));
+        } else if (c == TrailingUploadExactTableSRV || c == TrailingUploadExactTableSRVLateOverlap) {
+          if (exact_srv_ready)
+            transition(setup, exact_srv_slab.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(exact_srv_slab.Get(), 0, table_upload.Get(), 0 * slice_bytes, slice_bytes);
+          setup->CopyBufferRegion(exact_srv_slab.Get(), slice_bytes, table_upload.Get(),
+                                  (c == TrailingUploadExactTableSRV ? 1 : 0) * slice_bytes, slice_bytes);
+          transition(setup, exact_srv_slab.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+          exact_srv_ready = true;
+          if (c == TrailingUploadExactTableSRVLateOverlap) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv_slab0{};
+            srv_slab0.Format = DXGI_FORMAT_UNKNOWN;
+            srv_slab0.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srv_slab0.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv_slab0.Buffer = {0, 1, sizeof(UINT), D3D12_BUFFER_SRV_FLAG_NONE};
+            device->CreateShaderResourceView(exact_srv_slab.Get(), &srv_slab0, table_cpu(12));
+          }
+        } else if (c == TrailingUploadPerCopySplit) {
+          if (cb_table_ready)
+            transition(setup, cb_table_buf.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(cb_table_buf.Get(), 0, table_upload.Get(), 0 * slice_bytes, slice_bytes);
+          transition(setup, cb_table_buf.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          cb_table_ready = true;
+          if (pure_v10_ready)
+            transition(setup, pure_vb_v10.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(pure_vb_v10.Get(), 0, table_upload.Get(), 1 * slice_bytes, slice_bytes);
+          transition(setup, pure_vb_v10.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          pure_v10_ready = true;
+          if (split_vb_ready)
+            transition(setup, split_vb_conflict.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(split_vb_conflict.Get(), 0, table_upload.Get(), 0 * slice_bytes, slice_bytes);
+          transition(setup, split_vb_conflict.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          split_vb_ready = true;
+        }
+        const float zero[4] = {};
+        setup->ClearRenderTargetView(rtv, zero, 0, nullptr);
         CHECK(submit(device.Get(), queue.Get(), setup));
       }
       CHECK(begin(0));
@@ -1074,6 +1279,130 @@ main(int argc, char **argv) {
         for (UINT s : {0u, 1u, 3u, 4u, 5u})
           draw_slice(first, s, value + 1 + s, 0);
         draw_slice(first, 2, value + 200, 0);
+      } else if (c == TrailingUploadPlacedGranule) {
+        // placed_cb_a (granule 0) has a CBV; disjoint placed_vb_b (granule 1) in the same DEFAULT heap does not, so a
+        // trailing CopyBufferRegion into placed_vb_b hoists cleanly and continues in 1 render pass
+        draw_table_cbv(first, roots_table_v10.Get(), reading_cbv_table_v10.Get(), 4, 0,
+                       {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, placed_vb_b.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(placed_vb_b.Get(), 0, table_upload.Get(), 2 * slice_bytes, slice_bytes);
+        transition(first, placed_vb_b.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        draw_table_vb(second, roots_table_v10.Get(), reading_vb_table_v10.Get(), 4, placed_vb_b->GetGPUVirtualAddress(),
+                      0, {LONG(size / 2), 0, LONG(size), LONG(size)});
+      } else if (c == TrailingUploadPlacedAliasConflict) {
+        // placed_alias_a shares granule 0 and GPU VA with placed_cb_a; overwriting placed_alias_a while list 1's slow
+        // draw reads placed_cb_a through a v1.0 CBV table must refuse hoisting and preserve pre-copy pixels
+        draw_table_cbv(first, roots_table_v10.Get(), reading_cbv_table_v10.Get(), 4, work,
+                       {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, placed_alias_a.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(placed_alias_a.Get(), 0, table_upload.Get(), 3 * slice_bytes, slice_bytes);
+        transition(first, placed_alias_a.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        draw_table_cbv(second, roots_table_v10.Get(), reading_cbv_table_v10.Get(), 4, 0,
+                       {LONG(size / 2), 0, LONG(size), LONG(size)});
+      } else if (c == TrailingUploadExactTableCBV) {
+        // exact_cb_slab already has kEverHadCBV, while list 1's v1.0 CBV table binds upload_cb_buf (disjoint VA);
+        // exact table VA verification approves hoisting the trailing upload into exact_cb_slab slice 1
+        draw_table_cbv(first, roots_table_v10.Get(), reading_cbv_table_v10.Get(), 7, 0,
+                       {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(exact_cb_slab.Get(), slice_bytes, table_upload.Get(), 2 * slice_bytes, slice_bytes);
+        transition(first, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        draw_table_cbv(second, roots_table_v10.Get(), reading_cbv_table_v10.Get(), 6, 0,
+                       {LONG(size / 2), 0, LONG(size), LONG(size)});
+      } else if (c == TrailingUploadExactTableLateOverlap) {
+        // slot 8 holds upload_cb_buf at record time, then is overwritten after Close() to point to exact_cb_slab slice
+        // 1; exact table VA verification at ExecuteCommandLists must detect overlap and refuse hoisting
+        draw_table_cbv(first, roots_table_v10.Get(), reading_cbv_table_v10.Get(), 8, work,
+                       {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(exact_cb_slab.Get(), slice_bytes, table_upload.Get(), 3 * slice_bytes, slice_bytes);
+        transition(first, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        draw_table_cbv(second, roots_table_v10.Get(), reading_cbv_table_v10.Get(), 8, 0,
+                       {LONG(size / 2), 0, LONG(size), LONG(size)});
+      } else if (c == TrailingUploadExactTableReexecute) {
+        // recorded once while exact_cb_slab already has kEverHadCBV and slot 9 points to upload_cb_buf; run 1 hoists
+        // via exact VA check, then slot 9 is overwritten to overlap exact_cb_slab slice 1 so run 2 refuses hoisting
+        draw_table_cbv(first, roots_table_v10.Get(), reading_cbv_table_v10.Get(), 9, work,
+                       {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(exact_cb_slab.Get(), slice_bytes, table_upload.Get(), 3 * slice_bytes, slice_bytes);
+        transition(first, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        draw_table_vb(second, roots_table_v10.Get(), reading_vb_table_v10.Get(), 9,
+                      exact_cb_slab->GetGPUVirtualAddress() + slice_bytes, 0,
+                      {LONG(size / 2), 0, LONG(size), LONG(size)});
+      } else if (c == TrailingUploadExactTableV11Static) {
+        // v1.1 static CBV table binds disjoint slice 0 (slot 5) of exact_cb_slab; record-time exact VA check approves
+        // immediate hoisting of the trailing copy into slice 1 so list 2 continues in 1 render pass
+        draw_table_cbv(first, roots_table_v11.Get(), reading_cbv_table_v11.Get(), 5, 0,
+                       {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(exact_cb_slab.Get(), slice_bytes, table_upload.Get(), 2 * slice_bytes, slice_bytes);
+        transition(first, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        draw_table_cbv(second, roots_table_v11.Get(), reading_cbv_table_v11.Get(), 6, 0,
+                       {LONG(size / 2), 0, LONG(size), LONG(size)});
+      } else if (c == TrailingUploadExactTableV11Conflict) {
+        // v1.1 static CBV table binds slice 1 (slot 6) of exact_cb_slab; record-time exact VA check must detect
+        // overlap with the trailing copy into slice 1 and refuse hoisting so list 1 sees pre-copy pixels
+        draw_table_cbv(first, roots_table_v11.Get(), reading_cbv_table_v11.Get(), 6, work,
+                       {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(exact_cb_slab.Get(), slice_bytes, table_upload.Get(), 3 * slice_bytes, slice_bytes);
+        transition(first, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        draw_table_cbv(second, roots_table_v11.Get(), reading_cbv_table_v11.Get(), 6, 0,
+                       {LONG(size / 2), 0, LONG(size), LONG(size)});
+      } else if (c == TrailingUploadExactTableSRV) {
+        // exact_srv_slab already has kEverHadSRV; list 1 binds structured SRV slice 0 (slot 10), disjoint from the
+        // trailing copy into slice 1, so exact SRVBuffer VA decoding approves hoisting into 1 render pass
+        draw_table_srv(first, 10, 0, {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, exact_srv_slab.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(exact_srv_slab.Get(), slice_bytes, table_upload.Get(), 2 * slice_bytes, slice_bytes);
+        transition(first, exact_srv_slab.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        draw_table_srv(second, 11, 0, {LONG(size / 2), 0, LONG(size), LONG(size)});
+      } else if (c == TrailingUploadExactTableSRVLateOverlap) {
+        // slot 12 holds structured SRV slice 0 at record time, then is overwritten after Close() to point to slice 1;
+        // exact SRVBuffer VA decoding at ExecuteCommandLists must detect overlap and refuse hoisting
+        draw_table_srv(first, 12, work, {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, exact_srv_slab.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(exact_srv_slab.Get(), slice_bytes, table_upload.Get(), 3 * slice_bytes, slice_bytes);
+        transition(first, exact_srv_slab.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        draw_table_srv(second, 12, 0, {LONG(size / 2), 0, LONG(size), LONG(size)});
+      } else if (c == TrailingUploadPerCopySplit) {
+        // list 1 slow-draws split_vb_conflict with v1.0 CBV+SRV tables bound, then emits a hoistable deferred copy to
+        // pure_vb_v10 followed by a refused copy to split_vb_conflict; the refused copy seals the deferred blit into
+        // its own pass and runs in a separate tail blit that Ends() never skips
+        draw_table_vb(first, roots_table_v10.Get(), reading_vb_table_v10.Get(), 0,
+                      split_vb_conflict->GetGPUVirtualAddress(), work, {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, pure_vb_v10.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(pure_vb_v10.Get(), 0, table_upload.Get(), 2 * slice_bytes, slice_bytes);
+        transition(first, pure_vb_v10.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        transition(first, split_vb_conflict.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(split_vb_conflict.Get(), 0, table_upload.Get(), 3 * slice_bytes, slice_bytes);
+        transition(first, split_vb_conflict.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        draw_table_vb(second, roots_table_v10.Get(), reading_vb_table_v10.Get(), 0,
+                      split_vb_conflict->GetGPUVirtualAddress(), 0,
+                      {LONG(size / 2), 0, LONG(size), LONG(size / 2)});
+        draw_table_vb(second, roots_table_v10.Get(), reading_vb_table_v10.Get(), 0, pure_vb_v10->GetGPUVirtualAddress(),
+                      0, {LONG(size / 2), LONG(size / 2), LONG(size), LONG(size)});
       } else {
         // a dispatch ignores the pixel waits of the draws before it: only an ordered pass waits for their pixels' UAV
         // writes. the barrier ends the draws' pass
@@ -1091,6 +1420,19 @@ main(int argc, char **argv) {
         // create the CBV on late_cbv_buf after Close() and before ExecuteCommandLists()
         D3D12_CONSTANT_BUFFER_VIEW_DESC late_cbv{late_cbv_buf->GetGPUVirtualAddress(), UINT(slice_bytes)};
         device->CreateConstantBufferView(&late_cbv, table_cpu(2));
+      } else if (c == TrailingUploadExactTableLateOverlap) {
+        // overwrite slot 8 after Close() so it overlaps exact_cb_slab slice 1 at ExecuteCommandLists()
+        D3D12_CONSTANT_BUFFER_VIEW_DESC late_cbv{
+            exact_cb_slab->GetGPUVirtualAddress() + slice_bytes, UINT(slice_bytes)};
+        device->CreateConstantBufferView(&late_cbv, table_cpu(8));
+      } else if (c == TrailingUploadExactTableSRVLateOverlap) {
+        // overwrite slot 12 after Close() so its structured SRV overlaps exact_srv_slab slice 1 at ExecuteCommandLists
+        D3D12_SHADER_RESOURCE_VIEW_DESC late_srv{};
+        late_srv.Format = DXGI_FORMAT_UNKNOWN;
+        late_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        late_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        late_srv.Buffer = {slice_bytes / sizeof(UINT), 1, sizeof(UINT), D3D12_BUFFER_SRV_FLAG_NONE};
+        device->CreateShaderResourceView(exact_srv_slab.Get(), &late_srv, table_cpu(12));
       }
       // the calls follow each other, the queue's thread given the second before the GPU ends the first
       if (c == Calls || c == CallsDispatchThenDraw || c == CallsReadThenWrite) {
@@ -1120,6 +1462,26 @@ main(int argc, char **argv) {
         D3D12_CONSTANT_BUFFER_VIEW_DESC reexec_cbv{reexec_buf->GetGPUVirtualAddress(), UINT(slice_bytes)};
         device->CreateConstantBufferView(&reexec_cbv, table_cpu(3));
         // run 2: re-execute the exact same closed lists -> must decline hoisting and preserve pre-copy data
+        CHECK(run(2, ran));
+      } else if (c == TrailingUploadExactTableReexecute) {
+        // run 1: exact_cb_slab already has kEverHadCBV, slot 9 points to upload_cb_buf -> exact VA fallback hoists
+        CHECK(run(2, ran));
+        // restore exact_cb_slab slice 1 to pre-copy value and overwrite slot 9 to overlap exact_cb_slab slice 1
+        CHECK(begin(2));
+        auto reset_list = lists[2].Get();
+        transition(reset_list, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        reset_list->CopyBufferRegion(exact_cb_slab.Get(), slice_bytes, table_upload.Get(), 0 * slice_bytes,
+                                     slice_bytes);
+        transition(reset_list, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        const float zero[4] = {};
+        reset_list->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        CHECK(submit(device.Get(), queue.Get(), reset_list));
+        D3D12_CONSTANT_BUFFER_VIEW_DESC overlap_cbv{
+            exact_cb_slab->GetGPUVirtualAddress() + slice_bytes, UINT(slice_bytes)};
+        device->CreateConstantBufferView(&overlap_cbv, table_cpu(9));
+        // run 2: re-execute the exact same closed lists -> exact VA fallback detects overlap and refuses hoist
         CHECK(run(2, ran));
       } else {
         CHECK(run(2, ran));
@@ -1201,6 +1563,15 @@ main(int argc, char **argv) {
           want = (x < size / 2 && y < size / 2) ? value + 2 : value + 1;
         else if (c == DsvSwitchDepthBounds)
           want = x < size / 2 ? value + 1 : (y < size / 2 ? 0u : value + 2);
+        else if (c == TrailingUploadPlacedGranule || c == TrailingUploadExactTableCBV ||
+                 c == TrailingUploadExactTableV11Static || c == TrailingUploadExactTableSRV)
+          want = x < size / 2 ? value + 1 : value + 20;
+        else if (c == TrailingUploadPlacedAliasConflict || c == TrailingUploadExactTableLateOverlap ||
+                 c == TrailingUploadExactTableReexecute || c == TrailingUploadExactTableV11Conflict ||
+                 c == TrailingUploadExactTableSRVLateOverlap)
+          want = x < size / 2 ? value + 1 : value + 99;
+        else if (c == TrailingUploadPerCopySplit)
+          want = x < size / 2 ? value + 1 : (y < size / 2 ? value + 99 : value + 20);
         auto offset = reads_color ? y * footprint.Footprint.RowPitch + x * sizeof(UINT) : e * sizeof(UINT);
         memcpy(&got, mapped + offset, sizeof(UINT));
         if (got != want && !wrong++)
@@ -1283,6 +1654,16 @@ main(int argc, char **argv) {
             {"trace-dsv-toggle-dsv-first", 1},
             {"trace-dsv-toggle-no-dsv-first", 1},
             {"trace-dsv-promotion-fail-closed", 2},
+            {"trace-placed-granule", 1},
+            {"trace-placed-alias-conflict", 2},
+            {"trace-exact-table-cbv", 1},
+            {"trace-exact-table-late-overlap", 2},
+            {"trace-exact-table-reexecute", 3},
+            {"trace-exact-table-v11-static", 1},
+            {"trace-exact-table-v11-conflict", 2},
+            {"trace-exact-table-srv", 1},
+            {"trace-exact-table-srv-late-overlap", 2},
+            {"trace-per-copy-split", 2},
         };
         for (const auto &tc : checks) {
           step("pass trace: %s", tc.arg);
