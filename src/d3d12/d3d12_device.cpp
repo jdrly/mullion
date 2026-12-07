@@ -350,8 +350,12 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // the buffers by GPU address and the sparse ones' mapped tiles, under a lock of their own: every index buffer, root
   // view and immediate write looks an address up, and none of them should wait on residency_lock_, which a queue holds
   // across the residency set's commit (a kernel call)
+  struct MappedBuffer {
+    BufferAllocation *allocation;
+    MTLD3D12Resource *resource;
+  };
   mullion::shared_mutex va_lock_;
-  std::map<uint64_t, BufferAllocation *> interval_map_;
+  std::map<uint64_t, MappedBuffer> interval_map_;
   std::map<uint64_t, std::vector<uint64_t>> sparse_buffer_mappings_;
   WMT::Reference<WMT::Buffer> cached_sparse_mappings_;
   // whether a tile of a reserved buffer has ever been mapped, by UpdateTileMappings on any queue: never false again
@@ -1592,6 +1596,18 @@ public:
   // E_INVALIDARG for a slot the heap does not have, as the other TryCreate* answer
   HRESULT STDMETHODCALLTYPE
   TryCreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) final {
+    if (pDesc && pDesc->BufferLocation) {
+      std::shared_lock<mullion::shared_mutex> lock(va_lock_);
+      auto iter = interval_map_.upper_bound(pDesc->BufferLocation);
+      if (iter != interval_map_.begin()) {
+        --iter;
+        if (pDesc->BufferLocation - iter->first < iter->second.allocation->info().length &&
+            iter->second.resource && iter->second.resource->buffer_view_usage)
+          iter->second.resource->buffer_view_usage->fetch_or(
+              MTLD3D12Resource::kEverHadCBV, std::memory_order_seq_cst
+          );
+      }
+    }
     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(this, Descriptor);
     return Heap->AddConstantBufferView(Index, pDesc ? pDesc->BufferLocation : 0, pDesc ? pDesc->SizeInBytes : 0);
   };
@@ -2977,10 +2993,10 @@ public:
   }
 
   HRESULT
-  RegisterResidencyAndVA(BufferAllocation *allocation) {
+  RegisterResidencyAndVA(BufferAllocation *allocation, MTLD3D12Resource *resource = nullptr) {
     {
       std::unique_lock<mullion::shared_mutex> lock(va_lock_);
-      interval_map_.emplace(allocation->gpuAddress(), allocation);
+      interval_map_.emplace(allocation->gpuAddress(), MappedBuffer{allocation, resource});
       if (allocation->sparse_tile_bytes) {
         sparse_buffer_mappings_.emplace(
             allocation->gpuAddress(), std::vector<uint64_t>(allocation->sparse_tile_count)
@@ -3035,14 +3051,14 @@ public:
     }
     --iter;
     // an address past the end of the buffer below it is in no buffer: between two, or of one that is gone
-    if (VA - iter->first >= iter->second->info().length) {
+    if (VA - iter->first >= iter->second.allocation->info().length) {
       *pOffset = 0;
       return {};
     }
     if (pEnd)
-      *pEnd = std::min(*pEnd, iter->first + iter->second->info().length);
+      *pEnd = std::min(*pEnd, iter->first + iter->second.allocation->info().length);
     *pOffset = VA - iter->first;
-    return iter->second;
+    return iter->second.allocation;
   }
 
   void
@@ -3100,7 +3116,7 @@ public:
       return {};
     std::vector<uint64_t> words{sparse_buffer_mappings_.size()};
     for (auto &[address, tiles] : sparse_buffer_mappings_) {
-      SM50_SPARSE_BUFFER_MAPPING header{address, tiles.size(), interval_map_.at(address)->sparse_tile_bytes};
+      SM50_SPARSE_BUFFER_MAPPING header{address, tiles.size(), interval_map_.at(address).allocation->sparse_tile_bytes};
       auto first = words.size();
       words.resize(first + sizeof(header) / sizeof(words[0]));
       memcpy(&words[first], &header, sizeof(header));
@@ -3125,7 +3141,7 @@ public:
       return cached_sparse_mappings_;
     std::vector<uint64_t> words{sparse_buffer_mappings_.size()};
     for (auto &[address, tiles] : sparse_buffer_mappings_) {
-      SM50_SPARSE_BUFFER_MAPPING header{address, tiles.size(), interval_map_.at(address)->sparse_tile_bytes};
+      SM50_SPARSE_BUFFER_MAPPING header{address, tiles.size(), interval_map_.at(address).allocation->sparse_tile_bytes};
       auto first = words.size();
       words.resize(first + sizeof(header) / sizeof(words[0]));
       memcpy(&words[first], &header, sizeof(header));

@@ -141,6 +141,7 @@ constexpr uint64_t kGPUTimestampFrequency = 1'000'000'000;
 
 class MTLD3D12CommandAllocator;
 class MTLD3D12Device;
+struct DeferredHoistCandidate;
 struct PsoPatchList;
 
 class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList9 {
@@ -151,6 +152,9 @@ public:
   MTLD3D12CommandAllocator *recorded_on = nullptr;
   // lean pipelines bound in this closed list, patched before encoding if newer emulations are live at ExecuteCommandLists
   std::shared_ptr<PsoPatchList> pso_patches;
+  // trailing buffer-upload blit eligible to hoist ahead of its render pass at ExecuteCommandLists if no CBV/SRV was
+  // created on its destination buffers
+  std::shared_ptr<DeferredHoistCandidate> deferred_hoist;
   // whether a command on an acceleration structure that is not there is left for the queue (LaterEncoderData),
   // which records it on a list that leaves nothing
   bool leaves_for_later = true;
@@ -228,6 +232,16 @@ public:
   virtual void ReleasePrivate() = 0;
   Rc<Texture> texture;
   Rc<Buffer> buffer;
+  // per-buffer descriptor view creation flags; null for textures and for placed, reserved, imported or shared buffers,
+  // which report both bits conservatively so aliasing cannot bypass upload-hoist hazard checks
+  static constexpr uint8_t kEverHadCBV = 1u << 0;
+  static constexpr uint8_t kEverHadSRV = 1u << 1;
+  std::shared_ptr<std::atomic<uint8_t>> buffer_view_usage;
+  uint8_t
+  BufferViewUsage() const {
+    return buffer_view_usage ? buffer_view_usage->load(std::memory_order_acquire)
+                             : uint8_t(kEverHadCBV | kEverHadSRV);
+  }
   // which of a reserved texture's tiles are mapped, as D3D12 numbers them (MTLD3D12CommandQueue::Settle)
   std::vector<bool> mapped_tiles;
   // a reserved texture whose Metal texture is not sparse, as Metal would keep nothing in some mips of the sparse one's
@@ -525,6 +539,10 @@ public:
   // whether any descriptor table (or direct CBV/SRV/UAV heap indexing) can read CBVs or SRVs from a descriptor heap
   bool HasCBVDescriptorTable = false;
   bool HasSRVDescriptorTable = false;
+  // whether CBV or SRV descriptors referenced by this root signature may be written after command-list recording
+  // (version 1.0 tables, version 1.1 DESCRIPTORS_VOLATILE ranges, or directly indexed resource heaps)
+  bool LateCBVs = false;
+  bool LateSRVs = false;
   // the root argument holding the lock table of 64-bit atomics (MTLD3D12Device::GetAtomicLocks), in every one
   uint32_t AtomicLocksQword;
   // the most any root signature uploads: a qword per parameter (a DWORD of root cost at least), then the two heaps and
@@ -841,6 +859,22 @@ struct PsoPatchList {
   std::vector<Com<MTLD3D12PipelineState, false>> kept_pipelines;
 };
 
+struct DeferredHoistCheck {
+  std::shared_ptr<std::atomic<uint8_t>> usage;
+  uint8_t required_absent = 0;
+};
+
+// immutable candidate recorded on a closed list when a trailing upload blit failed record-time hoisting solely because
+// the preceding render pass used volatile/directly-indexed CBV or SRV tables; evaluated synchronously at
+// ExecuteCommandLists without mutating the recorded EncoderData chain
+struct DeferredHoistCandidate {
+  RenderEncoderData *render = nullptr;
+  BlitEncoderData *blit = nullptr;
+  // trailing ordered Null encoder appended by Close(), omitted when `blit` hoists and no other ordering point remains
+  EncoderData *trailing_order_null = nullptr;
+  std::vector<DeferredHoistCheck> checks;
+};
+
 // timestamp queries sample the GPU's clock into counter sample buffers. Metal makes few of them, with few samples
 // each, so they go round the device's command buffers, one each: a command buffer that needs one while the others hold
 // them all waits for the first to complete
@@ -1118,7 +1152,7 @@ public:
 
   virtual HRESULT UnregisterResidency(WMT::Allocation allocation) = 0;
 
-  virtual HRESULT RegisterResidencyAndVA(BufferAllocation *allocation) = 0;
+  virtual HRESULT RegisterResidencyAndVA(BufferAllocation *allocation, MTLD3D12Resource *resource = nullptr) = 0;
 
   virtual HRESULT UnregisterResidencyAndVA(BufferAllocation *allocation) = 0;
   // the address alone, and what ends with it (the buffer's acceleration structures)

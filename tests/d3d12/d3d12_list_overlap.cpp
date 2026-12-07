@@ -76,6 +76,10 @@ enum Case {
   MidPassUploadCoalesceConflict,
   MidPassUploadRootCBV,
   MidPassUploadRootCBVConflict,
+  TrailingUploadV11StaticTable,
+  TrailingUploadV10Table,
+  TrailingUploadV10LateCBV,
+  TrailingUploadV10Reexecute,
   Cases
 };
 static const char *names[] = {
@@ -89,7 +93,11 @@ static const char *names[] = {
     "mid-pass buffer uploads after >256 bridged and disjoint draws (safe hoist)",
     "mid-pass buffer uploads after >256 bridged and disjoint draws (WAR and WAW conflicts)",
     "mid-pass buffer uploads next to small and end-of-buffer root CBVs (safe hoist)",
-    "mid-pass buffer uploads overwriting small and end-of-buffer root CBVs (WAR conflict)"};
+    "mid-pass buffer uploads overwriting small and end-of-buffer root CBVs (WAR conflict)",
+    "trailing VB upload past v1.1 non-volatile CBV+SRV tables (immediate hoist and pass continuation)",
+    "trailing VB upload past v1.0 CBV+SRV tables (deferred hoist and pass continuation)",
+    "trailing upload past v1.0 CBV table with late CreateConstantBufferView after Close (no hoist)",
+    "re-executing a closed list after creating a CBV on its deferred upload target (no hoist on second run)"};
 
 static std::string
 read_file(const std::filesystem::path &path) {
@@ -180,6 +188,52 @@ main(int argc, char **argv) {
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&writing)));
   desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0;
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&writing_masked)));
+
+  // v1.0 (volatile descriptors) and v1.1 (non-volatile descriptors) root signatures with CBV + SRV tables
+  D3D12_DESCRIPTOR_RANGE cbv_range_v10{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 1, 0, 0};
+  D3D12_DESCRIPTOR_RANGE srv_range_v10{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+  D3D12_ROOT_PARAMETER table_params_v10[3] = {
+      {D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS},
+      {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
+      {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
+  };
+  table_params_v10[0].Constants = {0, 0, 3};
+  table_params_v10[1].DescriptorTable = {1, &cbv_range_v10};
+  table_params_v10[2].DescriptorTable = {1, &srv_range_v10};
+  auto roots_table_v10 = root_signature(
+      device.Get(),
+      {UINT(std::size(table_params_v10)), table_params_v10, 0, nullptr,
+       D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
+  D3D12_DESCRIPTOR_RANGE1 cbv_range_v11{
+      D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 1, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE, 0};
+  D3D12_DESCRIPTOR_RANGE1 srv_range_v11{
+      D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE, 0};
+  D3D12_ROOT_PARAMETER1 table_params_v11[3] = {
+      {D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS},
+      {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
+      {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
+  };
+  table_params_v11[0].Constants = {0, 0, 3};
+  table_params_v11[1].DescriptorTable = {1, &cbv_range_v11};
+  table_params_v11[2].DescriptorTable = {1, &srv_range_v11};
+  auto roots_table_v11 = root_signature1(
+      device.Get(),
+      {UINT(std::size(table_params_v11)), table_params_v11, 0, nullptr,
+       D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
+  CHECK(roots_table_v10 && roots_table_v11 ? S_OK : E_FAIL);
+  ComPtr<ID3D12PipelineState> reading_cbv_table_v10, reading_vb_table_v10, reading_cbv_table_v11, reading_vb_table_v11;
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC table_cbv_desc = desc;
+  table_cbv_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+  table_cbv_desc.PS = bytecode(ps_cbv);
+  table_cbv_desc.pRootSignature = roots_table_v10.Get();
+  CHECK(device->CreateGraphicsPipelineState(&table_cbv_desc, IID_PPV_ARGS(&reading_cbv_table_v10)));
+  table_cbv_desc.pRootSignature = roots_table_v11.Get();
+  CHECK(device->CreateGraphicsPipelineState(&table_cbv_desc, IID_PPV_ARGS(&reading_cbv_table_v11)));
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC table_vb_desc = vb_desc;
+  table_vb_desc.pRootSignature = roots_table_v10.Get();
+  CHECK(device->CreateGraphicsPipelineState(&table_vb_desc, IID_PPV_ARGS(&reading_vb_table_v10)));
+  table_vb_desc.pRootSignature = roots_table_v11.Get();
+  CHECK(device->CreateGraphicsPipelineState(&table_vb_desc, IID_PPV_ARGS(&reading_vb_table_v11)));
 
   ComPtr<ID3D12CommandQueue> queue;
   D3D12_COMMAND_QUEUE_DESC queue_desc{D3D12_COMMAND_LIST_TYPE_DIRECT};
@@ -345,6 +399,36 @@ main(int argc, char **argv) {
            (unsigned long long)best_small_gap);
   auto cb_upload = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, 6 * slice_bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
   CHECK(cb_upload ? S_OK : E_FAIL);
+
+  ComPtr<ID3D12DescriptorHeap> cbv_srv_heap;
+  D3D12_DESCRIPTOR_HEAP_DESC cbv_srv_heap_desc{
+      D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+  CHECK(device->CreateDescriptorHeap(&cbv_srv_heap_desc, IID_PPV_ARGS(&cbv_srv_heap)));
+  const UINT cbv_srv_step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  auto table_cpu = [&](UINT slot) {
+    return D3D12_CPU_DESCRIPTOR_HANDLE{cbv_srv_heap->GetCPUDescriptorHandleForHeapStart().ptr + slot * cbv_srv_step};
+  };
+  auto table_gpu = [&](UINT slot) {
+    return D3D12_GPU_DESCRIPTOR_HANDLE{cbv_srv_heap->GetGPUDescriptorHandleForHeapStart().ptr + slot * cbv_srv_step};
+  };
+  auto table_upload = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, 4 * slice_bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+  auto cb_table_buf = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, slice_bytes, D3D12_RESOURCE_STATE_COMMON);
+  auto srv_table_buf = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, slice_bytes, D3D12_RESOURCE_STATE_COMMON);
+  auto other_cb_buf = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, slice_bytes, D3D12_RESOURCE_STATE_COMMON);
+  auto pure_vb_v11 = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, slice_bytes, D3D12_RESOURCE_STATE_COMMON);
+  auto pure_vb_v10 = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, slice_bytes, D3D12_RESOURCE_STATE_COMMON);
+  CHECK(table_upload && cb_table_buf && srv_table_buf && other_cb_buf && pure_vb_v11 && pure_vb_v10 ? S_OK : E_FAIL);
+  {
+    D3D12_CONSTANT_BUFFER_VIEW_DESC cbv_desc{cb_table_buf->GetGPUVirtualAddress(), UINT(slice_bytes)};
+    device->CreateConstantBufferView(&cbv_desc, table_cpu(0));
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+    srv_desc.Format = DXGI_FORMAT_UNKNOWN;
+    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv_desc.Buffer = {0, 1, sizeof(UINT), D3D12_BUFFER_SRV_FLAG_NONE};
+    device->CreateShaderResourceView(srv_table_buf.Get(), &srv_desc, table_cpu(1));
+  }
+  bool cb_table_ready = false, pure_v11_ready = false, pure_v10_ready = false, other_cb_ready = false;
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
   UINT64 image_bytes;
   device->GetCopyableFootprints(&color_desc, 0, 1, 0, &footprint, nullptr, nullptr, &image_bytes);
@@ -395,6 +479,38 @@ main(int argc, char **argv) {
     constants(list, true, 0, iterations);
     list->DrawInstanced(3, 1, 0, 0);
   };
+  auto draw_table_cbv = [&](ID3D12GraphicsCommandList *list, ID3D12RootSignature *rs, ID3D12PipelineState *pso,
+                            UINT cbv_slot, UINT iterations, D3D12_RECT scissor) {
+    ID3D12DescriptorHeap *heaps[] = {cbv_srv_heap.Get()};
+    list->SetDescriptorHeaps(1, heaps);
+    list->SetGraphicsRootSignature(rs);
+    list->SetPipelineState(pso);
+    list->SetGraphicsRootDescriptorTable(1, table_gpu(cbv_slot));
+    list->SetGraphicsRootDescriptorTable(2, table_gpu(1));
+    list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    D3D12_VIEWPORT viewport{0, 0, float(size), float(size), 0, 1};
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &scissor);
+    constants(list, true, 0, iterations);
+    list->DrawInstanced(3, 1, 0, 0);
+  };
+  auto draw_table_vb = [&](ID3D12GraphicsCommandList *list, ID3D12RootSignature *rs, ID3D12PipelineState *pso,
+                           UINT cbv_slot, D3D12_GPU_VIRTUAL_ADDRESS vb_va, UINT iterations, D3D12_RECT scissor) {
+    ID3D12DescriptorHeap *heaps[] = {cbv_srv_heap.Get()};
+    list->SetDescriptorHeaps(1, heaps);
+    list->SetGraphicsRootSignature(rs);
+    list->SetPipelineState(pso);
+    list->SetGraphicsRootDescriptorTable(1, table_gpu(cbv_slot));
+    list->SetGraphicsRootDescriptorTable(2, table_gpu(1));
+    D3D12_VERTEX_BUFFER_VIEW view{vb_va, UINT(slice_bytes), sizeof(UINT)};
+    list->IASetVertexBuffers(0, 1, &view);
+    list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    D3D12_VIEWPORT viewport{0, 0, float(size), float(size), 0, 1};
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &scissor);
+    constants(list, true, 0, iterations);
+    list->DrawInstanced(3, 1, 0, 0);
+  };
   auto fill_buffer = [&](ID3D12GraphicsCommandList *list, ID3D12Resource *dst, UINT value, UINT iterations) {
     list->SetPipelineState(filling.Get());
     list->SetComputeRootUnorderedAccessView(1, dst->GetGPUVirtualAddress());
@@ -419,6 +535,14 @@ main(int argc, char **argv) {
       first_case = MidPassUploadRootCBV, last_case = MidPassUploadRootCBV + 1;
     else if (!strcmp(trace_case, "root-cbv-conflict"))
       first_case = MidPassUploadRootCBVConflict, last_case = MidPassUploadRootCBVConflict + 1;
+    else if (!strcmp(trace_case, "v11-static-table"))
+      first_case = TrailingUploadV11StaticTable, last_case = TrailingUploadV11StaticTable + 1;
+    else if (!strcmp(trace_case, "v10-table"))
+      first_case = TrailingUploadV10Table, last_case = TrailingUploadV10Table + 1;
+    else if (!strcmp(trace_case, "v10-late-cbv"))
+      first_case = TrailingUploadV10LateCBV, last_case = TrailingUploadV10LateCBV + 1;
+    else if (!strcmp(trace_case, "v10-reexecute"))
+      first_case = TrailingUploadV10Reexecute, last_case = TrailingUploadV10Reexecute + 1;
     else {
       expect(false, "unknown trace case: %s", trace_case);
       return verdict();
@@ -430,6 +554,7 @@ main(int argc, char **argv) {
     for (UINT r = 0; r < case_repeats; r++) {
       // a value of each repeat's own, which what an earlier one left cannot match
       const UINT value = 2048 * (c * repeats + r) + 16;
+      ComPtr<ID3D12Resource> late_cbv_buf, reexec_buf;
       if (c == CallsDispatchThenDraw || c == CallsReadThenWrite) {
         CHECK(begin(2));
         auto setup = lists[2].Get();
@@ -489,6 +614,66 @@ main(int argc, char **argv) {
         transition(setup, cb_placed.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
         setup->CopyBufferRegion(cb_small, 0, cb_upload.Get(), 3 * slice_bytes, slice_bytes);
         transition(setup, cb_small, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        const float zero[4] = {};
+        setup->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        CHECK(submit(device.Get(), queue.Get(), setup));
+      } else if (c >= TrailingUploadV11StaticTable) {
+        BYTE *mapped_up;
+        CHECK(table_upload->Map(0, nullptr, (void **)&mapped_up));
+        memset(mapped_up, 0, 4 * slice_bytes);
+        auto write_table_slice = [&](UINT idx, UINT v) {
+          UINT verts[3] = {v, v, v};
+          memcpy(mapped_up + idx * slice_bytes, verts, sizeof(verts));
+        };
+        write_table_slice(0, value + 1);
+        write_table_slice(1, value + 2);
+        write_table_slice(2, value + 20);
+        write_table_slice(3, value + 99);
+        table_upload->Unmap(0, nullptr);
+
+        CHECK(begin(2));
+        auto setup = lists[2].Get();
+        if (c == TrailingUploadV11StaticTable || c == TrailingUploadV10Table) {
+          if (cb_table_ready)
+            transition(setup, cb_table_buf.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(cb_table_buf.Get(), 0, table_upload.Get(), 0 * slice_bytes, slice_bytes);
+          transition(setup, cb_table_buf.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          cb_table_ready = true;
+          auto &target_vb = c == TrailingUploadV11StaticTable ? pure_vb_v11 : pure_vb_v10;
+          bool &target_ready = c == TrailingUploadV11StaticTable ? pure_v11_ready : pure_v10_ready;
+          if (target_ready)
+            transition(setup, target_vb.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(target_vb.Get(), 0, table_upload.Get(), 1 * slice_bytes, slice_bytes);
+          transition(setup, target_vb.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          target_ready = true;
+        } else if (c == TrailingUploadV10LateCBV) {
+          // fresh committed buffer with zero prior CBV/SRV creation at command-list record time
+          late_cbv_buf = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, slice_bytes, D3D12_RESOURCE_STATE_COMMON);
+          CHECK(late_cbv_buf ? S_OK : E_FAIL);
+          setup->CopyBufferRegion(late_cbv_buf.Get(), 0, table_upload.Get(), 0 * slice_bytes, slice_bytes);
+          transition(setup, late_cbv_buf.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          device->CreateConstantBufferView(nullptr, table_cpu(2));
+        } else if (c == TrailingUploadV10Reexecute) {
+          reexec_buf = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, slice_bytes, D3D12_RESOURCE_STATE_COMMON);
+          CHECK(reexec_buf ? S_OK : E_FAIL);
+          if (other_cb_ready)
+            transition(setup, other_cb_buf.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(other_cb_buf.Get(), 0, table_upload.Get(), 1 * slice_bytes, slice_bytes);
+          transition(setup, other_cb_buf.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          other_cb_ready = true;
+          setup->CopyBufferRegion(reexec_buf.Get(), 0, table_upload.Get(), 0 * slice_bytes, slice_bytes);
+          transition(setup, reexec_buf.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          D3D12_CONSTANT_BUFFER_VIEW_DESC other_cbv{other_cb_buf->GetGPUVirtualAddress(), UINT(slice_bytes)};
+          device->CreateConstantBufferView(&other_cbv, table_cpu(3));
+        }
         const float zero[4] = {};
         setup->ClearRenderTargetView(rtv, zero, 0, nullptr);
         CHECK(submit(device.Get(), queue.Get(), setup));
@@ -613,6 +798,46 @@ main(int argc, char **argv) {
         transition(second, cb_small, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
         draw_cbv(second, cb_small->GetGPUVirtualAddress(), 0, {LONG(size / 2), LONG(size / 2), LONG(size), LONG(size)});
         transition(second, cb_small, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COMMON);
+      } else if (c == TrailingUploadV11StaticTable || c == TrailingUploadV10Table) {
+        // draw with CBV+SRV descriptor tables, then upload a pure VB (never had CBV or SRV) at the tail of list 1;
+        // list 2 reads that VB and continues list 1's render pass in one pass
+        ID3D12RootSignature *rs =
+            c == TrailingUploadV11StaticTable ? roots_table_v11.Get() : roots_table_v10.Get();
+        ID3D12PipelineState *cbv_pso =
+            c == TrailingUploadV11StaticTable ? reading_cbv_table_v11.Get() : reading_cbv_table_v10.Get();
+        ID3D12PipelineState *vb_pso =
+            c == TrailingUploadV11StaticTable ? reading_vb_table_v11.Get() : reading_vb_table_v10.Get();
+        ID3D12Resource *target_vb = c == TrailingUploadV11StaticTable ? pure_vb_v11.Get() : pure_vb_v10.Get();
+        draw_table_cbv(first, rs, cbv_pso, 0, 0, {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, target_vb, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(target_vb, 0, table_upload.Get(), 2 * slice_bytes, slice_bytes);
+        transition(first, target_vb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        draw_table_vb(second, rs, vb_pso, 0, target_vb->GetGPUVirtualAddress(), 0,
+                      {LONG(size / 2), 0, LONG(size), LONG(size)});
+      } else if (c == TrailingUploadV10LateCBV) {
+        // v1.0 CBV table slot 2 is populated with late_cbv_buf only AFTER Close() and BEFORE ExecuteCommandLists();
+        // deferred hoisting must decline so list 1's slow draw observes pre-copy data
+        draw_table_cbv(first, roots_table_v10.Get(), reading_cbv_table_v10.Get(), 2, work,
+                       {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, late_cbv_buf.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(late_cbv_buf.Get(), 0, table_upload.Get(), 3 * slice_bytes, slice_bytes);
+        transition(first, late_cbv_buf.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        draw_table_cbv(second, roots_table_v10.Get(), reading_cbv_table_v10.Get(), 2, 0,
+                       {LONG(size / 2), 0, LONG(size), LONG(size)});
+      } else if (c == TrailingUploadV10Reexecute) {
+        // recorded once while reexec_buf has never had a CBV; run 1 hoists, then slot 3 gets a CBV on reexec_buf and
+        // run 2 re-executes the same closed lists without hoisting
+        draw_table_cbv(first, roots_table_v10.Get(), reading_cbv_table_v10.Get(), 3, work,
+                       {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, reexec_buf.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(reexec_buf.Get(), 0, table_upload.Get(), 3 * slice_bytes, slice_bytes);
+        transition(first, reexec_buf.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        draw_table_vb(second, roots_table_v10.Get(), reading_vb_table_v10.Get(), 3, reexec_buf->GetGPUVirtualAddress(),
+                      0, {LONG(size / 2), 0, LONG(size), LONG(size)});
       } else {
         // a dispatch ignores the pixel waits of the draws before it: only an ordered pass waits for their pixels' UAV
         // writes. the barrier ends the draws' pass
@@ -626,6 +851,11 @@ main(int argc, char **argv) {
       CHECK(first->Close());
       CHECK(second->Close());
       ID3D12CommandList *ran[] = {first, second};
+      if (c == TrailingUploadV10LateCBV) {
+        // create the CBV on late_cbv_buf after Close() and before ExecuteCommandLists()
+        D3D12_CONSTANT_BUFFER_VIEW_DESC late_cbv{late_cbv_buf->GetGPUVirtualAddress(), UINT(slice_bytes)};
+        device->CreateConstantBufferView(&late_cbv, table_cpu(2));
+      }
       // the calls follow each other, the queue's thread given the second before the GPU ends the first
       if (c == Calls || c == CallsDispatchThenDraw || c == CallsReadThenWrite) {
         queue->ExecuteCommandLists(1, ran);
@@ -635,6 +865,24 @@ main(int argc, char **argv) {
       } else if (c == MidPassUploadCoalesceConflict || c == MidPassUploadRootCBVConflict) {
         CHECK(run(1, ran));
         CHECK(run(1, ran + 1));
+      } else if (c == TrailingUploadV10Reexecute) {
+        // run 1: reexec_buf has never had a CBV -> deferred hoist succeeds
+        CHECK(run(2, ran));
+        // restore reexec_buf to pre-copy value and bind a CBV to it before re-executing the same closed lists
+        CHECK(begin(2));
+        auto reset_list = lists[2].Get();
+        transition(reset_list, reexec_buf.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        reset_list->CopyBufferRegion(reexec_buf.Get(), 0, table_upload.Get(), 0 * slice_bytes, slice_bytes);
+        transition(reset_list, reexec_buf.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        const float zero[4] = {};
+        reset_list->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        CHECK(submit(device.Get(), queue.Get(), reset_list));
+        D3D12_CONSTANT_BUFFER_VIEW_DESC reexec_cbv{reexec_buf->GetGPUVirtualAddress(), UINT(slice_bytes)};
+        device->CreateConstantBufferView(&reexec_cbv, table_cpu(3));
+        // run 2: re-execute the exact same closed lists -> must decline hoisting and preserve pre-copy data
+        CHECK(run(2, ran));
       } else {
         CHECK(run(2, ran));
       }
@@ -674,6 +922,10 @@ main(int argc, char **argv) {
           want = x < size / 2 ? (y < size / 2 ? value + 1 : value + 4) : (y < size / 2 ? value + 3 : value + 6);
         else if (c == MidPassUploadRootCBVConflict)
           want = x < size / 2 ? (y < size / 2 ? value + 1 : value + 4) : (y < size / 2 ? value + 2 : value + 5);
+        else if (c == TrailingUploadV11StaticTable || c == TrailingUploadV10Table)
+          want = x < size / 2 ? value + 1 : value + 20;
+        else if (c == TrailingUploadV10LateCBV || c == TrailingUploadV10Reexecute)
+          want = x < size / 2 ? value + 1 : value + 99;
         auto offset = reads_color ? y * footprint.Footprint.RowPitch + x * sizeof(UINT) : e * sizeof(UINT);
         memcpy(&got, mapped + offset, sizeof(UINT));
         if (got != want && !wrong++)
@@ -715,6 +967,10 @@ main(int argc, char **argv) {
             {"trace-coalesce-conflict", 5},
             {"trace-root-cbv", 1},
             {"trace-root-cbv-conflict", 4},
+            {"trace-v11-static-table", 1},
+            {"trace-v10-table", 1},
+            {"trace-v10-late-cbv", 2},
+            {"trace-v10-reexecute", 3},
         };
         for (const auto &tc : checks) {
           step("pass trace: %s", tc.arg);
