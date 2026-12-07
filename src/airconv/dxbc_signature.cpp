@@ -79,13 +79,12 @@ void handle_signature_vs(
   uint32_t &max_input_register = sm50_shader->max_input_register;
   uint32_t &max_output_register = sm50_shader->max_output_register;
   auto &signature_handlers = sm50_shader->signature_handlers;
-  auto &func_signature = sm50_shader->func_signature;
   auto varyings = [&](uint32_t reg, RegisterComponentType declared) {
     define_varyings(sm50_shader, reg, declared, [&](unsigned c, std::string name, air::MSLScalerOrVectorType type) {
-      uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{.user = name, .type = type});
-      signature_handlers.push_back([=](SignatureContext &ctx) {
-        if (ctx.skip_vertex_output)
+      signature_handlers.push_back([reg, c, name = std::move(name), type](SignatureContext &ctx) {
+        if (ctx.skip_vertex_output || (reg < 32 && (ctx.dead_vertex_outputs >> reg & 1)))
           return;
+        uint32_t assigned_index = ctx.func_signature.DefineOutput(OutputVertex{.user = name, .type = type});
         ctx.epilogue >> pop_output_reg(reg, 1 << c, assigned_index);
       });
     });
@@ -197,6 +196,8 @@ void handle_signature_vs(
     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
     auto siv = Inst.m_OutputDeclSIV.Name;
+    if (reg < 32)
+      sm50_shader->system_value_output_registers |= 1u << reg;
     switch (siv) {
     case D3D10_SB_NAME_CLIP_DISTANCE: {
       for (unsigned i = 0; i < 4; i++) {
@@ -223,31 +224,28 @@ void handle_signature_vs(
       break;
     }
     case D3D10_SB_NAME_POSITION: {
-      auto assigned_index =
-        func_signature.DefineOutput(OutputPosition{.type = msl_float4});
       signature_handlers.push_back([=](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
+        auto assigned_index = ctx.func_signature.DefineOutput(OutputPosition{.type = msl_float4});
         ctx.epilogue >> pop_output_reg_sanitize_pos(reg, mask, assigned_index);
       });
       break;
     }
     case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX: {
-      auto assigned_index =
-        func_signature.DefineOutput(OutputRenderTargetArrayIndex{});
       signature_handlers.push_back([=](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
+        auto assigned_index = ctx.func_signature.DefineOutput(OutputRenderTargetArrayIndex{});
         ctx.epilogue >> pop_output_view_index(reg, mask, assigned_index, false);
       });
       break;
     }
     case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX: {
-      auto assigned_index =
-        func_signature.DefineOutput(OutputViewportArrayIndex{});
       signature_handlers.push_back([=](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
+        auto assigned_index = ctx.func_signature.DefineOutput(OutputViewportArrayIndex{});
         ctx.epilogue >> pop_output_view_index(reg, mask, assigned_index, true);
       });
       break;

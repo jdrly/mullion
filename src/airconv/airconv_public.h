@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 159
+#define AIRCONV_VERSION 160
 
 #ifdef __cplusplus
 #include <string>
@@ -249,6 +249,8 @@ struct MTL_SHADER_REFLECTION {
   uint32_t OutputPrimitive;
   /* a mesh or amplification shader's payload, in bytes, as its metadata declares it */
   uint32_t MeshPayloadSize;
+  /* bitmask of non-system user varying output registers (< 32) of a vertex shader */
+  uint32_t UserVaryingOutputs;
 };
 
 #if defined(__LP64__) || defined(_WIN64)
@@ -825,6 +827,8 @@ struct SM50_SHADER_GS_PASS_THROUGH_DATA {
   /* the cull distances leave as SM50_CULL_VARYING's too, which the pixel shader tests (SM50_SHADER_PSO_PIXEL_SHADER_DATA's
      cull_distances) */
   bool CullDistanceVaryings;
+  /* bitmask of vertex-shader user varying output registers not read by the pixel shader; 0 strips nothing */
+  uint32_t DeadOutputs;
 };
 
 /* a cull distance a pipeline's pixel shader tests (SM50_SHADER_PSO_PIXEL_SHADER_DATA's cull_distances): each is a float

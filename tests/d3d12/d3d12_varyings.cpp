@@ -5,13 +5,16 @@
 // - an element the pixel shader declares narrower than the vertex shader writes it;
 // - two elements of one register, each evaluated at its own offset (EvaluateAttributeSnapped: 1/16 pixel steps from
 //   the pixel center, D3D11.3 22.3.25);
-// - clip and cull distances, read as inputs (15.4.3).
+// - clip and cull distances, read as inputs (15.4.3);
+// - one wide vertex shader outputting TEXCOORD0..TEXCOORD7 paired with pixel shaders reading distinct subsets or no
+//   user varyings, and an unread SV_ClipDistance0 preserved while dead user varyings are stripped (D3D11.3 15.4.1, 22.12).
 // every case draws one triangle over the target and is scissored to a column of its own.
 #include "d3d12_test.hpp"
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <iterator>
+#include <unordered_map>
 
 static const char hlsl[] = R"hlsl(
 // the whole target, and each pixel's own position as an attribute would have it
@@ -79,6 +82,52 @@ Distances vs_distances(uint id : SV_VertexID) {
   return v;
 }
 float4 ps_distances(Distances v) : SV_Target { return float4(v.clip.xw, v.cull); }
+
+struct Strip {
+  float4 pos : SV_Position;
+  float4 t0 : TEXCOORD0;
+  float4 t1 : TEXCOORD1;
+  float4 t2 : TEXCOORD2;
+  float4 t3 : TEXCOORD3;
+  float4 t4 : TEXCOORD4;
+  float4 t5 : TEXCOORD5;
+  float4 t6 : TEXCOORD6;
+  float4 t7 : TEXCOORD7;
+};
+Strip vs_strip(uint id : SV_VertexID) {
+  Strip v;
+  v.pos = corner(id);
+  float2 uv = pixels(v.pos) / SIZE;
+  v.t0 = float4(uv.x, uv.y, 0.125, 1.0);
+  v.t1 = float4(1.0 - uv.x, 0.5 * uv.y, 0.25, 0.75);
+  v.t2 = float4(0.375, 0.625, uv.x, uv.y);
+  v.t3 = float4(0.25, 0.5 * uv.x, 0.75 * uv.y, 0.5);
+  v.t4 = float4(0.875, 0.125 + 0.5 * uv.x, 0.25 + 0.5 * uv.y, 0.5);
+  v.t5 = float4(0.125 + 0.5 * uv.y, 0.25 + 0.25 * uv.x, 0.5, 0.25);
+  v.t6 = float4(0.5, 0.75, 1.0 - uv.y, 0.125);
+  v.t7 = float4(0.25 + 0.5 * uv.y, 0.125 + 0.25 * uv.x, 0.5, 0.25);
+  return v;
+}
+float4 ps_strip_a(Strip v) : SV_Target { return v.t0 + v.t4; }
+float4 ps_strip_b(Strip v) : SV_Target { return v.t2 + v.t7; }
+float4 ps_strip_none(Strip v) : SV_Target { return float4(0.25, 0.5, 0.75, 1.0); }
+
+struct StripClip {
+  float4 pos : SV_Position;
+  float4 t0 : TEXCOORD0;
+  float4 t1 : TEXCOORD1;
+  float clip : SV_ClipDistance0;
+};
+StripClip vs_strip_clip(uint id : SV_VertexID) {
+  StripClip v;
+  v.pos = corner(id);
+  float2 uv = pixels(v.pos) / SIZE;
+  v.t0 = float4(uv.x, uv.y, 0.5, 1.0);
+  v.t1 = float4(0.9, 0.8, 0.7, 0.6);
+  v.clip = 0.5 - uv.y;
+  return v;
+}
+float4 ps_strip_clip(StripClip v) : SV_Target { return v.t0; }
 )hlsl";
 
 struct Pixel {
@@ -86,6 +135,7 @@ struct Pixel {
 };
 // what the cases' expectations are made of
 struct Context {
+  UINT size;
   float many_sum, f, g;
   const int *a, *b;
 };
@@ -98,7 +148,7 @@ main(int argc, char **argv) {
     return 77;
   }
   // 31 registers of four scalars beside the position: Metal passes 124 components to a pixel shader, Direct3D 128
-  const UINT size = 20, many = 124, column = 4;
+  const UINT size = 36, many = 124, column = 4;
   const int a_offset[2] = {4, -8}, b_offset[2] = {-8, 4};
   const float f_value = 1.5f, g_value = -2.25f;
   std::string fields, set, sum = "0";
@@ -118,7 +168,7 @@ main(int argc, char **argv) {
       // an unsigned value that is a NaN's bits as a float, and a negative integer
       "U_VALUE=0xffc00001", "I_VALUE=-7", "A_OFFSET=" + pair(a_offset),              "B_OFFSET=" + pair(b_offset),
   };
-  const Context context{(float)many_sum, f_value, g_value, a_offset, b_offset};
+  const Context context{size, (float)many_sum, f_value, g_value, a_offset, b_offset};
   // a value that is the same at every vertex arrives within a few units of its last place; one interpolated across
   // `size` pixels keeps this much less
   const float constant = 8 * FLT_EPSILON, interpolated = 64 * FLT_EPSILON * size;
@@ -137,12 +187,33 @@ main(int argc, char **argv) {
          return Pixel{{x + c.a[0] / 16.f, y + c.a[1] / 16.f, 2 * (x + c.b[0] / 16.f) + 1, 2 * (y + c.b[1] / 16.f) + 1}};
        }},
       {"distances", "vs_distances", "ps_distances", constant, [](float, float, const Context &) { return Pixel{{3, 8, 5, 6}}; }},
+      {"strip_a", "vs_strip", "ps_strip_a", interpolated,
+       [](float x, float y, const Context &c) {
+         float u = x / c.size, v = y / c.size;
+         return Pixel{{u + 0.875f, v + 0.125f + 0.5f * u, 0.375f + 0.5f * v, 1.5f}};
+       }},
+      {"strip_b", "vs_strip", "ps_strip_b", interpolated,
+       [](float x, float y, const Context &c) {
+         float u = x / c.size, v = y / c.size;
+         return Pixel{{0.625f + 0.5f * v, 0.75f + 0.25f * u, u + 0.5f, v + 0.25f}};
+       }},
+      {"strip_none", "vs_strip", "ps_strip_none", constant,
+       [](float, float, const Context &) { return Pixel{{0.25f, 0.5f, 0.75f, 1.f}}; }},
+      {"strip_clip", "vs_strip_clip", "ps_strip_clip", interpolated,
+       [](float x, float y, const Context &c) {
+         float u = x / c.size, v = y / c.size;
+         return v > 0.5f ? Pixel{{-1, -1, -1, -1}} : Pixel{{u, v, 0.5f, 1}};
+       }},
   };
   ComPtr<ID3D12Device> device;
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   auto rs = root_signature(device.Get(), {});
+  std::unordered_map<std::string, std::string> compiled_vs;
   for (auto &c : cases) {
-    auto vs = compiler.compile(hlsl, c.vs, "vs", defines), ps = compiler.compile(hlsl, c.ps, "ps", defines);
+    auto &vs = compiled_vs[c.vs];
+    if (vs.empty())
+      vs = compiler.compile(hlsl, c.vs, "vs", defines);
+    auto ps = compiler.compile(hlsl, c.ps, "ps", defines);
     if (vs.empty() || ps.empty()) {
       printf("failed: the %s case does not compile\n", c.name);
       return 1;
@@ -192,6 +263,8 @@ main(int argc, char **argv) {
   D3D12_VIEWPORT viewport{0, 0, (float)size, (float)size, 0, 1};
   commands->RSSetViewports(1, &viewport);
   commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+  const float clear[4] = {-1, -1, -1, -1};
+  commands->ClearRenderTargetView(rtv, clear, 0, nullptr);
   commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   for (UINT c = 0; c < std::size(cases); c++) {
     D3D12_RECT scissor{(LONG)(c * column), 0, (LONG)((c + 1) * column), (LONG)size};

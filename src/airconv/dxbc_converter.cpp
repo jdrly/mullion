@@ -1570,6 +1570,8 @@ llvm::Error convert_dxbc_vertex_shader(
   bool rasterization_disabled =
       args_get_data<SM50_SHADER_GS_PASS_THROUGH, SM50_SHADER_GS_PASS_THROUGH_DATA>(pArgs, &gs_passthrough) &&
       gs_passthrough->RasterizationDisabled;
+  uint32_t dead_outputs = (gs_passthrough && !rasterization_disabled) ? gs_passthrough->DeadOutputs : 0;
+  uint32_t stripped = dead_outputs & pShaderInternal->vertex_user_varying_registers();
   SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
   SM50_SHADER_FLAG shader_flags = {};
   SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
@@ -1596,12 +1598,15 @@ llvm::Error convert_dxbc_vertex_shader(
     SignatureContext sig_ctx(prologue, epilogue, func_signature, resource_map);
     sig_ctx.ia_layout = ia_layout;
     sig_ctx.skip_vertex_output = rasterization_disabled;
+    sig_ctx.dead_vertex_outputs = stripped;
     for (auto &p : pShaderInternal->signature_handlers) {
       p(sig_ctx);
     }
 
     for (auto& out : pShaderInternal->output_signature) {
       if(out.isSystemValue()) continue;
+      if (out.reg() < 32 && (stripped >> out.reg() & 1))
+        continue;
       auto types = pShaderInternal->register_types(out.reg(), out.componentType());
       for (unsigned c = 0; c < 4; c++)
         func_signature.DefineOutput(air::OutputVertex{.user = varying_name(out.reg(), c), .type = varying_type(types[c])});
@@ -2469,6 +2474,8 @@ static int SM50InitializeUncached(
     pRefl->CullDistances = sm50_shader->cull_distance_scalars.size();
     pRefl->ClipDistances = sm50_shader->clip_distance_scalars.size();
     pRefl->ArgumentTableQwords = binding_table.Size();
+    pRefl->UserVaryingOutputs =
+        sm50_shader->shader_type == microsoft::D3D10_SB_VERTEX_SHADER ? sm50_shader->vertex_user_varying_registers() : 0;
   }
 
   *ppShader = sm50_shader;

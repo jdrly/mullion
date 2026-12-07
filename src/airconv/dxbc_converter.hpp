@@ -464,6 +464,8 @@ struct SignatureContext {
   // a written depth is rounded to D24's 24 bits (SM50_SHADER_PSO_PIXEL_SHADER_DATA's unorm24_depth)
   bool unorm24_depth = false;
   bool skip_vertex_output;
+  // bitmask of vertex-shader user varying output registers omitted from OutputVertex and the epilogue
+  uint32_t dead_vertex_outputs;
   uint32_t pull_mode_reg_mask;
   // centroid inputs are interpolated in the shader (llvm::air::AIRBuilder::CentroidCoverage)
   bool pull_centroids;
@@ -485,6 +487,7 @@ struct SignatureContext {
       shader_blends_dual_source(false),
       disable_depth_output(false),
       skip_vertex_output(false),
+      dead_vertex_outputs(0),
       pull_mode_reg_mask(0),
       pull_centroids(false),
       unorm_output_reg_mask(0) {
@@ -630,6 +633,20 @@ public:
       if (element.systemValue() != microsoft::D3D10_SB_NAME_UNDEFINED && element.reg() < 32)
         sys |= 1u << element.reg();
     return varying_registers & ~sys;
+  }
+  // for a vertex shader, non-system output_signature elements without a dcl_output still emit OutputVertex unless stripped
+  uint32_t
+  vertex_user_varying_registers() const {
+    uint32_t regs = varying_registers, sys = system_value_output_registers;
+    for (auto &element : output_signature) {
+      if (element.reg() >= 32)
+        continue;
+      if (element.systemValue() != microsoft::D3D10_SB_NAME_UNDEFINED)
+        sys |= 1u << element.reg();
+      else
+        regs |= 1u << element.reg();
+    }
+    return regs & ~sys;
   }
   // the type of each component of an output register: its element's there, or `declared` where it has none
   std::array<RegisterComponentType, 4>

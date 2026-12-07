@@ -3184,6 +3184,7 @@ struct SM50_SHADER_GS_PASS_THROUGH_DATA32 {
   bool RasterizationDisabled;
   bool ClipDistanceVaryings;
   bool CullDistanceVaryings;
+  uint32_t DeadOutputs;
 };
 
 struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA32 {
@@ -3323,6 +3324,7 @@ sm50_compilation_argument32_convert(
       data->RasterizationDisabled = src->RasterizationDisabled;
       data->ClipDistanceVaryings = src->ClipDistanceVaryings;
       data->CullDistanceVaryings = src->CullDistanceVaryings;
+      data->DeadOutputs = src->DeadOutputs;
       break;
     }
     case SM50_SHADER_PSO_GEOMETRY_SHADER: {
