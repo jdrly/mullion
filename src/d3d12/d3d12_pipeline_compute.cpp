@@ -47,6 +47,10 @@ public:
   ~MTLD3D12ComputePipelineStateImpl() {
     if (deferred)
       deferred->Cancel();
+    if (pso && device_->UsesMetal4())
+      EndAfterWorkInFlight(device_, [device = device_, pso = std::move(pso)] {
+        device->UnregisterPipelineResidency(pso);
+      });
   }
 
   HRESULT
@@ -128,6 +132,8 @@ public:
                   return device->GetMTLDevice().newComputePipelineState(info, error);
                 }, self->archive_key)))
             ERR("Failed to create compute PSO of shader ", self->name, ": ", error.description().getUTF8String());
+          else
+            device->RegisterPipelineResidency(self->pso);
         });
         device_->Defer(deferred, archive_key);
       } else if (!(pso = device_->Archived(info, err, [&](auto &info, auto &error) {
@@ -136,6 +142,8 @@ public:
         ERR("Failed to create compute PSO of shader ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->CS});
         return E_FAIL;
+      } else {
+        device_->RegisterPipelineResidency(pso);
       }
     }
     // a lock's holder waits behind the spinning SIMD groups that share its core (MTL_SHADER_REFLECTION::DeviceAtomics64):

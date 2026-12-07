@@ -734,13 +734,30 @@ protected:
   WMTPixelFormat color_formats_[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
   WMTPixelFormat dsv_format_ = WMTPixelFormatInvalid;
 
+  // owned Metal pipelines registered in the device's global residency set on Metal 4 (unregistered after GPU work ends)
+  mullion::mutex resident_pipelines_mutex_;
+  std::vector<WMT::Reference<WMT::RenderPipelineState>> resident_pipelines_;
+
+  void
+  RegisterOwnedPipeline(const WMT::Reference<WMT::RenderPipelineState> &pipeline) {
+    if (!pipeline || !device_->UsesMetal4())
+      return;
+    {
+      std::lock_guard<mullion::mutex> lock(resident_pipelines_mutex_);
+      resident_pipelines_.push_back(pipeline);
+    }
+    device_->RegisterPipelineResidency(pipeline);
+  }
+
   // a mesh pipeline is made whole: its specialization gives the fragment stage zeros for the mesh stage's
   // per-primitive outputs (d3d12_mesh)
   WMT::Reference<WMT::RenderPipelineState>
   MetalPipeline(const WMTMeshRenderPipelineInfo &info, WMT::Reference<WMT::Error> &error) {
-    return device_->Archived(info, error, [&](auto &info, auto &error) {
+    auto pipeline = device_->Archived(info, error, [&](auto &info, auto &error) {
       return device_->GetMTLDevice().newRenderPipelineState(info, error);
     }, archive_key);
+    RegisterOwnedPipeline(pipeline);
+    return pipeline;
   }
 
   // the Metal pipeline of `info`: on Metal 4, specialized from the device's flexible pipeline of the rest of its state
@@ -754,10 +771,13 @@ protected:
     std::call_once(flexible.checked, [&] {
       flexible.enabled = env::getEnvVar("MULLION_D3D12_FLEXIBLE") == "1" && device_->UsesMetal4();
     });
-    if (!flexible.enabled)
-      return device_->Archived(info, error, [&](auto &info, auto &error) {
+    if (!flexible.enabled) {
+      auto pipeline = device_->Archived(info, error, [&](auto &info, auto &error) {
         return device_->GetMTLDevice().newRenderPipelineState(info, error);
       }, archive_key);
+      RegisterOwnedPipeline(pipeline);
+      return pipeline;
+    }
     Sha1HashState fixed, colors;
     auto hash = [](Sha1HashState &h, const auto &...values) { (h.update(values), ...); };
     for (auto &[format, rgb, alpha, src_rgb, dst_rgb, src_alpha, dst_alpha, mask, blending] : info.colors)
@@ -1152,6 +1172,11 @@ public:
   ~MTLD3D12GraphicsPipelineStateImpl() {
     if (deferred)
       deferred->Cancel();
+    if (!resident_pipelines_.empty())
+      EndAfterWorkInFlight(device_, [device = device_, pipelines = std::move(resident_pipelines_)] {
+        for (auto &pipeline : pipelines)
+          device->UnregisterPipelineResidency(pipeline);
+      });
   }
 
   // made when first drawn

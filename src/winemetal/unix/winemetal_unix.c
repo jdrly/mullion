@@ -23,6 +23,7 @@
 #include "mullion_occlusion.h"
 #include "mullion_placement.h"
 #include "display_cache.h"
+#include "mullion_residency_tracker.h"
 
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
@@ -5221,11 +5222,59 @@ CREATES(_MTLDevice_newResidencySet)(void *obj) {
   return STATUS_SUCCESS;
 }
 
+@interface MullionResidencyTracker : NSObject {
+@public
+  os_unfair_lock lock;
+  struct mullion_residency_tracker tracker;
+}
+@end
+
+@implementation MullionResidencyTracker
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    lock = OS_UNFAIR_LOCK_INIT;
+    mullion_residency_tracker_init(&tracker);
+  }
+  return self;
+}
+- (void)dealloc {
+  mullion_residency_tracker_destroy(&tracker);
+  [super dealloc];
+}
+@end
+
+static MullionResidencyTracker *
+residency_tracker_for(id<MTLResidencySet> set, bool create) {
+  if (!set)
+    return nil;
+  static char key;
+  @synchronized(set) {
+    MullionResidencyTracker *t = objc_getAssociatedObject(set, &key);
+    if (!t && create) {
+      t = [[MullionResidencyTracker alloc] init];
+      if (t) {
+        objc_setAssociatedObject(set, &key, t, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [t release];
+      }
+    }
+    return t;
+  }
+}
+
 static NTSTATUS
 _MTLResidencySet_addAllocations(void *obj) {
   struct unixcall_mtlresidencyset_addallocations *params = obj;
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->set;
-  [set addAllocations:(id<MTLAllocation> const *)params->allocations.ptr count:params->count];
+  id<MTLAllocation> const *allocs = (id<MTLAllocation> const *)params->allocations.ptr;
+  [set addAllocations:allocs count:params->count];
+  MullionResidencyTracker *t = residency_tracker_for(set, true);
+  if (t) {
+    os_unfair_lock_lock(&t->lock);
+    for (uint64_t i = 0; i < params->count; i++)
+      mullion_residency_tracker_stage_add(&t->tracker, (uintptr_t)allocs[i]);
+    os_unfair_lock_unlock(&t->lock);
+  }
   return STATUS_SUCCESS;
 }
 
@@ -5233,7 +5282,15 @@ static NTSTATUS
 _MTLResidencySet_removeAllocations(void *obj) {
   struct unixcall_mtlresidencyset_addallocations *params = obj;
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->set;
-  [set removeAllocations:(id<MTLAllocation> const *)params->allocations.ptr count:params->count];
+  id<MTLAllocation> const *allocs = (id<MTLAllocation> const *)params->allocations.ptr;
+  MullionResidencyTracker *t = residency_tracker_for(set, false);
+  if (t) {
+    os_unfair_lock_lock(&t->lock);
+    for (uint64_t i = 0; i < params->count; i++)
+      mullion_residency_tracker_remove(&t->tracker, (uintptr_t)allocs[i]);
+    os_unfair_lock_unlock(&t->lock);
+  }
+  [set removeAllocations:allocs count:params->count];
   return STATUS_SUCCESS;
 }
 
@@ -5241,6 +5298,12 @@ static NTSTATUS
 _MTLResidencySet_removeAllAllocations(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->handle;
+  MullionResidencyTracker *t = residency_tracker_for(set, false);
+  if (t) {
+    os_unfair_lock_lock(&t->lock);
+    mullion_residency_tracker_remove_all(&t->tracker);
+    os_unfair_lock_unlock(&t->lock);
+  }
   [set removeAllAllocations];
   return STATUS_SUCCESS;
 }
@@ -5250,6 +5313,12 @@ _MTLResidencySet_commit(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->handle;
   [set commit];
+  MullionResidencyTracker *t = residency_tracker_for(set, false);
+  if (t) {
+    os_unfair_lock_lock(&t->lock);
+    mullion_residency_tracker_commit(&t->tracker);
+    os_unfair_lock_unlock(&t->lock);
+  }
   return STATUS_SUCCESS;
 }
 
@@ -6158,15 +6227,20 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   id<MTL4CommandAllocator> allocator;
   id<MTLSharedEvent> event;
   id<MTLFence> fence;
-  // what the buffer's encoders use is resident through this set and kept by `allocations` until the buffer is done:
-  // Metal 4 keeps nothing a command buffer names, and the device's own set (useResidencySet in MTL4CommandBuffer_new)
-  // has the application's resources alone, not the pipelines, indirect command buffers, visibility and scratch
-  // buffers, drawables' textures and uploaded bytes that passes use beside them. `recent` is the allocations last
-  // asked about, by address: a pass binds the same few for each of its draws
+  // `allocations` retains every object the buffer's encoders name until the buffer is done (Metal 4 keeps nothing a
+  // command buffer names). at commit time, only allocations absent from `global_residency` (and from `queue_residency`
+  // for the recycled scratch buffer) are added to `residency`, avoiding per-command-buffer residency commits whenever
+  // every used object is already globally resident. `recent` is the allocations last asked about, by address: a pass
+  // binds the same few for each of its draws
+  id<MTLResidencySet> global_residency;
+  MullionResidencyTracker *global_tracker;
+  id queue_residency;
   id<MTLResidencySet> residency;
+  bool residency_has_allocs;
   NSMutableSet *allocations;
   id recent[512];
   NSMutableSet *objects;
+  id<MTLBuffer> recycled_bytes;
   id<MTLBuffer> bytes;
   uint64_t bytes_used;
   id<MTLIndirectCommandBuffer> parts;
@@ -6230,13 +6304,82 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
 }
 @end
 
-// what a command buffer the GPU is done with leaves for the queue's next ones: its residency set, emptied, and its
-// argument tables, with nothing bound: a new set took two microseconds and each new table one, where they were
-// measured, of every command buffer of a frame of many submissions
+// persistent queue-level residency set for the queue's small recycled scratch buffers (<= kMaxMetal4ScratchBytes,
+// capped at kMaxMetal4Parts) so steady-state uploaded bytes avoid per-command-buffer residency commits
+static const NSUInteger kMaxMetal4ScratchBytes = 256 * 1024;
+
+API_AVAILABLE(macos(26.0)) @interface MullionMetal4QueueResidency : NSObject {
+@public
+  os_unfair_lock lock;
+  id<MTLResidencySet> set;
+}
+- (bool)addBuffer:(id<MTLBuffer>)buf;
+- (void)removeBuffer:(id<MTLBuffer>)buf;
+@end
+
+@implementation MullionMetal4QueueResidency
+- (instancetype)initWithDevice:(id<MTLDevice>)device {
+  self = [super init];
+  if (self) {
+    lock = OS_UNFAIR_LOCK_INIT;
+    MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
+    set = [device newResidencySetWithDescriptor:desc error:nil];
+    [desc release];
+    if (!set) {
+      [self release];
+      return nil;
+    }
+  }
+  return self;
+}
+- (bool)addBuffer:(id<MTLBuffer>)buf {
+  if (!buf || !set)
+    return false;
+  os_unfair_lock_lock(&lock);
+  [set addAllocation:buf];
+  [set commit];
+  os_unfair_lock_unlock(&lock);
+  return true;
+}
+- (void)removeBuffer:(id<MTLBuffer>)buf {
+  if (!buf || !set)
+    return;
+  os_unfair_lock_lock(&lock);
+  [set removeAllocation:buf];
+  [set commit];
+  os_unfair_lock_unlock(&lock);
+}
+- (void)dealloc {
+  [set release];
+  [super dealloc];
+}
+@end
+
+static MullionMetal4QueueResidency *
+API_AVAILABLE(macos(26.0)) metal4_queue_residency(id<MTL4CommandQueue> queue) {
+  static char key;
+  @synchronized(queue) {
+    MullionMetal4QueueResidency *qres = objc_getAssociatedObject(queue, &key);
+    if (!qres) {
+      qres = [[MullionMetal4QueueResidency alloc] initWithDevice:[queue device]];
+      if (qres) {
+        objc_setAssociatedObject(queue, &key, qres, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [qres release];
+      }
+    }
+    return qres;
+  }
+}
+
+// what a command buffer the GPU is done with leaves for the queue's next ones: its residency set, emptied, its
+// argument tables, with nothing bound, and up to one small scratch buffer for uploaded bytes: a new set took two
+// microseconds and each new table one, where they were measured, of every command buffer of a frame of many submissions
 API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 @public
   id<MTLResidencySet> residency;
   id<MTL4ArgumentTable> tables[Metal4BindingStageCount];
+  id<MTLBuffer> bytes;
+  MullionMetal4QueueResidency *queue_residency;
   // what the tables were made for
   struct WMTMetal4BindingCounts bindings;
 }
@@ -6246,6 +6389,12 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 - (void)dealloc {
   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
     [tables[i] release];
+  if (bytes) {
+    if (queue_residency)
+      [queue_residency removeBuffer:bytes];
+    [bytes release];
+  }
+  [queue_residency release];
   [residency release];
   [super dealloc];
 }
@@ -6341,12 +6490,32 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
       parts->tables[stage] = table;
       tables[stage] = nil;
     }
-    // a set gives its allocations up at its next commit
-    [residency removeAllAllocations];
-    [residency commit];
+    // a set gives its allocations up at its next commit; skip both when nothing was added to it
+    if (residency_has_allocs) {
+      [residency removeAllAllocations];
+      [residency commit];
+    }
     parts->residency = residency;
     residency = nil;
     parts->bindings = bindings;
+    if (bytes && [bytes length] <= kMaxMetal4ScratchBytes) {
+      if (bytes == recycled_bytes) {
+        parts->bytes = recycled_bytes;
+        recycled_bytes = nil;
+        parts->queue_residency = (MullionMetal4QueueResidency *)queue_residency;
+        queue_residency = nil;
+      } else {
+        parts->bytes = [bytes retain];
+        MullionMetal4QueueResidency *qres = metal4_queue_residency(queue);
+        if (qres && [qres addBuffer:parts->bytes])
+          parts->queue_residency = [qres retain];
+      }
+    } else if (recycled_bytes) {
+      parts->bytes = recycled_bytes;
+      recycled_bytes = nil;
+      parts->queue_residency = (MullionMetal4QueueResidency *)queue_residency;
+      queue_residency = nil;
+    }
     NSMutableArray *pool = metal4_parts(queue);
     @synchronized(pool) {
       if ([pool count] < kMaxMetal4Parts)
@@ -6354,6 +6523,14 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
     }
     [parts release];
   }
+  if (recycled_bytes) {
+    if (done && queue_residency)
+      [(MullionMetal4QueueResidency *)queue_residency removeBuffer:recycled_bytes];
+    [recycled_bytes release];
+  }
+  [queue_residency release];
+  [global_tracker release];
+  [global_residency release];
   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
     [tables[i] release];
   [objects release];
@@ -6388,10 +6565,29 @@ API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAll
   if (*recent == resource)
     return;
   *recent = resource;
-  if (![state->allocations containsObject:resource]) {
+  if (![state->allocations containsObject:resource])
     [state->allocations addObject:resource];
-    [state->residency addAllocation:resource];
+}
+
+// returns the backing Metal allocation whose residency covers `alloc` (a parent texture for a texture view, a buffer
+// for a texture buffer, or an MTLHeap for a placed resource), or `alloc` itself
+static id<MTLAllocation>
+API_AVAILABLE(macos(26.0)) metal4_backing_allocation(id<MTLAllocation> alloc) {
+  if ([alloc conformsToProtocol:@protocol(MTLTexture)]) {
+    id<MTLTexture> tex = (id<MTLTexture>)alloc;
+    while (tex.parentTexture)
+      tex = tex.parentTexture;
+    if (tex.buffer)
+      alloc = tex.buffer;
+    else
+      alloc = tex;
   }
+  if ([alloc conformsToProtocol:@protocol(MTLResource)]) {
+    id<MTLHeap> heap = [(id<MTLResource>)alloc heap];
+    if (heap)
+      return heap;
+  }
+  return alloc;
 }
 
 static MTLGPUAddress
@@ -6527,6 +6723,8 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     state->event = [(id<MTLSharedEvent>)p->event retain];
     state->value = p->value;
     state->bindings = p->bindings;
+    state->global_residency = [(id<MTLResidencySet>)p->residency retain];
+    state->global_tracker = [residency_tracker_for(state->global_residency, true) retain];
     state->allocations = [[NSMutableSet alloc] init];
     state->objects = [[NSMutableSet alloc] init];
     state->feedback_ready = dispatch_group_create();
@@ -6537,27 +6735,42 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       if (parts)
         [parts_pool removeLastObject];
     }
-    // tables made for other counts go with their set
-    if (parts && !memcmp(&parts->bindings, &state->bindings, sizeof(state->bindings))) {
-      state->residency = parts->residency;
-      parts->residency = nil;
-      for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
-        state->tables[i] = parts->tables[i];
-        parts->tables[i] = nil;
+    if (parts) {
+      if (parts->bytes) {
+        state->recycled_bytes = parts->bytes;
+        parts->bytes = nil;
+        state->bytes = state->recycled_bytes;
+        state->queue_residency = parts->queue_residency;
+        parts->queue_residency = nil;
+      }
+      // tables made for other counts go with their set
+      if (!memcmp(&parts->bindings, &state->bindings, sizeof(state->bindings))) {
+        state->residency = parts->residency;
+        parts->residency = nil;
+        for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
+          state->tables[i] = parts->tables[i];
+          parts->tables[i] = nil;
+        }
       }
     }
     [parts release];
-    if (!state->residency)
+    if (!state->residency) {
       state->residency =
           [state->device newResidencySetWithDescriptor:[[[MTLResidencySetDescriptor alloc] init] autorelease]
                                                  error:nil];
+      if (state->residency)
+        [state->residency commit];
+    }
     if (!state->buffer || !state->allocator || !state->residency || !state->objects || !state->allocations) {
       [state fail:nil];
       p->ret = (obj_handle_t)state;
       return STATUS_SUCCESS;
     }
     [state->buffer beginCommandBufferWithAllocator:state->allocator];
-    [state->buffer useResidencySet:(id<MTLResidencySet>)p->residency];
+    if (state->global_residency)
+      [state->buffer useResidencySet:state->global_residency];
+    if (state->recycled_bytes && state->queue_residency)
+      [state->buffer useResidencySet:((MullionMetal4QueueResidency *)state->queue_residency)->set];
     [state->buffer useResidencySet:state->residency];
     p->ret = (obj_handle_t)state;
   }
@@ -6877,7 +7090,54 @@ _MTL4CommandBuffer_commit(void *obj) {
       state->feedback.status = WMTCommandBufferStatusCommitted;
     }
     [state closeCompute];
-    [state->residency commit];
+    id<MTLAllocation> stack_misses[64];
+    id<MTLAllocation> *misses = stack_misses;
+    size_t miss_count = 0, miss_cap = sizeof(stack_misses) / sizeof(stack_misses[0]);
+    MullionResidencyTracker *tracker = state->global_tracker;
+    if (tracker)
+      os_unfair_lock_lock(&tracker->lock);
+    for (id<MTLAllocation> alloc in state->allocations) {
+      if (alloc == state->recycled_bytes && state->queue_residency)
+        continue;
+      if (tracker && mullion_residency_tracker_contains_committed(&tracker->tracker, (uintptr_t)alloc))
+        continue;
+      if (tracker) {
+        id<MTLAllocation> backing = metal4_backing_allocation(alloc);
+        if (backing != alloc && mullion_residency_tracker_contains_committed(&tracker->tracker, (uintptr_t)backing))
+          continue;
+      }
+      if (miss_count == miss_cap) {
+        size_t next_cap = miss_cap * 2;
+        id<MTLAllocation> *grown =
+            misses == stack_misses ? malloc(next_cap * sizeof(*grown)) : realloc(misses, next_cap * sizeof(*grown));
+        if (!grown) {
+          if (tracker)
+            os_unfair_lock_unlock(&tracker->lock);
+          [state->residency addAllocations:misses count:miss_count];
+          [state->residency addAllocation:alloc];
+          miss_count = 0;
+          state->residency_has_allocs = true;
+          if (tracker)
+            os_unfair_lock_lock(&tracker->lock);
+          continue;
+        }
+        if (misses == stack_misses)
+          memcpy(grown, stack_misses, miss_count * sizeof(*grown));
+        misses = grown;
+        miss_cap = next_cap;
+      }
+      misses[miss_count++] = alloc;
+    }
+    if (tracker)
+      os_unfair_lock_unlock(&tracker->lock);
+    if (miss_count) {
+      [state->residency addAllocations:misses count:miss_count];
+      state->residency_has_allocs = true;
+    }
+    if (misses != stack_misses)
+      free(misses);
+    if (state->residency_has_allocs)
+      [state->residency commit];
     [state->buffer endCommandBuffer];
     dispatch_group_enter(state->feedback_ready);
     MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];

@@ -41,6 +41,9 @@ class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
   // the heap a placed buffer is on, which it keeps: the heap's residency is the buffer's
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
+  bool pool_eligible_ = false;
+  PooledBufferKey pool_key_{};
+  BufferAllocation *pool_allocation_ = nullptr;
 
 public:
   MTLD3D12Buffer(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
@@ -104,10 +107,32 @@ public:
       if (!memory)
         return FAIL(E_OUTOFMEMORY);
     }
-    buffer = new Buffer(length, device_->GetMTLDevice());
+    static const bool pooling = env::getEnvVar("MULLION_D3D12_BUFFER_POOL") != "0";
+    const bool standard_heap = pHeapProps->Type == D3D12_HEAP_TYPE_DEFAULT ||
+                               pHeapProps->Type == D3D12_HEAP_TYPE_UPLOAD ||
+                               pHeapProps->Type == D3D12_HEAP_TYPE_READBACK ||
+                               pHeapProps->Type == sdk::D3D12_HEAP_TYPE_GPU_UPLOAD;
+    const bool pooled =
+        pooling && !pHeap && !Reserved && !memory && standard_heap &&
+        !(HeapFlags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER |
+                       D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH | D3D12_HEAP_FLAG_ALLOW_DISPLAY)) &&
+        !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER) &&
+        length <= MTLD3D12Device::kMaxPooledBufferSize;
+    const uint64_t alloc_length = pooled ? PooledBufferBucketSize(length) : length;
+    buffer = new Buffer(alloc_length, device_->GetMTLDevice());
 
     Flags<BufferAllocationFlag> flags;
-    if (Reserved)
+    const PooledBufferKey pool_key{alloc_length, uint64_t(WMTResourceHazardTrackingModeUntracked)};
+    Rc<BufferAllocation> reused = pooled ? device_->TakePooledBuffer(pool_key) : nullptr;
+    // a pooled allocation stays in the device's global residency set while pooled
+    const bool resident = bool(reused);
+    if (reused) {
+      if (!(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED))
+        memset(reused->mappedMemory(0), 0, reused->info().length);
+      buffer->rename(std::move(reused));
+      // a capture names it by its new owner, or by none
+      LabelForCapture(buffer->current()->buffer().handle, L"");
+    } else if (Reserved)
       buffer->rename(buffer->allocate(flags, device_->GetSparsePageSize()));
     else if (memory)
       buffer->rename(buffer->allocate(flags, 0, std::move(memory)));
@@ -117,6 +142,12 @@ public:
       buffer->rename(buffer->allocate(flags));
     if (!buffer->current()->buffer())
       return FAIL(E_OUTOFMEMORY);
+    if (pooled && buffer->current()->mappedMemory(0) && buffer->current()->info().length == alloc_length &&
+        uint64_t(buffer->current()->info().options) == pool_key.options) {
+      pool_eligible_ = true;
+      pool_key_ = pool_key;
+      pool_allocation_ = buffer->current();
+    }
     // reserved, imported, shared, cross-adapter and write-watch buffers leave buffer_view_usage empty so they stay
     // conservative; placed buffers on eligible DEFAULT heaps bind to the heap's 64 KiB granules so aliased buffers
     // share atomic state while disjoint ones track independently
@@ -142,7 +173,7 @@ public:
         }
       }
     }
-    device_->RegisterResidencyAndVA(buffer->current(), this);
+    device_->RegisterResidencyAndVA(buffer->current(), this, resident);
     if ((imported_ = pHeap && pHeap->memory))
       device_->ImportedBuffer(true);
 
@@ -157,7 +188,11 @@ public:
     if (!buffer || !buffer->current()->buffer())
       return;
     device_->UnregisterVA(buffer->current());
-    EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer)] {
+    const bool pool =
+        pool_eligible_ && !exported_metal.load(std::memory_order_acquire) && buffer->current() == pool_allocation_;
+    EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer), pool, key = pool_key_] {
+      if (pool && device->PoolBuffer(key, Rc<BufferAllocation>(buffer->current())))
+        return;
       if (!buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap))
         device->UnregisterResidency(buffer->current()->buffer());
     });
@@ -448,6 +483,60 @@ CreatePlacedBuffer(
   if (!ppResource)
     return S_FALSE;
   return buffer->QueryInterface(riid, ppResource);
+}
+
+Rc<BufferAllocation>
+MTLD3D12Device::TakePooledBuffer(PooledBufferKey key) {
+  if (!buffer_pool_.Oldest())
+    return nullptr;
+  Rc<BufferAllocation> allocation;
+  uint64_t freed_bytes = 0;
+  {
+    std::lock_guard<mullion::mutex> lock(buffer_pool_lock_);
+    if (!buffer_pool_.Take(key, allocation, freed_bytes))
+      return nullptr;
+    PooledMemory(-int64_t(freed_bytes));
+  }
+  return allocation;
+}
+
+bool
+MTLD3D12Device::PoolBuffer(PooledBufferKey key, Rc<BufferAllocation> &&allocation) {
+  static const uint64_t limit = std::min<uint64_t>(
+      CommittedBufferPool<Rc<BufferAllocation>>::kMaxTotalBytes, memory::Limit(GetMTLDevice()) / 16
+  );
+  if (!allocation || !allocation->buffer() || !allocation->mappedMemory(0) ||
+      allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap) || key.size > limit ||
+      key.size > kMaxPooledBufferSize || memory::Short(GetMTLDevice()))
+    return false;
+  allocation->resetForPool();
+  std::vector<Rc<BufferAllocation>> evicted;
+  {
+    std::lock_guard<mullion::mutex> lock(buffer_pool_lock_);
+    const uint64_t now = std::max<uint64_t>(GetTickCount64(), 1);
+    int64_t delta = 0;
+    if (!buffer_pool_.Insert(key, std::move(allocation), now, limit, evicted, delta))
+      return false;
+    if (delta)
+      PooledMemory(delta);
+  }
+  for (auto &old : evicted)
+    UnregisterResidency(old->buffer());
+  return true;
+}
+
+void
+MTLD3D12Device::AgeBufferPool(uint64_t age) {
+  std::vector<Rc<BufferAllocation>> evicted;
+  {
+    std::lock_guard<mullion::mutex> lock(buffer_pool_lock_);
+    uint64_t evicted_bytes = 0;
+    buffer_pool_.EvictAged(GetTickCount64(), age, evicted, evicted_bytes);
+    if (evicted_bytes)
+      PooledMemory(-int64_t(evicted_bytes));
+  }
+  for (auto &old : evicted)
+    UnregisterResidency(old->buffer());
 }
 
 } // namespace mullion
