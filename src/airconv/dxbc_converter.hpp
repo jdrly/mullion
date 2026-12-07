@@ -62,11 +62,16 @@ struct UnorderedAccessViewInfo {
   uint32_t arg_metadata_index;
   uint32_t arg_counter_index;
 };
+// D3D11.3 functional specification, 7.5 (D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT = 4096 16-byte vectors)
+constexpr uint32_t kMaxConstantBufferVec4s = 4096;
+constexpr uint64_t kMaxConstantBufferBytes = uint64_t(kMaxConstantBufferVec4s) * 16;
+
 struct ConstantBufferInfo {
   ResourceRange range;
   uint32_t size_in_vec4;
   uint32_t arg_index;
   uint32_t arg_metadata_index;
+  bool dynamic_indexed = false;
 };
 struct SamplerInfo {
   ResourceRange range;

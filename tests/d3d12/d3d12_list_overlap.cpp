@@ -81,6 +81,17 @@ uint ps_tex(float4 position : SV_Position) : SV_Target {
 }
 )hlsl";
 
+static const char hlsl_wide_cbv[] = R"hlsl(
+cbuffer Parameters : register(b0) { uint value; uint work; uint mask; uint depth_bits; };
+cbuffer ExtraWide : register(b1) { uint4 cb_pad[16]; uint cb_val_wide; };
+uint ps_cbv_wide(float4 position : SV_Position) : SV_Target {
+  uint v = uint(position.x) ^ uint(position.y);
+  [loop] for (uint i = 0; i < work; i++)
+    v = v * 1664525u + 1013904223u;
+  return cb_val_wide + (v & mask);
+}
+)hlsl";
+
 enum Case {
   Draw,
   BarrierBefore,
@@ -116,6 +127,12 @@ enum Case {
   CrossListHoistConflict,
   CrossListBarrierReadAfterWrite,
   CrossListHoistReexecute,
+  RootCbvReflectionClampSlab,
+  RootCbvReflectionClampConflict,
+  InterleavedTableSlicesCoalesce,
+  TrailingUploadNonStickySplit,
+  CrossListImmediateHoistBridge,
+  CrossListImmediateHoistConflict,
   Cases
 };
 static const char *names[] = {
@@ -152,7 +169,13 @@ static const char *names[] = {
     "three lists with target rest-state round-trips and placed hoisted uploads merge into one render pass",
     "cross-list WAR conflict prevents list 2 trailing upload from hoisting ahead of list 1 render pass",
     "trailing RENDER_TARGET to PIXEL_SHADER_RESOURCE barrier orders cross-list SRV sampling on another target",
-    "re-executing a merged 2-list chain after overwriting list 1 v1.0 CBV slot refuses cross-list hoist on run 2"};
+    "re-executing a merged 2-list chain after overwriting list 1 v1.0 CBV slot refuses cross-list hoist on run 2",
+    "root-CBV reflection clamp hoists disjoint copy inside the same 64 KiB placed slab",
+    "root-CBV reflection clamp refuses overlapping copy after switching to a wider CBV PSO without rebinding root CBV",
+    "over 4096 interleaved CBV and SRV descriptor-table allocations coalesce without turning opaque",
+    "non-sticky per-copy split hoists independent copy after an earlier refused copy while blocking WAW on tail copy",
+    "three lists with target rest-state round-trips and immediate hoisted uploads merge into one render pass",
+    "cross-list WAR conflict prevents list 2 immediate hoisted upload from hoisting ahead of list 1 render pass"};
 
 static std::string
 read_file(const std::filesystem::path &path) {
@@ -195,10 +218,11 @@ main(int argc, char **argv) {
        read_srv = compiler.compile(hlsl, "read_srv", "ps", defines), ps_vb = compiler.compile(hlsl, "ps_vb", "ps", defines),
        ps_cbv = compiler.compile(hlsl, "ps_cbv", "ps", defines), ps_srv = compiler.compile(hlsl, "ps_srv", "ps", defines),
        ps_tex = compiler.compile(hlsl, "ps_tex", "ps", defines), copy = compiler.compile(hlsl, "copy", "cs", defines),
-       fill = compiler.compile(hlsl, "fill", "cs", defines);
+       fill = compiler.compile(hlsl, "fill", "cs", defines),
+       ps_cbv_wide = compiler.compile(hlsl_wide_cbv, "ps_cbv_wide", "ps", defines);
   if (!expect(!vs.empty() && !vs_depth.empty() && !vs_vb.empty() && !ps.empty() && !write.empty() && !read_srv.empty() &&
                   !ps_vb.empty() && !ps_cbv.empty() && !ps_srv.empty() && !ps_tex.empty() && !copy.empty() &&
-                  !fill.empty(),
+                  !fill.empty() && !ps_cbv_wide.empty(),
               "HLSL did not compile"))
     return verdict();
 
@@ -218,8 +242,8 @@ main(int argc, char **argv) {
       device.Get(),
       {UINT(std::size(parameters)), parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
   CHECK(roots ? S_OK : E_FAIL);
-  ComPtr<ID3D12PipelineState> writing, writing_masked, reading, reading_vb, reading_cbv, copying, filling, drawing,
-      drawing_depth, drawing_nodepth, drawing_depth_bounds;
+  ComPtr<ID3D12PipelineState> writing, writing_masked, reading, reading_vb, reading_cbv, reading_cbv_wide, copying,
+      filling, drawing, drawing_depth, drawing_nodepth, drawing_depth_bounds;
   D3D12_COMPUTE_PIPELINE_STATE_DESC compute_desc{roots.Get(), bytecode(copy)};
   CHECK(device->CreateComputePipelineState(&compute_desc, IID_PPV_ARGS(&copying)));
   compute_desc.CS = bytecode(fill);
@@ -285,6 +309,8 @@ main(int argc, char **argv) {
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&reading)));
   desc.PS = bytecode(ps_cbv);
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&reading_cbv)));
+  desc.PS = bytecode(ps_cbv_wide);
+  CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&reading_cbv_wide)));
   D3D12_INPUT_ELEMENT_DESC vb_element{"VALUE", 0, DXGI_FORMAT_R32_UINT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
   D3D12_GRAPHICS_PIPELINE_STATE_DESC vb_desc = desc;
   vb_desc.VS = bytecode(vs_vb);
@@ -340,7 +366,7 @@ main(int argc, char **argv) {
       {UINT(std::size(tex_srv_params)), tex_srv_params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
   CHECK(roots_tex_srv ? S_OK : E_FAIL);
   ComPtr<ID3D12PipelineState> reading_cbv_table_v10, reading_vb_table_v10, reading_vb_depth_table_v10,
-      reading_cbv_table_v11, reading_vb_table_v11, reading_srv_table_v10, reading_tex_srv;
+      reading_cbv_table_v11, reading_vb_table_v11, reading_vb_depth_table_v11, reading_srv_table_v10, reading_tex_srv;
   D3D12_GRAPHICS_PIPELINE_STATE_DESC table_cbv_desc = desc;
   table_cbv_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
   table_cbv_desc.PS = bytecode(ps_cbv);
@@ -367,6 +393,8 @@ main(int argc, char **argv) {
   CHECK(device->CreateGraphicsPipelineState(&table_vb_depth_desc, IID_PPV_ARGS(&reading_vb_depth_table_v10)));
   table_vb_desc.pRootSignature = roots_table_v11.Get();
   CHECK(device->CreateGraphicsPipelineState(&table_vb_desc, IID_PPV_ARGS(&reading_vb_table_v11)));
+  table_vb_depth_desc.pRootSignature = roots_table_v11.Get();
+  CHECK(device->CreateGraphicsPipelineState(&table_vb_depth_desc, IID_PPV_ARGS(&reading_vb_depth_table_v11)));
 
   ComPtr<ID3D12CommandQueue> queue;
   D3D12_COMMAND_QUEUE_DESC queue_desc{D3D12_COMMAND_LIST_TYPE_DIRECT};
@@ -610,6 +638,31 @@ main(int argc, char **argv) {
     color_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     color_srv.Texture2D = {0, 1, 0, 0.0f};
     device->CreateShaderResourceView(color.Get(), &color_srv, table_cpu(14));
+  }
+  // shader-visible ring heap with >4096 interleaved CBV/SRV descriptors for slice coalescing verification
+  constexpr UINT ring_pairs = 2500;
+  constexpr UINT ring_descriptors = ring_pairs * 2;
+  ComPtr<ID3D12DescriptorHeap> ring_heap;
+  D3D12_DESCRIPTOR_HEAP_DESC ring_heap_desc{
+      D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ring_descriptors, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+  CHECK(device->CreateDescriptorHeap(&ring_heap_desc, IID_PPV_ARGS(&ring_heap)));
+  auto ring_cpu = [&](UINT slot) {
+    return D3D12_CPU_DESCRIPTOR_HANDLE{ring_heap->GetCPUDescriptorHandleForHeapStart().ptr + slot * cbv_srv_step};
+  };
+  auto ring_gpu = [&](UINT slot) {
+    return D3D12_GPU_DESCRIPTOR_HANDLE{ring_heap->GetGPUDescriptorHandleForHeapStart().ptr + slot * cbv_srv_step};
+  };
+  {
+    D3D12_CONSTANT_BUFFER_VIEW_DESC ring_cbv{exact_cb_slab->GetGPUVirtualAddress(), UINT(slice_bytes)};
+    D3D12_SHADER_RESOURCE_VIEW_DESC ring_srv{};
+    ring_srv.Format = DXGI_FORMAT_UNKNOWN;
+    ring_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    ring_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    ring_srv.Buffer = {0, 1, sizeof(UINT), D3D12_BUFFER_SRV_FLAG_NONE};
+    for (UINT i = 0; i < ring_pairs; i++) {
+      device->CreateConstantBufferView(&ring_cbv, ring_cpu(2 * i));
+      device->CreateShaderResourceView(exact_srv_slab.Get(), &ring_srv, ring_cpu(2 * i + 1));
+    }
   }
   bool placed_cb_a_ready = false, placed_vb_b_ready = false, exact_slab_ready = false, exact_srv_ready = false,
        split_vb_ready = false;
@@ -889,6 +942,18 @@ main(int argc, char **argv) {
       first_case = CrossListBarrierReadAfterWrite, last_case = CrossListBarrierReadAfterWrite + 1;
     else if (!strcmp(trace_case, "cross-list-hoist-reexecute"))
       first_case = CrossListHoistReexecute, last_case = CrossListHoistReexecute + 1;
+    else if (!strcmp(trace_case, "root-cbv-reflection-slab"))
+      first_case = RootCbvReflectionClampSlab, last_case = RootCbvReflectionClampSlab + 1;
+    else if (!strcmp(trace_case, "root-cbv-reflection-conflict"))
+      first_case = RootCbvReflectionClampConflict, last_case = RootCbvReflectionClampConflict + 1;
+    else if (!strcmp(trace_case, "interleaved-table-slices"))
+      first_case = InterleavedTableSlicesCoalesce, last_case = InterleavedTableSlicesCoalesce + 1;
+    else if (!strcmp(trace_case, "non-sticky-split"))
+      first_case = TrailingUploadNonStickySplit, last_case = TrailingUploadNonStickySplit + 1;
+    else if (!strcmp(trace_case, "cross-list-immediate-bridge"))
+      first_case = CrossListImmediateHoistBridge, last_case = CrossListImmediateHoistBridge + 1;
+    else if (!strcmp(trace_case, "cross-list-immediate-conflict"))
+      first_case = CrossListImmediateHoistConflict, last_case = CrossListImmediateHoistConflict + 1;
     else {
       expect(false, "unknown trace case: %s", trace_case);
       return verdict();
@@ -1216,6 +1281,137 @@ main(int argc, char **argv) {
           }
           transition(setup, color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
         }
+        CHECK(submit(device.Get(), queue.Get(), setup));
+      } else if (c == RootCbvReflectionClampSlab || c == RootCbvReflectionClampConflict) {
+        BYTE *mapped_up;
+        CHECK(cb_upload->Map(0, nullptr, (void **)&mapped_up));
+        memset(mapped_up, 0, 6 * slice_bytes);
+        UINT vals[3] = {value + 1, value + 2, value + 99};
+        for (UINT i = 0; i < 3; i++)
+          memcpy(mapped_up + i * slice_bytes, &vals[i], sizeof(vals[i]));
+        cb_upload->Unmap(0, nullptr);
+        CHECK(begin(2));
+        auto setup = lists[2].Get();
+        setup->CopyBufferRegion(cb_placed.Get(), 0, cb_upload.Get(), 0 * slice_bytes, slice_bytes);
+        setup->CopyBufferRegion(cb_placed.Get(), slice_bytes, cb_upload.Get(), 0 * slice_bytes, slice_bytes);
+        transition(setup, cb_placed.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        const float zero[4] = {};
+        setup->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        CHECK(submit(device.Get(), queue.Get(), setup));
+      } else if (c == InterleavedTableSlicesCoalesce || c == TrailingUploadNonStickySplit) {
+        BYTE *mapped_up;
+        CHECK(table_upload->Map(0, nullptr, (void **)&mapped_up));
+        memset(mapped_up, 0, 7 * slice_bytes);
+        auto write_table_slice = [&](UINT idx, UINT v) {
+          UINT verts[3] = {v, v, v};
+          memcpy(mapped_up + idx * slice_bytes, verts, sizeof(verts));
+        };
+        write_table_slice(0, value + 1);
+        write_table_slice(1, value + 2);
+        write_table_slice(2, value + 20);
+        write_table_slice(3, value + 98);
+        write_table_slice(4, value + 99);
+        table_upload->Unmap(0, nullptr);
+        CHECK(begin(2));
+        auto setup = lists[2].Get();
+        if (c == InterleavedTableSlicesCoalesce) {
+          if (exact_slab_ready)
+            transition(setup, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(exact_cb_slab.Get(), 0, table_upload.Get(), 0 * slice_bytes, slice_bytes);
+          setup->CopyBufferRegion(exact_cb_slab.Get(), slice_bytes, table_upload.Get(), 1 * slice_bytes, slice_bytes);
+          transition(setup, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          exact_slab_ready = true;
+          if (exact_srv_ready)
+            transition(setup, exact_srv_slab.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(exact_srv_slab.Get(), 0, table_upload.Get(), 0 * slice_bytes, slice_bytes);
+          transition(setup, exact_srv_slab.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+          exact_srv_ready = true;
+        } else {
+          if (cb_table_ready)
+            transition(setup, cb_table_buf.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(cb_table_buf.Get(), 0, table_upload.Get(), 0 * slice_bytes, slice_bytes);
+          transition(setup, cb_table_buf.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          cb_table_ready = true;
+          if (pure_v11_ready)
+            transition(setup, pure_vb_v11.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(pure_vb_v11.Get(), 0, table_upload.Get(), 1 * slice_bytes, slice_bytes);
+          transition(setup, pure_vb_v11.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          pure_v11_ready = true;
+          if (pure_v10_ready)
+            transition(setup, pure_vb_v10.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(pure_vb_v10.Get(), 0, table_upload.Get(), 1 * slice_bytes, slice_bytes);
+          transition(setup, pure_vb_v10.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          pure_v10_ready = true;
+          if (split_vb_ready)
+            transition(setup, split_vb_conflict.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          setup->CopyBufferRegion(split_vb_conflict.Get(), 0, table_upload.Get(), 0 * slice_bytes, slice_bytes);
+          transition(setup, split_vb_conflict.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          split_vb_ready = true;
+        }
+        const float zero[4] = {};
+        setup->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        CHECK(submit(device.Get(), queue.Get(), setup));
+      } else if (c == CrossListImmediateHoistBridge || c == CrossListImmediateHoistConflict) {
+        BYTE *mapped_up;
+        CHECK(table_upload->Map(0, nullptr, (void **)&mapped_up));
+        memset(mapped_up, 0, 7 * slice_bytes);
+        auto write_table_slice = [&](UINT idx, UINT v) {
+          UINT verts[3] = {v, v, v};
+          memcpy(mapped_up + idx * slice_bytes, verts, sizeof(verts));
+        };
+        write_table_slice(0, value + 1);
+        write_table_slice(1, value + 2);
+        write_table_slice(2, value + 3);
+        write_table_slice(3, value + 99);
+        write_table_slice(4, value + 21);
+        write_table_slice(5, value + 22);
+        write_table_slice(6, value + 23);
+        table_upload->Unmap(0, nullptr);
+
+        BYTE *mapped_cb;
+        CHECK(upload_cb_buf->Map(0, nullptr, (void **)&mapped_cb));
+        memset(mapped_cb, 0, slice_bytes);
+        UINT upload_cb_val = value + 1;
+        memcpy(mapped_cb, &upload_cb_val, sizeof(upload_cb_val));
+        upload_cb_buf->Unmap(0, nullptr);
+
+        CHECK(begin(2));
+        auto setup = lists[2].Get();
+        const float zero[4] = {};
+        setup->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        for (UINT i = 0; i < 3; i++) {
+          if (cross_buffers_ready) {
+            transition(setup, cross_vb[i].Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+            transition(setup, cross_dst[i].Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+          }
+          setup->CopyBufferRegion(cross_vb[i].Get(), 0, table_upload.Get(), i * slice_bytes, slice_bytes);
+          setup->CopyBufferRegion(cross_dst[i].Get(), 0, table_upload.Get(), 0 * slice_bytes, slice_bytes);
+          transition(setup, cross_vb[i].Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          transition(setup, cross_dst[i].Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        }
+        cross_buffers_ready = true;
+        if (c == CrossListImmediateHoistBridge) {
+          setup->ClearDepthStencilView(dsv_handle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+          transition(setup, depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
+        }
+        transition(setup, color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
         CHECK(submit(device.Get(), queue.Get(), setup));
       }
       CHECK(begin(0));
@@ -1615,6 +1811,136 @@ main(int argc, char **argv) {
         transition(second, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
         transition(second, color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+      } else if (c == RootCbvReflectionClampSlab) {
+        // draw 1 binds root CBV at cb_placed + 0 with a 16-byte reflected cbuffer; copy into disjoint slot
+        // cb_placed + slice_bytes inside the same 64 KiB placed slab hoists without splitting the render pass
+        draw_cbv(first, cb_placed->GetGPUVirtualAddress(), 0, {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, cb_placed.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(cb_placed.Get(), slice_bytes, cb_upload.Get(), 1 * slice_bytes, slice_bytes);
+        transition(first, cb_placed.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        draw_cbv(first, cb_placed->GetGPUVirtualAddress() + slice_bytes, 0,
+                 {LONG(size / 2), 0, LONG(size), LONG(size)});
+        transition(first, cb_placed.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COMMON);
+      } else if (c == RootCbvReflectionClampConflict) {
+        // draw 1a binds root CBV at cb_placed + 0 with reading_cbv (16B); draw 1b switches to reading_cbv_wide (272B,
+        // reading offset 256) without rebinding the root CBV -> RecordPassRootBuffers must widen the tracked range so
+        // the copy to cb_placed + slice_bytes refuses hoisting and slow draw 1b preserves pre-copy data
+        draw_cbv(first, cb_placed->GetGPUVirtualAddress(), 0, {0, 0, 1, 1});
+        first->SetPipelineState(reading_cbv_wide.Get());
+        D3D12_RECT left_rect{0, 0, LONG(size / 2), LONG(size)};
+        first->RSSetScissorRects(1, &left_rect);
+        constants(first, true, 0, work);
+        first->DrawInstanced(3, 1, 0, 0);
+        transition(first, cb_placed.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(cb_placed.Get(), slice_bytes, cb_upload.Get(), 2 * slice_bytes, slice_bytes);
+        transition(first, cb_placed.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        first->SetPipelineState(reading_cbv_wide.Get());
+        first->SetGraphicsRootConstantBufferView(4, cb_placed->GetGPUVirtualAddress());
+        D3D12_RECT right_rect{LONG(size / 2), 0, LONG(size), LONG(size)};
+        first->RSSetScissorRects(1, &right_rect);
+        constants(first, true, 0, 0);
+        first->DrawInstanced(3, 1, 0, 0);
+        transition(first, cb_placed.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COMMON);
+      } else if (c == InterleavedTableSlicesCoalesce) {
+        // 2500 draws binding 5000 interleaved CBV/SRV ring-heap descriptors coalesce into one mixed slice (< 65536
+        // cap), so the trailing copy into disjoint exact_cb_slab slice 1 still hoists and merges into 1 render pass
+        ID3D12DescriptorHeap *heaps[] = {ring_heap.Get()};
+        first->SetDescriptorHeaps(1, heaps);
+        first->SetGraphicsRootSignature(roots_table_v10.Get());
+        first->SetPipelineState(reading_cbv_table_v10.Get());
+        first->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        D3D12_VIEWPORT viewport{0, 0, float(size), float(size), 0, 1};
+        first->RSSetViewports(1, &viewport);
+        constants(first, true, 0, 0);
+        D3D12_RECT tiny_rect{0, 0, 1, 1};
+        D3D12_RECT left_rect{0, 0, LONG(size / 2), LONG(size)};
+        first->RSSetScissorRects(1, &tiny_rect);
+        for (UINT i = 0; i < ring_pairs; i++) {
+          if (i + 1 == ring_pairs)
+            first->RSSetScissorRects(1, &left_rect);
+          first->SetGraphicsRootDescriptorTable(1, ring_gpu(2 * i));
+          first->SetGraphicsRootDescriptorTable(2, ring_gpu(2 * i + 1));
+          first->DrawInstanced(3, 1, 0, 0);
+        }
+        transition(first, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(exact_cb_slab.Get(), slice_bytes, table_upload.Get(), 2 * slice_bytes, slice_bytes);
+        transition(first, exact_cb_slab.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        draw_table_cbv(second, roots_table_v10.Get(), reading_cbv_table_v10.Get(), 6, 0,
+                       {LONG(size / 2), 0, LONG(size), LONG(size)});
+      } else if (c == TrailingUploadNonStickySplit) {
+        // refused copy 1 (default->default split_vb_conflict -> pure_vb_v11, value + 1) opens the tail blit without
+        // touching pure_vb_v11 in the render pass; independent copy 2 (pure_vb_v10, value + 20) still hoists ahead of
+        // the pass, while WAW copy 3 (pure_vb_v11, value + 99) overlaps copy 1's tail dst and must stay in the tail
+        // blit after copy 1 so pure_vb_v11 ends up holding value + 99 instead of value + 1
+        draw_table_vb(first, roots_table_v10.Get(), reading_vb_table_v10.Get(), 0,
+                      split_vb_conflict->GetGPUVirtualAddress(), work, {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, split_vb_conflict.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(first, pure_vb_v11.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(pure_vb_v11.Get(), 0, split_vb_conflict.Get(), 0, slice_bytes);
+        transition(first, pure_vb_v10.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        first->CopyBufferRegion(pure_vb_v10.Get(), 0, table_upload.Get(), 2 * slice_bytes, slice_bytes);
+        first->CopyBufferRegion(pure_vb_v11.Get(), 0, table_upload.Get(), 4 * slice_bytes, slice_bytes);
+        transition(first, pure_vb_v10.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        transition(first, pure_vb_v11.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        transition(first, split_vb_conflict.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        draw_table_vb(second, roots_table_v10.Get(), reading_vb_table_v10.Get(), 0,
+                      pure_vb_v11->GetGPUVirtualAddress(), 0,
+                      {LONG(size / 2), 0, LONG(size), LONG(size / 2)});
+        draw_table_vb(second, roots_table_v10.Get(), reading_vb_table_v10.Get(), 0, pure_vb_v10->GetGPUVirtualAddress(),
+                      0, {LONG(size / 2), LONG(size / 2), LONG(size), LONG(size)});
+      } else if (c == CrossListImmediateHoistBridge) {
+        // three lists using v1.1 static tables (Immediate hoist -> pre_blit) with target rest-state round-trips must
+        // preserve leading_target_acquire and batch all pre_blits onto list 0 so all three merge into 1 render pass
+        CHECK(begin(3));
+        ID3D12GraphicsCommandList *chain_lists[3] = {first, second, lists[3].Get()};
+        const LONG band_x[4] = {0, LONG(size / 3), LONG((2 * size) / 3), LONG(size)};
+        for (UINT k = 0; k < 3; k++) {
+          auto *cl = chain_lists[k];
+          transition(cl, color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+          transition(cl, depth.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+          draw_table_vb(cl, roots_table_v11.Get(), reading_vb_depth_table_v11.Get(), 7,
+                        cross_vb[k]->GetGPUVirtualAddress(), 0, {band_x[k], 0, band_x[k + 1], LONG(size)},
+                        &dsv_handle);
+          transition(cl, cross_dst[k].Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                     D3D12_RESOURCE_STATE_COPY_DEST);
+          cl->CopyBufferRegion(cross_dst[k].Get(), 0, table_upload.Get(), (4 + k) * slice_bytes, slice_bytes);
+          transition(cl, cross_dst[k].Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+          transition(cl, color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+          transition(cl, depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
+        }
+        CHECK(lists[3]->Close());
+      } else if (c == CrossListImmediateHoistConflict) {
+        // list 0 slowly reads cross_vb[0]; list 1 uses v1.1 static tables (Immediate hoist -> pre_blit) and copies
+        // into cross_vb[0] -> cross-list dst_ranges check must refuse hoisting ahead of list 0 (2 render passes)
+        transition(first, color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        draw_table_vb(first, roots_table_v11.Get(), reading_vb_table_v11.Get(), 7,
+                      cross_vb[0]->GetGPUVirtualAddress(), work, {0, 0, LONG(size / 2), LONG(size)});
+        transition(first, color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+
+        transition(second, color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        draw_table_vb(second, roots_table_v11.Get(), reading_vb_table_v11.Get(), 7,
+                      cross_vb[1]->GetGPUVirtualAddress(), 0, {LONG(size / 2), 0, LONG(size), LONG(size)});
+        transition(second, cross_vb[0].Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        second->CopyBufferRegion(cross_vb[0].Get(), 0, table_upload.Get(), 3 * slice_bytes, slice_bytes);
+        transition(second, cross_vb[0].Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        transition(second, color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
       } else {
         // a dispatch ignores the pixel waits of the draws before it: only an ordered pass waits for their pixels' UAV
         // writes. the barrier ends the draws' pass
@@ -1652,7 +1978,8 @@ main(int argc, char **argv) {
         CHECK(run(1, ran + 1));
       } else if (c == MidPassUpload || c == MidPassUploadCoalesce || c == MidPassUploadRootCBV ||
                  c == DsvToggleDsvFirst || c == DsvToggleNoDsvFirst || c == DsvPromotionFailClosed ||
-                 c == DsvSwitchDepthBounds || c == ArraySliceOverlap) {
+                 c == DsvSwitchDepthBounds || c == ArraySliceOverlap || c == RootCbvReflectionClampSlab ||
+                 c == RootCbvReflectionClampConflict) {
         CHECK(run(1, ran));
       } else if (c == MidPassUploadCoalesceConflict || c == MidPassUploadRootCBVConflict) {
         CHECK(run(1, ran));
@@ -1695,7 +2022,7 @@ main(int argc, char **argv) {
         device->CreateConstantBufferView(&overlap_cbv, table_cpu(9));
         // run 2: re-execute the exact same closed lists -> exact VA fallback detects overlap and refuses hoist
         CHECK(run(2, ran));
-      } else if (c == CrossListRestStateAndHoist) {
+      } else if (c == CrossListRestStateAndHoist || c == CrossListImmediateHoistBridge) {
         ID3D12CommandList *ran3[] = {first, second, lists[3].Get()};
         CHECK(run(3, ran3));
       } else if (c == CrossListHoistReexecute) {
@@ -1759,7 +2086,8 @@ main(int argc, char **argv) {
       if (reads_color) {
         ID3D12Resource *src_tex = c == CrossListBarrierReadAfterWrite ? color_alt.Get() : color.Get();
         const bool color_was_common =
-            c == CrossListRestStateAndHoist || c == CrossListHoistConflict || c == CrossListHoistReexecute;
+            c == CrossListRestStateAndHoist || c == CrossListHoistConflict || c == CrossListHoistReexecute ||
+            c == CrossListImmediateHoistBridge || c == CrossListImmediateHoistConflict;
         transition(back, src_tex,
                    color_was_common ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_RENDER_TARGET,
                    D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1768,7 +2096,7 @@ main(int argc, char **argv) {
         dst.PlacedFootprint = footprint;
         back->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         transition(back, src_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        if (c == CrossListRestStateAndHoist)
+        if (c == CrossListRestStateAndHoist || c == CrossListImmediateHoistBridge)
           transition(back, depth.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE);
       } else {
         transition(back, read.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1814,12 +2142,17 @@ main(int argc, char **argv) {
                  c == TrailingUploadExactTableReexecute || c == TrailingUploadExactTableV11Conflict ||
                  c == TrailingUploadExactTableSRVLateOverlap)
           want = x < size / 2 ? value + 1 : value + 99;
-        else if (c == TrailingUploadPerCopySplit)
+        else if (c == TrailingUploadPerCopySplit || c == TrailingUploadNonStickySplit)
           want = x < size / 2 ? value + 1 : (y < size / 2 ? value + 99 : value + 20);
-        else if (c == CrossListRestStateAndHoist)
+        else if (c == CrossListRestStateAndHoist || c == CrossListImmediateHoistBridge)
           want = x < size / 3 ? value + 1 : (x < (2 * size) / 3 ? value + 2 : value + 3);
-        else if (c == CrossListHoistConflict || c == CrossListHoistReexecute)
+        else if (c == CrossListHoistConflict || c == CrossListHoistReexecute || c == CrossListImmediateHoistConflict ||
+                 c == RootCbvReflectionClampSlab)
           want = x < size / 2 ? value + 1 : value + 2;
+        else if (c == RootCbvReflectionClampConflict)
+          want = x < size / 2 ? value + 1 : value + 99;
+        else if (c == InterleavedTableSlicesCoalesce)
+          want = x < size / 2 ? value + 1 : value + 20;
         else if (c == CrossListBarrierReadAfterWrite)
           want = value + 1;
         auto offset = reads_color ? y * footprint.Footprint.RowPitch + x * sizeof(UINT) : e * sizeof(UINT);
@@ -1863,11 +2196,12 @@ main(int argc, char **argv) {
         expect(!dwrong, "repeat %u depth: %u of %u wrong, the first %g, want %g", r, dwrong, dw * dh, dgot_first,
                dwant_first);
       }
-      if (c == CrossListRestStateAndHoist || c == CrossListHoistConflict) {
+      if (c == CrossListRestStateAndHoist || c == CrossListHoistConflict || c == CrossListImmediateHoistBridge ||
+          c == CrossListImmediateHoistConflict) {
         CHECK(forget(readback.Get()));
         CHECK(begin(2));
         auto bback = lists[2].Get();
-        if (c == CrossListRestStateAndHoist) {
+        if (c == CrossListRestStateAndHoist || c == CrossListImmediateHoistBridge) {
           for (UINT k = 0; k < 3; k++) {
             transition(bback, cross_dst[k].Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
                        D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1885,7 +2219,7 @@ main(int argc, char **argv) {
         CHECK(submit(device.Get(), queue.Get(), bback));
         BYTE *bmapped;
         CHECK(readback->Map(0, nullptr, (void **)&bmapped));
-        if (c == CrossListRestStateAndHoist) {
+        if (c == CrossListRestStateAndHoist || c == CrossListImmediateHoistBridge) {
           for (UINT k = 0; k < 3; k++) {
             UINT got = 0;
             memcpy(&got, bmapped + k * slice_bytes, sizeof(got));
@@ -1953,6 +2287,12 @@ main(int argc, char **argv) {
             {"trace-cross-list-hoist-conflict", 2},
             {"trace-cross-list-barrier-srv", 2},
             {"trace-cross-list-hoist-reexecute", 3},
+            {"trace-root-cbv-reflection-slab", 1},
+            {"trace-root-cbv-reflection-conflict", 2},
+            {"trace-interleaved-table-slices", 1},
+            {"trace-non-sticky-split", 2},
+            {"trace-cross-list-immediate-bridge", 1},
+            {"trace-cross-list-immediate-conflict", 2},
         };
         for (const auto &tc : checks) {
           step("pass trace: %s", tc.arg);
@@ -1979,6 +2319,12 @@ main(int argc, char **argv) {
           if (expect(log.rfind("Mullion trace ", 0) == 0, "mullion.log missing or lacks trace header")) {
             unsigned passes = count_lines(log, "[pass] ", ": render ");
             expect(passes == tc.want_passes, "%u render passes logged, want %u", passes, tc.want_passes);
+            if (!strcmp(tc.arg, "trace-non-sticky-split")) {
+              expect(log.find("hoist_trace") != std::string::npos, "hoist_trace line missing under MULLION_TRACE_PASS=heavy");
+              expect(log.find("def=1") != std::string::npos || log.find("imm=1") != std::string::npos,
+                     "expected independent copy after refused copy to hoist");
+              expect(log.find("r_tail=1") != std::string::npos, "expected WAW tail copy to record r_tail=1");
+            }
           }
         }
 

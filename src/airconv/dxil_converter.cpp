@@ -1013,9 +1013,13 @@ if (auto resources = M.getNamedMetadata("dx.resources")) {
             .structure_stride = stride ? (uint32_t)md_uint(*stride) : 0,
         };
         break;
-      case CBV:
-        info.cbufferMap[id] = {.range = range, .size_in_vec4 = (uint32_t)(md_uint(r->getOperand(6)) + 15) / 16};
+      case CBV: {
+        const uint64_t cb_bytes = md_uint(r->getOperand(6));
+        const uint32_t size_vec4 =
+            cb_bytes > kMaxConstantBufferBytes ? kMaxConstantBufferVec4s : uint32_t((cb_bytes + 15) / 16);
+        info.cbufferMap[id] = {.range = range, .size_in_vec4 = size_vec4, .dynamic_indexed = range.size != 1};
         break;
+      }
       default:
         info.samplerMap[id] = {.range = range};
         break;
@@ -1041,7 +1045,19 @@ if (auto resources = M.getNamedMetadata("dx.resources")) {
       auto cls = cast<ConstantInt>(call->getArgOperand(1))->getZExtValue();
       auto id = (uint32_t)cast<ConstantInt>(call->getArgOperand(2))->getZExtValue();
       for (auto use : call->users()) {
-        auto consumer = cast<CallInst>(use);
+        auto consumer = dyn_cast<CallInst>(use);
+        if (!consumer || !is_dx_op(consumer)) {
+          if (cls == SRV) {
+            info.srvMap[id].read = true;
+          } else if (cls == UAV) {
+            info.uavMap[id].read = true;
+            info.uavMap[id].written = true;
+          } else if (cls == CBV) {
+            if (auto it = info.cbufferMap.find(id); it != info.cbufferMap.end())
+              it->second.dynamic_indexed = true;
+          }
+          continue;
+        }
         // a resource consumed together with a sampler is sampled, or compared by a comparing operation, as DXBC's
         // sample_c marks it
         auto how = opcode(consumer);
@@ -1061,6 +1077,38 @@ if (auto resources = M.getNamedMetadata("dx.resources")) {
         } else if (cls == UAV) {
           info.uavMap[id].read |= read;
           info.uavMap[id].written |= written;
+        } else if (cls == CBV) {
+          if (auto it = info.cbufferMap.find(id); it != info.cbufferMap.end()) {
+            if (!isa<ConstantInt>(call->getArgOperand(3)))
+              it->second.dynamic_indexed = true;
+            if (how == CBufferLoadLegacy) {
+              if (auto *row = dyn_cast<ConstantInt>(consumer->getArgOperand(2))) {
+                const uint64_t end_vec4 = row->getZExtValue() + 1;
+                if (end_vec4 > kMaxConstantBufferVec4s)
+                  it->second.dynamic_indexed = true;
+                else
+                  it->second.size_in_vec4 = std::max<uint32_t>(it->second.size_in_vec4, uint32_t(end_vec4));
+              } else {
+                it->second.dynamic_indexed = true;
+              }
+            } else if (how == CBufferLoad) {
+              if (auto *off = dyn_cast<ConstantInt>(consumer->getArgOperand(2))) {
+                const uint64_t store_size = M.getDataLayout().getTypeStoreSize(consumer->getType()).getFixedSize();
+                const uint64_t off_val = off->getZExtValue();
+                const uint64_t end_bytes = off_val > UINT64_MAX - store_size ? UINT64_MAX : off_val + store_size;
+                const uint64_t end_vec4 =
+                    end_bytes > kMaxConstantBufferBytes ? uint64_t(kMaxConstantBufferVec4s) + 1 : (end_bytes + 15) / 16;
+                if (end_vec4 > kMaxConstantBufferVec4s)
+                  it->second.dynamic_indexed = true;
+                else
+                  it->second.size_in_vec4 = std::max<uint32_t>(it->second.size_in_vec4, uint32_t(end_vec4));
+              } else {
+                it->second.dynamic_indexed = true;
+              }
+            } else {
+              it->second.dynamic_indexed = true;
+            }
+          }
         }
       }
     }

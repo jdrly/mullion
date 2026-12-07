@@ -654,6 +654,13 @@ public:
   D3D12_ROOT_PARAMETER_TYPE const *SlotTypes;
   // how many 32-bit values each parameter of constants has; 0 for the others
   uint32_t const *SlotConstants;
+  // register, space and visibility for each parameter slot (used for root CBV reflection clamping)
+  struct RootDescriptorBinding {
+    uint32_t shader_register = 0;
+    uint32_t register_space = 0;
+    D3D12_SHADER_VISIBILITY visibility = D3D12_SHADER_VISIBILITY_ALL;
+  };
+  RootDescriptorBinding const *SlotDescriptors = nullptr;
   // the first parameter of at most 64 constants a pixel shader can read (MULLION_SPECIALIZE); ~0u without
   uint32_t PixelConstantsSlot = ~0u;
   // the root arguments holding the CBV/SRV/UAV and sampler heaps' GPU addresses, for directly indexed heaps
@@ -786,8 +793,87 @@ public:
 
   static HRESULT
   InitializeShader(
-      MTLD3D12Device *Device, D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
+      MTLD3D12Device *Device, D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl,
+      std::vector<MTL_SM50_SHADER_ARGUMENT> *pConstantBuffers = nullptr
   );
+
+  // reflected constant-buffer bindings across all shader stages of this PSO, plus precomputed per-root-parameter
+  // conservative max CBV read byte sizes for the creation root signature (`root_cbv_sig_digest`)
+  struct ReflectedCBV {
+    D3D12_SHADER_VISIBILITY stage = D3D12_SHADER_VISIBILITY_ALL;
+    uint32_t shader_register = 0;
+    uint32_t register_space = 0;
+    uint32_t range_size = 0;
+    uint32_t byte_size = 0;
+    bool dynamic_indexed = false;
+  };
+  Sha1Digest root_cbv_sig_digest{};
+  std::vector<ReflectedCBV> reflected_cbvs;
+  std::vector<uint32_t> root_cbv_max_bytes;
+  bool root_cbv_reflection_valid = false;
+
+  void
+  AppendReflectedCBVs(D3D12_SHADER_VISIBILITY stage, std::span<const MTL_SM50_SHADER_ARGUMENT> cbvs) {
+    for (const auto &arg : cbvs) {
+      if (arg.Type != SM50BindingType::ConstantBuffer)
+        continue;
+      reflected_cbvs.push_back({
+          stage,
+          arg.Register,
+          arg.Space,
+          arg.RangeSize,
+          arg.ConstantBufferSize,
+          (arg.Flags & MTL_SM50_SHADER_ARGUMENT_DYNAMIC_INDEXED) != 0,
+      });
+    }
+  }
+
+  uint32_t
+  ComputeRootCbvSlotBytes(const MTLD3D12RootSignature::RootDescriptorBinding &desc) const {
+    constexpr uint32_t kFallback = uint32_t(D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT) * 16;
+    uint32_t max_bytes = 0;
+    for (const auto &cbv : reflected_cbvs) {
+      if (desc.visibility != D3D12_SHADER_VISIBILITY_ALL && cbv.stage != D3D12_SHADER_VISIBILITY_ALL &&
+          cbv.stage != desc.visibility)
+        continue;
+      if (cbv.register_space != desc.register_space)
+        continue;
+      const bool matches =
+          desc.shader_register >= cbv.shader_register &&
+          (cbv.range_size == UINT32_MAX || desc.shader_register - cbv.shader_register < cbv.range_size);
+      if (!matches)
+        continue;
+      if (cbv.dynamic_indexed || cbv.range_size != 1 || cbv.byte_size == 0)
+        return kFallback;
+      max_bytes = std::max(max_bytes, std::min(cbv.byte_size, kFallback));
+    }
+    return max_bytes;
+  }
+
+  void
+  FinalizeRootCbvReflection(const MTLD3D12RootSignature *sig) {
+    root_cbv_reflection_valid = true;
+    root_cbv_max_bytes.clear();
+    if (!sig || !sig->SlotDescriptors)
+      return;
+    root_cbv_sig_digest = sig->Digest;
+    root_cbv_max_bytes.resize(sig->ParameterSlots, 0);
+    for (uint32_t i = 0; i < sig->ParameterSlots; i++) {
+      if (sig->SlotTypes[i] == D3D12_ROOT_PARAMETER_TYPE_CBV)
+        root_cbv_max_bytes[i] = ComputeRootCbvSlotBytes(sig->SlotDescriptors[i]);
+    }
+  }
+
+  uint32_t
+  RootCbvMaxBytes(const MTLD3D12RootSignature *sig, uint32_t slot) const {
+    constexpr uint32_t kFallback = uint32_t(D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT) * 16;
+    if (!root_cbv_reflection_valid || !sig || !sig->SlotDescriptors || slot >= sig->ParameterSlots ||
+        sig->SlotTypes[slot] != D3D12_ROOT_PARAMETER_TYPE_CBV)
+      return kFallback;
+    if (sig->Digest == root_cbv_sig_digest && slot < root_cbv_max_bytes.size())
+      return root_cbv_max_bytes[slot];
+    return ComputeRootCbvSlotBytes(sig->SlotDescriptors[slot]);
+  }
 
   // writes shaders that failed to compile to MULLION_SHADER_DUMP_PATH, when set, as <sha1>.dxbc for airconv's CLI
   static void DumpShaders(std::initializer_list<D3D12_SHADER_BYTECODE> Shaders);
@@ -1095,16 +1181,20 @@ struct RenderPassReadSummary {
   bool opaque_buffer_reads = false;
 };
 
-// immutable candidate recorded on a closed list when a trailing upload blit failed record-time hoisting solely because
-// the preceding render pass used volatile/directly-indexed CBV or SRV tables; evaluated synchronously at
-// ExecuteCommandLists without mutating the recorded EncoderData chain
+// immutable candidate recorded on a closed list when a render pass has upload blits eligible for deferred
+// verification and/or cross-list chain batching; evaluated synchronously at ExecuteCommandLists without mutating the
+// recorded EncoderData chain
 struct DeferredHoistCandidate {
   RenderEncoderData *render = nullptr;
+  // trailing hoist blit located after `render` in the recorded chain, or null if only `pre_blit` is present
   BlitEncoderData *blit = nullptr;
+  // pre-pass immediate upload blit located immediately before `render` in the recorded chain, or null
+  BlitEncoderData *pre_blit = nullptr;
   // trailing ordered Null encoder appended by Close(), omitted when `blit` hoists and no other ordering point remains
   EncoderData *trailing_order_null = nullptr;
   std::vector<DeferredHoistCheck> checks;
-  // every destination VA range written by `blit` (checked against earlier render passes in multi-list chains)
+  // every destination VA range written by `pre_blit` and/or `blit` (checked against earlier render passes in
+  // multi-list chains)
   std::vector<DeferredHoistDstRange> dst_ranges;
   std::shared_ptr<RenderPassReadSummary> pass_reads;
 };
@@ -1583,6 +1673,31 @@ public:
   // the scratch area each list's indirect stream output commands share, from D3D11's start (kStagingBlockSize): a
   // command that lacked room was not run, and grows it for lists recorded later
   std::atomic<uint64_t> so_scratch_budget = kStagingBlockSize;
+
+  // lightweight upload-hoist and pass-continuation counters dumped under MULLION_TRACE_PASS=heavy
+  struct HoistTraceCounters {
+    std::atomic<uint64_t> hoist_immediate{0};
+    std::atomic<uint64_t> hoist_deferred{0};
+    std::atomic<uint64_t> refuse_disabled_or_state{0};
+    std::atomic<uint64_t> refuse_non_render_cur{0};
+    std::atomic<uint64_t> refuse_non_default_or_bounds{0};
+    std::atomic<uint64_t> refuse_overlaps_range{0};
+    std::atomic<uint64_t> refuse_overlaps_tail{0};
+    std::atomic<uint64_t> refuse_barrier_state{0};
+    std::atomic<uint64_t> refuse_no_view_usage{0};
+    std::atomic<uint64_t> refuse_cbv_opaque{0};
+    std::atomic<uint64_t> refuse_srv_opaque{0};
+    std::atomic<uint64_t> refuse_non_linear_va{0};
+    std::atomic<uint64_t> refuse_table_overlap{0};
+    std::atomic<uint64_t> exec_hoist_approved{0};
+    std::atomic<uint64_t> exec_hoist_refused{0};
+    std::atomic<uint64_t> exec_chain_hoist_approved{0};
+    std::atomic<uint64_t> exec_chain_hoist_refused{0};
+    std::atomic<uint64_t> continue_joined{0};
+    std::atomic<uint64_t> continue_refused_not_render{0};
+    std::atomic<uint64_t> continue_refused_target_barriers{0};
+    std::atomic<uint64_t> continue_refused_attachments{0};
+  } hoist_trace;
 };
 
 // D3D12CreateDevice on a Mullion adapter: the adapter's device where it reaches `MinimumFeatureLevel`, E_INVALIDARG

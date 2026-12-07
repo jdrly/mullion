@@ -78,8 +78,11 @@ public:
     // as a graphics pipeline's stages (MTLD3D12GraphicsPipelineStateImpl::Initialize)
     if (ShaderProgramType(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength) != microsoft::D3D11_SB_COMPUTE_SHADER)
       return E_INVALIDARG;
-    if (HRESULT hr = InitializeShader(device_, pDesc->CS, &shader_cs, &ref_cs); FAILED(hr))
+    std::vector<MTL_SM50_SHADER_ARGUMENT> stage_cbvs;
+    if (HRESULT hr = InitializeShader(device_, pDesc->CS, &shader_cs, &ref_cs, &stage_cbvs); FAILED(hr))
       return hr;
+    AppendReflectedCBVs(D3D12_SHADER_VISIBILITY_ALL, stage_cbvs);
+    FinalizeRootCbvReflection(static_cast<const MTLD3D12RootSignature *>(pDesc->pRootSignature));
 
     threadgroup_size = {ref_cs.ThreadgroupSize[0], ref_cs.ThreadgroupSize[1], ref_cs.ThreadgroupSize[2]};
     bool locks = ref_cs.DeviceAtomics64 &&

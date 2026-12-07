@@ -195,6 +195,10 @@ struct RenderEncoderData : EncoderData {
   uint8_t leading_target_acquire_count = 0;
   // true when this pass is Ordered solely because of `leading_target_acquire`
   bool ordered_only_by_target_acquire = false;
+  // true when this pass was originally non-Ordered and became Ordered solely because of an immediately preceding
+  // pure-upload hoisted blit (`pre_blit`), so cross-list chaining can still merge it when `pre_blit` moves to the
+  // chain head
+  bool ordered_only_by_pre_hoist = false;
   // pure legacy rest-state transitions (RENDER_TARGET / DEPTH_WRITE -> rest_state) immediately after this pass
   std::array<RenderTargetBarrier, kMaxTargetBarriers> trailing_target_rest{};
   uint8_t trailing_target_rest_count = 0;

@@ -353,7 +353,8 @@ MTLD3D12PipelineState::Name(std::initializer_list<D3D12_SHADER_BYTECODE> Shaders
 
 HRESULT
 MTLD3D12PipelineState::InitializeShader(
-    MTLD3D12Device *Device, D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
+    MTLD3D12Device *Device, D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl,
+    std::vector<MTL_SM50_SHADER_ARGUMENT> *pConstantBuffers
 ) {
   using namespace microsoft;
   if (!ShaderContainerHolds(Bytecode.pShaderBytecode, Bytecode.BytecodeLength) ||
@@ -365,6 +366,10 @@ MTLD3D12PipelineState::InitializeShader(
   auto digest = ShaderDigest(Bytecode.pShaderBytecode, Bytecode.BytecodeLength);
   if (ShaderReflection stored; cache.getReflection(digest, stored)) {
     *pRefl = stored.reflection;
+    if (pConstantBuffers) {
+      const size_t n = std::min<size_t>(stored.reflection.NumConstantBuffers, stored.arguments.size());
+      pConstantBuffers->assign(stored.arguments.begin(), stored.arguments.begin() + n);
+    }
     return S_OK;
   }
   SM50Error error;
@@ -373,7 +378,12 @@ MTLD3D12PipelineState::InitializeShader(
     DumpShaders({Bytecode});
     return FAIL(E_INVALIDARG);
   }
-  cache.setReflection(digest, ReadShaderReflection(*ppShader, *pRefl));
+  auto full = ReadShaderReflection(*ppShader, *pRefl);
+  if (pConstantBuffers) {
+    const size_t n = std::min<size_t>(full.reflection.NumConstantBuffers, full.arguments.size());
+    pConstantBuffers->assign(full.arguments.begin(), full.arguments.begin() + n);
+  }
+  cache.setReflection(digest, full);
   return S_OK;
 }
 
@@ -1622,25 +1632,45 @@ public:
     };
     Name({pDesc->VS, pDesc->HS, pDesc->DS, pDesc->GS, pDesc->PS, MS, AS});
 
+    // D3D12_SHADER_VISIBILITY_AMPLIFICATION (6) and _MESH (7), which the bundled header does not have
+    constexpr auto kVisibilityAmplification = D3D12_SHADER_VISIBILITY(6);
+    constexpr auto kVisibilityMesh = D3D12_SHADER_VISIBILITY(7);
+    std::vector<MTL_SM50_SHADER_ARGUMENT> stage_cbvs;
     if (mesh_shader) {
       // an amplification shader builds its payload in place (airconv's direct payload); MULLION_D3D12_FAST_MESH=0, read
       // once, keeps the copy DispatchMesh made before, for A/B runs. the flag is in the shader cache's key
       static const bool fast_mesh = env::getEnvVar("MULLION_D3D12_FAST_MESH") != "0";
       if (!fast_mesh)
         common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_STAGED_PAYLOAD);
-      if (FAILED(hr = InitializeShader(device_, MS, &shader_ms, &ref_ms)) ||
-          (AS.pShaderBytecode && FAILED(hr = InitializeShader(device_, AS, &shader_as, &ref_as))))
+      if (FAILED(hr = InitializeShader(device_, MS, &shader_ms, &ref_ms, &stage_cbvs)))
         return hr;
+      AppendReflectedCBVs(kVisibilityMesh, stage_cbvs);
+      if (AS.pShaderBytecode) {
+        if (FAILED(hr = InitializeShader(device_, AS, &shader_as, &ref_as, &stage_cbvs)))
+          return hr;
+        AppendReflectedCBVs(kVisibilityAmplification, stage_cbvs);
+      }
       std::copy_n(ref_ms.ThreadgroupSize, 3, mesh_threads);
       if (AS.pShaderBytecode)
         std::copy_n(ref_as.ThreadgroupSize, 3, object_threads);
-    } else if (FAILED(hr = InitializeShader(device_, pDesc->VS, &shader_vs, &ref_vs)))
-      return hr;
-    if (tessellation && (FAILED(hr = InitializeShader(device_, pDesc->HS, &shader_hs, &ref_hs)) ||
-                         FAILED(hr = InitializeShader(device_, pDesc->DS, &shader_ds, &ref_ds))))
-      return hr;
-    if (pDesc->GS.pShaderBytecode && FAILED(hr = InitializeShader(device_, pDesc->GS, &shader_gs, &ref_gs)))
-      return hr;
+    } else {
+      if (FAILED(hr = InitializeShader(device_, pDesc->VS, &shader_vs, &ref_vs, &stage_cbvs)))
+        return hr;
+      AppendReflectedCBVs(D3D12_SHADER_VISIBILITY_VERTEX, stage_cbvs);
+    }
+    if (tessellation) {
+      if (FAILED(hr = InitializeShader(device_, pDesc->HS, &shader_hs, &ref_hs, &stage_cbvs)))
+        return hr;
+      AppendReflectedCBVs(D3D12_SHADER_VISIBILITY_HULL, stage_cbvs);
+      if (FAILED(hr = InitializeShader(device_, pDesc->DS, &shader_ds, &ref_ds, &stage_cbvs)))
+        return hr;
+      AppendReflectedCBVs(D3D12_SHADER_VISIBILITY_DOMAIN, stage_cbvs);
+    }
+    if (pDesc->GS.pShaderBytecode) {
+      if (FAILED(hr = InitializeShader(device_, pDesc->GS, &shader_gs, &ref_gs, &stage_cbvs)))
+        return hr;
+      AppendReflectedCBVs(D3D12_SHADER_VISIBILITY_GEOMETRY, stage_cbvs);
+    }
     // points and lines take no depth bias (D3D11.3 15.10): those of the last stage that makes primitives. the topology
     // type's point, line and triangle are D3D_PRIMITIVE's
     uint32_t made = pDesc->GS.pShaderBytecode ? ref_gs.OutputPrimitive
@@ -1688,8 +1718,12 @@ public:
       so_data.next = &common;
     }
     // the alpha-to-coverage state and the cull distances read the pixel shader's reflection
-    if (pDesc->PS.pShaderBytecode && FAILED(hr = InitializeShader(device_, pDesc->PS, &shader_ps, &ref_ps)))
-      return hr;
+    if (pDesc->PS.pShaderBytecode) {
+      if (FAILED(hr = InitializeShader(device_, pDesc->PS, &shader_ps, &ref_ps, &stage_cbvs)))
+        return hr;
+      AppendReflectedCBVs(D3D12_SHADER_VISIBILITY_PIXEL, stage_cbvs);
+    }
+    FinalizeRootCbvReflection(static_cast<const MTLD3D12RootSignature *>(pDesc->pRootSignature));
     // a vertex shader's cull distances discard whole primitives (D3D11.3 15.4.2), which Metal can only by primitive:
     // the mesh stage passes the vertex shader's primitives on, less those, unless the pixel shader discards their
     // pixels (`culls`, below). it also rasterizes what stream output without a geometry shader streams out of the
