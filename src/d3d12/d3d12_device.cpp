@@ -118,7 +118,7 @@ const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba,
 
 HRESULT PopulateWMTTextureInfo(
     MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane = ~0u,
-    std::span<const DXGI_FORMAT> Castable = {}
+    std::span<const DXGI_FORMAT> Castable = {}, bool *DeferredFormatView = nullptr
 );
 
 template <typename T>
@@ -498,6 +498,9 @@ public:
     predicate = GetMTLDevice().newComputePipelineState(command_library.getLibrary().newFunction("predicate"), err);
     acceleration_structure_instances = GetMTLDevice().newComputePipelineState(
         command_library.getLibrary().newFunction("acceleration_structure_instances"), err
+    );
+    resize_upscale_depth = GetMTLDevice().newComputePipelineState(
+        command_library.getLibrary().newFunction("cs_resize_upscale_depth"), err
     );
     downscale_motion = GetMTLDevice().newComputePipelineState(
         command_library.getLibrary().newFunction("cs_downscale_dilated_mv"), err
@@ -3571,6 +3574,10 @@ CreateD3D12Device(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL MinimumFeatureLeve
     return device->QueryInterface(riid, ppDevice);
   if (FAILED(hr = device->Initialize()))
     return hr;
+  // the recorded pipelines are made on a built device only: a device asked only whether it supports a level is never
+  // built, and before Initialize its SIMD width is 0. the Rockstar Games Launcher's browser asks so, in the shader
+  // cache GTA V Enhanced records to, and the replay's first compute pipeline divided by that width (an x86 trap)
+  replay::Prebuild(device.ptr());
   std::erase_if(device_singletons, [&](auto &entry) {
     return entry.first.LowPart == desc.AdapterLuid.LowPart && entry.first.HighPart == desc.AdapterLuid.HighPart;
   });
