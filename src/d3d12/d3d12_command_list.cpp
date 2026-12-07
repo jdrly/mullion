@@ -414,23 +414,46 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
            });
   }
 
+  enum class OrderKind : uint8_t {
+    Other,
+    HoistBarrier,
+    LeadingTargetAcquire,
+    TrailingTargetRest,
+  };
+
   // work after this point waits for work before it: the open pass too, which barriers that do not end it (Order),
   // queries and stream output leave open, and whose later draws or dispatches may read what passes before it wrote.
   // `vertices`: work after it may read in a vertex stage what work before it wrote
-  // `hoist_barrier`: true only when the ordering point is a buffer transition for a hoisted upload
   void
-  OrderingPoint(bool vertices = true, bool hoist_barrier = false) {
+  OrderingPoint(bool vertices = true, OrderKind kind = OrderKind::Other) {
     order_serial_++;
     vertex_order_ |= vertices;
-    if (!hoist_barrier)
+    if (kind != OrderKind::LeadingTargetAcquire) {
+      leading_acquire_valid_ = false;
+      leading_target_acquire_count_ = 0;
+    }
+    if (kind == OrderKind::Other) {
       pass_has_other_order_ = true;
-    if (allocator_->encoder_current)
+      pass_trailing_target_rest_blocked_ = true;
+      pass_trailing_target_rest_count_ = 0;
+    }
+    if (allocator_->encoder_current && kind != OrderKind::HoistBarrier && kind != OrderKind::TrailingTargetRest) {
       allocator_->encoder_current->overlap = PassOverlap::Ordered;
+      if (allocator_->encoder_current->type == EncoderType::Render) {
+        auto *render = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+        render->ordered_only_by_target_acquire = false;
+        render->leading_target_acquire_count = 0;
+      }
+    }
   }
 
   // the overlap of a pass a draw or dispatch just began, after the passes before it are in the list
   void
   Overlap(EncoderData *pass, std::span<const OverlapTarget> targets) {
+    if (pass->type != EncoderType::Render) {
+      leading_acquire_valid_ = false;
+      leading_target_acquire_count_ = 0;
+    }
     // a list's first pass with nothing before it follows the last pass of the list before, whose targets it may share
     // ("the second command list (D) may begin executing work before all work from the first (C) has finished",
     // ID3D12CommandQueue::ExecuteCommandLists): Close orders it where that pass does not end its list
@@ -517,10 +540,6 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     return hoists;
   }
 
-  struct BufferRange {
-    uint64_t begin;
-    uint64_t end;
-  };
   struct PassBarrierState {
     uint32_t seen_before = 0;
     bool saw_common = false;
@@ -531,7 +550,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   static constexpr uint32_t kMaxPassTableDescriptors = 4096;
   // sorted, non-overlapping GPU VA ranges touched by earlier draws or hoisted copies in the open render pass
   // (fail closed if capped/opaque)
-  std::vector<BufferRange> pass_buffer_ranges_;
+  std::vector<BufferVaRange> pass_buffer_ranges_;
   std::unordered_map<ID3D12Resource *, PassBarrierState> pass_barriers_;
   std::vector<DeferredHoistTableSlice> pass_table_slices_;
   bool pass_used_cbv_table_ = false;
@@ -552,6 +571,15 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   BlitEncoderData *deferred_hoist_tail_blit_ = nullptr;
   bool deferred_hoist_sealed_ = false;
   std::vector<DeferredHoistCheck> deferred_hoist_checks_;
+  std::vector<DeferredHoistDstRange> deferred_hoist_dst_ranges_;
+  // pure legacy RTV/DSV acquire transitions recorded before the list's first pass
+  std::array<RenderTargetBarrier, RenderEncoderData::kMaxTargetBarriers> leading_target_acquires_{};
+  uint8_t leading_target_acquire_count_ = 0;
+  bool leading_acquire_valid_ = true;
+  // pure legacy RTV/DSV rest-state transitions recorded after the open/trailing render pass
+  std::array<RenderTargetBarrier, RenderEncoderData::kMaxTargetBarriers> pass_trailing_target_rest_{};
+  uint8_t pass_trailing_target_rest_count_ = 0;
+  bool pass_trailing_target_rest_blocked_ = false;
   bool used_enhanced_barriers_ = false;
   uint64_t pass_last_ib_va_ = 0;
   uint32_t pass_last_ib_size_ = 0;
@@ -561,15 +589,144 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     return a > UINT64_MAX - b ? UINT64_MAX : a + b;
   }
 
+  static bool
+  NormalizeTargetBarrierTexture(
+      ID3D12Resource *pResource, UINT subresource, obj_handle_t &out_tex, uint32_t &out_subresource
+  ) {
+    if (!pResource)
+      return false;
+    auto *res = static_cast<MTLD3D12Resource *>(pResource);
+    if (!res->texture || !res->texture->current())
+      return false;
+    Texture *tex = res->texture.ptr();
+    if (tex->cast_owner || tex->planes || tex->cast_twin || !tex->blocks.empty() || !tex->twins.empty() ||
+        tex->chroma || tex->needs_zero.load(std::memory_order_acquire))
+      return false;
+    obj_handle_t handle = tex->current()->texture().handle;
+    if (!handle)
+      return false;
+    const auto planar = DepthStencilPlanarFlags(tex->pixelFormat());
+    const bool multi_plane = planar == (D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL);
+    if (subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && SingleSubresource(tex) && !multi_plane)
+      subresource = 0;
+    out_tex = handle;
+    out_subresource = subresource;
+    return true;
+  }
+
+  static bool
+  SubresourceMatchesTargetDesc(
+      const MTL_RENDER_TARGET_DESC &desc, uint32_t subresource, bool is_dsv, uint8_t dsv_planar_flags
+  ) {
+    Texture *tex = desc.Texture;
+    if (!tex || tex->cast_owner || !tex->current())
+      return false;
+    if (subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+      return true;
+    const auto planar = DepthStencilPlanarFlags(tex->pixelFormat());
+    const bool multi_plane = planar == (D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL);
+    if (SingleSubresource(tex) && !multi_plane)
+      return subresource == 0;
+    const uint32_t mip_levels = tex->miplevelCount();
+    const uint32_t array_size = tex->textureType() == WMTTextureType3D ? 1u : tex->arrayLength();
+    if (!mip_levels || !array_size || desc.View.mip_end <= desc.View.mip_start)
+      return false;
+    const uint64_t per_plane = uint64_t(mip_levels) * array_size;
+    const uint32_t plane = uint32_t(subresource / per_plane);
+    if (plane >= (multi_plane ? 2u : 1u))
+      return false;
+    const uint32_t mip = subresource % mip_levels;
+    const uint32_t slice = (subresource / mip_levels) % array_size;
+    if (mip < desc.View.mip_start || mip >= desc.View.mip_end)
+      return false;
+    if (tex->textureType() != WMTTextureType3D) {
+      if (desc.View.array_end <= desc.View.array_start || slice < desc.View.array_start || slice >= desc.View.array_end)
+        return false;
+    }
+    if (is_dsv && multi_plane)
+      return plane == 0 ? (dsv_planar_flags & 1) != 0 : (dsv_planar_flags & 2) != 0;
+    return true;
+  }
+
+  bool
+  TargetBarrierMatchesOpenPass(const RenderEncoderData *render, const RenderTargetBarrier &tb) const {
+    if (!render || !tb.texture)
+      return false;
+    if (tb.is_dsv) {
+      if (!pass_dsv_.Texture || !render->dsv_planar_flags || render->dsv_readonly_flags ||
+          pass_dsv_.Texture->cast_owner || !pass_dsv_.Texture->current() ||
+          pass_dsv_.Texture->current()->texture().handle != tb.texture)
+        return false;
+      return SubresourceMatchesTargetDesc(pass_dsv_, tb.subresource, true, render->dsv_planar_flags);
+    }
+    for (unsigned i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
+      if (!(pass_rtv_mask_ & (1u << i)) || !pass_rtvs_[i].Texture || pass_rtvs_[i].Texture->cast_owner ||
+          !pass_rtvs_[i].Texture->current())
+        continue;
+      if (pass_rtvs_[i].Texture->current()->texture().handle == tb.texture &&
+          SubresourceMatchesTargetDesc(pass_rtvs_[i], tb.subresource, false, 0))
+        return true;
+    }
+    return false;
+  }
+
+  bool
+  AllTargetBarriersMatchOpenPass(
+      const RenderEncoderData *render,
+      const std::array<RenderTargetBarrier, RenderEncoderData::kMaxTargetBarriers> &list, uint8_t count
+  ) const {
+    for (uint8_t i = 0; i < count; i++)
+      if (!TargetBarrierMatchesOpenPass(render, list[i]))
+        return false;
+    return true;
+  }
+
+  static bool
+  HasTrackedTargetTexture(
+      const std::array<RenderTargetBarrier, RenderEncoderData::kMaxTargetBarriers> &list, uint8_t count,
+      ID3D12Resource *pResource
+  ) {
+    if (!count)
+      return false;
+    if (!pResource)
+      return true;
+    auto *res = static_cast<MTLD3D12Resource *>(pResource);
+    if (!res->texture || !res->texture->current())
+      return false;
+    const obj_handle_t handle = res->texture->current()->texture().handle;
+    for (uint8_t i = 0; i < count; i++)
+      if (list[i].texture == handle)
+        return true;
+    return false;
+  }
+
+  static bool
+  AppendUniqueTargetBarrier(
+      std::array<RenderTargetBarrier, RenderEncoderData::kMaxTargetBarriers> &list, uint8_t &count,
+      const RenderTargetBarrier &tb
+  ) {
+    for (uint8_t i = 0; i < count; i++)
+      if (list[i].texture == tb.texture && list[i].subresource == tb.subresource)
+        return false;
+    if (count >= RenderEncoderData::kMaxTargetBarriers)
+      return false;
+    list[count++] = tb;
+    return true;
+  }
+
   void
   CancelDeferredHoist() {
-    if (deferred_hoist_blit_)
+    if (deferred_hoist_blit_) {
       pass_has_other_order_ = true;
+      pass_trailing_target_rest_blocked_ = true;
+      pass_trailing_target_rest_count_ = 0;
+    }
     deferred_hoist_render_ = nullptr;
     deferred_hoist_blit_ = nullptr;
     deferred_hoist_tail_blit_ = nullptr;
     deferred_hoist_sealed_ = false;
     deferred_hoist_checks_.clear();
+    deferred_hoist_dst_ranges_.clear();
   }
 
   void
@@ -591,6 +748,17 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       }
     }
     deferred_hoist_checks_.push_back({usage, dst_va_begin, dst_va_end, required_absent});
+  }
+
+  void
+  AddDeferredHoistDstRange(const BufferViewUsageRef &usage, uint64_t dst_va_begin, uint64_t dst_va_end) {
+    for (auto &dst : deferred_hoist_dst_ranges_) {
+      if (dst.usage.table == usage.table && dst.usage.first_granule == usage.first_granule &&
+          dst.usage.granule_count == usage.granule_count && dst.dst_va_begin == dst_va_begin &&
+          dst.dst_va_end == dst_va_end)
+        return;
+    }
+    deferred_hoist_dst_ranges_.push_back({usage, dst_va_begin, dst_va_end});
   }
 
   void
@@ -616,6 +784,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     deferred_hoist_tail_blit_ = nullptr;
     deferred_hoist_sealed_ = false;
     deferred_hoist_checks_.clear();
+    deferred_hoist_dst_ranges_.clear();
+    pass_trailing_target_rest_count_ = 0;
+    pass_trailing_target_rest_blocked_ = false;
     pass_last_ib_va_ = 0;
     pass_last_ib_size_ = 0;
   }
@@ -626,7 +797,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       return;
     auto first = std::lower_bound(
         pass_buffer_ranges_.begin(), pass_buffer_ranges_.end(), begin,
-        [](const BufferRange &r, uint64_t val) { return r.end < val; }
+        [](const BufferVaRange &r, uint64_t val) { return r.end < val; }
     );
     if (first != pass_buffer_ranges_.end() && first->begin <= end) {
       first->begin = std::min(first->begin, begin);
@@ -673,11 +844,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   OverlapsPassBufferRange(uint64_t begin, uint64_t end) const {
     if (begin >= end)
       return false;
-    auto it = std::upper_bound(
-        pass_buffer_ranges_.begin(), pass_buffer_ranges_.end(), begin,
-        [](uint64_t val, const BufferRange &r) { return val < r.end; }
-    );
-    return it != pass_buffer_ranges_.end() && it->begin < end;
+    return BufferRangesOverlap(pass_buffer_ranges_, begin, end);
   }
 
   void
@@ -1295,6 +1462,7 @@ public:
     encoder_count = 0;
     pso_patches.reset();
     deferred_hoist.reset();
+    pass_read_summary.reset();
   }
 
   ~MTLD3D12GraphicsCommandListImpl() {}
@@ -1391,6 +1559,7 @@ public:
     ResetState(pInitialPipelineState);
     pso_patches.reset();
     deferred_hoist.reset();
+    pass_read_summary.reset();
     in_render_pass_ = false;
     bundle_.clear();
     clears_.clear();
@@ -1403,6 +1572,8 @@ public:
     hoisted_ = nullptr;
     hoisted_for_ = nullptr;
     used_enhanced_barriers_ = false;
+    leading_target_acquire_count_ = 0;
+    leading_acquire_valid_ = true;
     ResetPassUploadTracking();
     structure_run_ = {};
     // a bundle's initial state is its first call
@@ -1481,6 +1652,7 @@ public:
       if (SUCCEEDED(recording_error_))
         recording_error_ = E_FAIL;
     }
+    const bool had_markers = !markers_.empty();
     WriteMarkers();
     SumOcclusion();
     SumStatistics();
@@ -1501,36 +1673,85 @@ public:
              ? allocator_->encoder_last == deferred_hoist_blit_
              : deferred_hoist_blit_->next == deferred_hoist_tail_blit_);
     const bool valid_deferred = deferred_hoist_blit_ && deferred_hoist_render_ && !deferred_hoist_checks_.empty() &&
-                                !deferred_hoist_blit_->stamps && deferred_hoist_blit_->cmd_head.next.ptr != nullptr &&
+                                !deferred_hoist_dst_ranges_.empty() && !deferred_hoist_blit_->stamps &&
+                                deferred_hoist_blit_->cmd_head.next.ptr != nullptr &&
                                 (deferred_unsealed_ok || deferred_sealed_ok);
     const bool hoist_only_orders =
         !pass_has_other_order_ && pass_pending_copy_dest_.empty() && !pass_hoisted_buffers_.empty();
+    const bool plain_is_render =
+        plain_pass_ && plain_pass_->type == EncoderType::Render && plain_pass_ == targets_pass_;
+    const bool target_rest_only_orders =
+        plain_is_render && !plain_pass_->stamps && !pass_has_other_order_ && pass_pending_copy_dest_.empty() &&
+        !pass_trailing_target_rest_blocked_ && pass_trailing_target_rest_count_ > 0;
+    const bool summary_opaque =
+        !HoistsBufferUploads() || !plain_is_render || plain_pass_ == uav_draw_pass_ || used_enhanced_barriers_ ||
+        pass_opaque_buffer_reads_ || had_markers || predication_region_ != nullptr ||
+        allocator_->settle_after_ == plain_pass_;
+    auto make_read_summary = [&](const RenderEncoderData *render) {
+      auto summary = std::make_shared<RenderPassReadSummary>();
+      summary->render = render;
+      summary->buffer_ranges = std::move(pass_buffer_ranges_);
+      summary->table_slices = std::move(pass_table_slices_);
+      summary->used_cbv_table = pass_used_cbv_table_;
+      summary->used_srv_table = pass_used_srv_table_;
+      summary->cbv_table_opaque = pass_cbv_table_opaque_;
+      summary->srv_table_opaque = pass_srv_table_opaque_;
+      summary->opaque_buffer_reads = summary_opaque || render != plain_pass_;
+      return summary;
+    };
     if (valid_deferred) {
       const bool can_continue_if_hoisted =
           deferred_unsealed_ok && plain_pass_ == deferred_hoist_render_ &&
-          (order_serial_ == plain_serial_ || hoist_only_orders);
+          (order_serial_ == plain_serial_ || hoist_only_orders || target_rest_only_orders);
       allocator_->InvalidateCurrentPass();
       auto *end_null = allocator_->AllocatePass<EncoderData>();
       end_null->type = EncoderType::Null;
+      auto summary = make_read_summary(deferred_hoist_render_);
       auto candidate = std::make_shared<DeferredHoistCandidate>();
       candidate->render = deferred_hoist_render_;
       candidate->blit = deferred_hoist_blit_;
-      candidate->trailing_order_null = can_continue_if_hoisted ? end_null : nullptr;
+      if (can_continue_if_hoisted && target_rest_only_orders) {
+        deferred_hoist_render_->trailing_target_rest = pass_trailing_target_rest_;
+        deferred_hoist_render_->trailing_target_rest_count = pass_trailing_target_rest_count_;
+        deferred_hoist_render_->trailing_rest_null = end_null;
+        candidate->trailing_order_null = nullptr;
+      } else {
+        candidate->trailing_order_null = can_continue_if_hoisted ? end_null : nullptr;
+      }
       candidate->checks = std::move(deferred_hoist_checks_);
-      candidate->table_slices = std::move(pass_table_slices_);
-      candidate->cbv_table_opaque = pass_cbv_table_opaque_;
-      candidate->srv_table_opaque = pass_srv_table_opaque_;
+      candidate->dst_ranges = std::move(deferred_hoist_dst_ranges_);
+      candidate->pass_reads = summary;
       deferred_hoist = std::move(candidate);
+      if (can_continue_if_hoisted)
+        pass_read_summary = std::move(summary);
+    } else if (target_rest_only_orders && last == plain_pass_) {
+      allocator_->InvalidateCurrentPass();
+      auto *end_null = allocator_->AllocatePass<EncoderData>();
+      end_null->type = EncoderType::Null;
+      auto *render = static_cast<RenderEncoderData *>(const_cast<EncoderData *>(plain_pass_));
+      render->trailing_target_rest = pass_trailing_target_rest_;
+      render->trailing_target_rest_count = pass_trailing_target_rest_count_;
+      render->trailing_rest_null = end_null;
+      if (!summary_opaque)
+        pass_read_summary = make_read_summary(render);
     } else if (!plain_pass_ || last != plain_pass_ || (order_serial_ != plain_serial_ && !hoist_only_orders)) {
       allocator_->InvalidateCurrentPass();
       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Null;
+    } else if (plain_is_render && !summary_opaque) {
+      pass_read_summary = make_read_summary(static_cast<const RenderEncoderData *>(plain_pass_));
     }
     deferred_hoist_render_ = nullptr;
     deferred_hoist_blit_ = nullptr;
     deferred_hoist_tail_blit_ = nullptr;
     deferred_hoist_sealed_ = false;
     deferred_hoist_checks_.clear();
+    deferred_hoist_dst_ranges_.clear();
+    pass_buffer_ranges_.clear();
     pass_table_slices_.clear();
+    pass_trailing_target_rest_count_ = 0;
+    pass_trailing_target_rest_blocked_ = false;
+    leading_target_acquire_count_ = 0;
+    leading_acquire_valid_ = false;
     pass_pso_records_.clear();
     pass_blocked_dsv_textures_.clear();
     pass_dsv_promotable_ = false;
@@ -1544,6 +1765,7 @@ public:
       allocator_->Discard(entry);
       pso_patches.reset();
       deferred_hoist.reset();
+      pass_read_summary.reset();
     }
     return recording_error_;
   };
@@ -2309,6 +2531,15 @@ public:
         }
       }
       Overlap(render, pass_overlap_targets);
+      if (leading_acquire_valid_ && leading_target_acquire_count_ > 0 && !used_enhanced_barriers_ &&
+          allocator_->encoder_last == entry && render->overlap == PassOverlap::Ordered &&
+          AllTargetBarriersMatchOpenPass(render, leading_target_acquires_, leading_target_acquire_count_)) {
+        render->leading_target_acquire = leading_target_acquires_;
+        render->leading_target_acquire_count = leading_target_acquire_count_;
+        render->ordered_only_by_target_acquire = true;
+      }
+      leading_acquire_valid_ = false;
+      leading_target_acquire_count_ = 0;
 
       dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
       dirty_state_.set(DirtyState::Viewport, DirtyState::ScissorRect);
@@ -2325,9 +2556,17 @@ public:
         shading_rate_pass_ = allocator_->encoder_current;
       if (!active_queries_.empty())
         CountVisibility();
-    } else if (vertex_order_) {
-      // a draw whose vertices may read what the pass's own work since it began did not
-      allocator_->encoder_current->late = false;
+    } else {
+      if (!pass_pending_copy_dest_.empty()) {
+        allocator_->encoder_current->overlap = PassOverlap::Ordered;
+        auto *open_render = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+        open_render->ordered_only_by_target_acquire = false;
+        open_render->leading_target_acquire_count = 0;
+      }
+      if (vertex_order_) {
+        // a draw whose vertices may read what the pass's own work since it began did not
+        allocator_->encoder_current->late = false;
+      }
     }
     visibility_drawn_ = !active_queries_.empty();
 
@@ -3513,6 +3752,7 @@ public:
     deferred_hoist_tail_blit_ = nullptr;
     deferred_hoist_sealed_ = false;
     deferred_hoist_checks_.clear();
+    deferred_hoist_dst_ranges_.clear();
     return true;
   }
 
@@ -3715,6 +3955,11 @@ public:
     // ensure every stage of the render pass (including pre-raster vertex/object/mesh) waits for hoisted blits
     render->overlap = PassOverlap::Ordered;
     render->late = false;
+    if (render->type == EncoderType::Render) {
+      auto *r = static_cast<RenderEncoderData *>(render);
+      r->ordered_only_by_target_acquire = false;
+      r->leading_target_acquire_count = 0;
+    }
     hoisted.list = this;
     hoisted.render = render;
     allocator_->encoder_current = hoisted_;
@@ -3899,11 +4144,13 @@ public:
           } else if (decision == HoistDecision::Deferred || (in_deferred && decision == HoistDecision::Immediate)) {
             if (!in_deferred && !BeginDeferredHoistBlit(static_cast<RenderEncoderData *>(render)))
               return;
+            auto *dst_res = static_cast<MTLD3D12Resource *>(pDstBuffer);
+            const BufferViewUsageRef dst_usage_ref =
+                dst_res->buffer_view_usage ? dst_res->buffer_view_usage.Subrange(DstOffset, ByteCount)
+                                           : BufferViewUsageRef{};
+            AddDeferredHoistDstRange(dst_usage_ref, dst_va_begin, dst_va_end);
             if (required_absent) {
-              auto *dst_res = static_cast<MTLD3D12Resource *>(pDstBuffer);
-              AddDeferredHoistCheck(
-                  dst_res->buffer_view_usage.Subrange(DstOffset, ByteCount), dst_va_begin, dst_va_end, required_absent
-              );
+              AddDeferredHoistCheck(dst_usage_ref, dst_va_begin, dst_va_end, required_absent);
             }
             RecordPassBufferRange(dst_va_begin, dst_va_end);
             MarkPassBufferHoisted(pDstBuffer);
@@ -4837,41 +5084,179 @@ public:
              !(barrier.Transition.StateBefore & write_states) && !(barrier.Transition.StateAfter & write_states);
     };
     auto no_order = [&](const D3D12_RESOURCE_BARRIER &barrier) { return begins(barrier) || read_to_read(barrier); };
-    const bool in_render_or_deferred =
-        allocator_->encoder_current &&
-        ((allocator_->encoder_current == targets_pass_ && allocator_->encoder_current->type == EncoderType::Render) ||
-         (deferred_hoist_blit_ && !deferred_hoist_sealed_ && allocator_->encoder_current == deferred_hoist_blit_));
+    const bool before_first_pass = !plain_pass_ && allocator_->encoder_last == entry && !allocator_->encoder_current &&
+                                   !predication_region_ && !used_enhanced_barriers_;
+    const bool render_open =
+        allocator_->encoder_current && allocator_->encoder_current == plain_pass_ &&
+        allocator_->encoder_current == targets_pass_ && allocator_->encoder_current->type == EncoderType::Render;
+    const bool render_just_closed =
+        !allocator_->encoder_current && plain_pass_ && plain_pass_ == targets_pass_ &&
+        plain_pass_->type == EncoderType::Render && allocator_->encoder_last == plain_pass_;
+    const bool in_deferred_open =
+        deferred_hoist_blit_ && !deferred_hoist_sealed_ && deferred_hoist_render_ == plain_pass_ &&
+        plain_pass_ == targets_pass_ && allocator_->encoder_current == deferred_hoist_blit_ &&
+        allocator_->encoder_last == plain_pass_;
+    const bool in_deferred_closed =
+        deferred_hoist_blit_ && !deferred_hoist_sealed_ && deferred_hoist_render_ == plain_pass_ &&
+        plain_pass_ == targets_pass_ && !allocator_->encoder_current &&
+        allocator_->encoder_last == deferred_hoist_blit_ && plain_pass_->next == deferred_hoist_blit_;
+    const bool in_render_or_deferred = render_open || in_deferred_open;
+    const bool at_plain_pass_tail =
+        (render_open || render_just_closed || in_deferred_open || in_deferred_closed) && !predication_region_ &&
+        !used_enhanced_barriers_ && allocator_->settle_after_ != plain_pass_;
+    for (auto &barrier : std::span(barriers, Count)) {
+      if (!no_order(barrier))
+        continue;
+      ID3D12Resource *res =
+          barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? barrier.Transition.pResource : nullptr;
+      if (leading_target_acquire_count_ > 0 &&
+          HasTrackedTargetTexture(leading_target_acquires_, leading_target_acquire_count_, res)) {
+        leading_acquire_valid_ = false;
+        leading_target_acquire_count_ = 0;
+      }
+      if (pass_trailing_target_rest_count_ > 0 &&
+          HasTrackedTargetTexture(pass_trailing_target_rest_, pass_trailing_target_rest_count_, res)) {
+        pass_trailing_target_rest_blocked_ = true;
+        pass_trailing_target_rest_count_ = 0;
+        pass_has_other_order_ = true;
+      }
+    }
+    bool close_after_target_rest = false;
     if (!std::ranges::all_of(std::span(barriers, Count), no_order)) {
-      bool all_hoist_barriers = in_render_or_deferred && HoistsBufferUploads();
-      if (all_hoist_barriers) {
+      OrderKind order_kind = OrderKind::Other;
+      if (before_first_pass && leading_acquire_valid_) {
+        auto next_acquires = leading_target_acquires_;
+        uint8_t next_count = leading_target_acquire_count_;
+        bool all_acquires = true;
+        for (auto &barrier : std::span(barriers, Count)) {
+          if (no_order(barrier))
+            continue;
+          obj_handle_t tex_handle = 0;
+          uint32_t norm_sub = 0;
+          if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+              (barrier.Flags & (D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY | D3D12_RESOURCE_BARRIER_FLAG_END_ONLY)) ||
+              !NormalizeTargetBarrierTexture(barrier.Transition.pResource, barrier.Transition.Subresource, tex_handle,
+                                             norm_sub)) {
+            all_acquires = false;
+            break;
+          }
+          const bool to_rtv = barrier.Transition.StateAfter == D3D12_RESOURCE_STATE_RENDER_TARGET &&
+                              barrier.Transition.StateBefore != D3D12_RESOURCE_STATE_RENDER_TARGET;
+          const bool to_dsv = barrier.Transition.StateAfter == D3D12_RESOURCE_STATE_DEPTH_WRITE &&
+                              barrier.Transition.StateBefore != D3D12_RESOURCE_STATE_DEPTH_WRITE;
+          if ((!to_rtv && !to_dsv) ||
+              !AppendUniqueTargetBarrier(next_acquires, next_count,
+                                         {tex_handle, norm_sub, uint32_t(barrier.Transition.StateBefore), to_dsv})) {
+            all_acquires = false;
+            break;
+          }
+        }
+        if (all_acquires) {
+          for (auto &barrier : std::span(barriers, Count)) {
+            if (!no_order(barrier))
+              continue;
+            ID3D12Resource *res =
+                barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? barrier.Transition.pResource : nullptr;
+            if (HasTrackedTargetTexture(next_acquires, next_count, res)) {
+              all_acquires = false;
+              break;
+            }
+          }
+        }
+        if (all_acquires) {
+          leading_target_acquires_ = next_acquires;
+          leading_target_acquire_count_ = next_count;
+          order_kind = OrderKind::LeadingTargetAcquire;
+        }
+      } else if (at_plain_pass_tail) {
+        auto *plain_render = static_cast<const RenderEncoderData *>(plain_pass_);
+        auto next_rest = pass_trailing_target_rest_;
+        uint8_t next_rest_count = pass_trailing_target_rest_count_;
+        bool all_classified = true;
+        bool any_hoist_enter = false;
+        bool any_target_rest = false;
         for (auto &barrier : std::span(barriers, Count)) {
           if (no_order(barrier))
             continue;
           if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
               (barrier.Flags & (D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY | D3D12_RESOURCE_BARRIER_FLAG_END_ONLY)) ||
-              !barrier.Transition.pResource ||
-              !static_cast<MTLD3D12Resource *>(barrier.Transition.pResource)->buffer ||
-              (barrier.Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES &&
-               barrier.Transition.Subresource != 0)) {
-            all_hoist_barriers = false;
+              !barrier.Transition.pResource) {
+            all_classified = false;
             break;
           }
-          bool enters_copy_dest = !(barrier.Transition.StateBefore & write_states) &&
-                                  barrier.Transition.StateAfter == D3D12_RESOURCE_STATE_COPY_DEST;
-          bool leaves_copy_dest = barrier.Transition.StateBefore == D3D12_RESOURCE_STATE_COPY_DEST &&
-                                  !(barrier.Transition.StateAfter & write_states) &&
-                                  pass_hoisted_buffers_.count(barrier.Transition.pResource) &&
-                                  !pass_pending_copy_dest_.count(barrier.Transition.pResource);
-          if (!enters_copy_dest && !leaves_copy_dest) {
-            all_hoist_barriers = false;
+          auto *res = static_cast<MTLD3D12Resource *>(barrier.Transition.pResource);
+          if (res->buffer) {
+            if (!HoistsBufferUploads() ||
+                (barrier.Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES &&
+                 barrier.Transition.Subresource != 0)) {
+              all_classified = false;
+              break;
+            }
+            const bool enters_copy_dest = in_render_or_deferred && pass_trailing_target_rest_count_ == 0 &&
+                                          !(barrier.Transition.StateBefore & write_states) &&
+                                          barrier.Transition.StateAfter == D3D12_RESOURCE_STATE_COPY_DEST;
+            const bool leaves_copy_dest = (in_render_or_deferred || in_deferred_closed || render_just_closed) &&
+                                          barrier.Transition.StateBefore == D3D12_RESOURCE_STATE_COPY_DEST &&
+                                          !(barrier.Transition.StateAfter & write_states) &&
+                                          pass_hoisted_buffers_.count(barrier.Transition.pResource) &&
+                                          !pass_pending_copy_dest_.count(barrier.Transition.pResource);
+            if (enters_copy_dest) {
+              any_hoist_enter = true;
+            } else if (!leaves_copy_dest) {
+              all_classified = false;
+              break;
+            }
+            continue;
+          }
+          obj_handle_t tex_handle = 0;
+          uint32_t norm_sub = 0;
+          if (pass_trailing_target_rest_blocked_ ||
+              !NormalizeTargetBarrierTexture(barrier.Transition.pResource, barrier.Transition.Subresource, tex_handle,
+                                             norm_sub)) {
+            all_classified = false;
             break;
+          }
+          const bool from_rtv = barrier.Transition.StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET &&
+                                barrier.Transition.StateAfter != D3D12_RESOURCE_STATE_RENDER_TARGET;
+          const bool from_dsv = barrier.Transition.StateBefore == D3D12_RESOURCE_STATE_DEPTH_WRITE &&
+                                barrier.Transition.StateAfter != D3D12_RESOURCE_STATE_DEPTH_WRITE;
+          const RenderTargetBarrier tb{tex_handle, norm_sub, uint32_t(barrier.Transition.StateAfter), from_dsv};
+          if ((!from_rtv && !from_dsv) || !TargetBarrierMatchesOpenPass(plain_render, tb) ||
+              !AppendUniqueTargetBarrier(next_rest, next_rest_count, tb)) {
+            all_classified = false;
+            break;
+          }
+          any_target_rest = true;
+        }
+        if (all_classified && any_hoist_enter && any_target_rest)
+          all_classified = false;
+        if (all_classified && any_target_rest) {
+          for (auto &barrier : std::span(barriers, Count)) {
+            if (!no_order(barrier))
+              continue;
+            ID3D12Resource *res =
+                barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? barrier.Transition.pResource : nullptr;
+            if (HasTrackedTargetTexture(next_rest, next_rest_count, res)) {
+              all_classified = false;
+              break;
+            }
           }
         }
-      }
-      if (all_hoist_barriers) {
-        for (auto &barrier : std::span(barriers, Count)) {
-          if (!no_order(barrier) && barrier.Transition.StateAfter == D3D12_RESOURCE_STATE_COPY_DEST)
-            pass_pending_copy_dest_.insert(barrier.Transition.pResource);
+        if (all_classified) {
+          if (any_hoist_enter) {
+            for (auto &barrier : std::span(barriers, Count)) {
+              if (!no_order(barrier) && barrier.Transition.StateAfter == D3D12_RESOURCE_STATE_COPY_DEST)
+                pass_pending_copy_dest_.insert(barrier.Transition.pResource);
+            }
+          }
+          if (any_target_rest) {
+            pass_trailing_target_rest_ = next_rest;
+            pass_trailing_target_rest_count_ = next_rest_count;
+            order_kind = OrderKind::TrailingTargetRest;
+            close_after_target_rest = true;
+          } else {
+            order_kind = OrderKind::HoistBarrier;
+          }
         }
       }
       OrderingPoint(std::ranges::any_of(std::span(barriers, Count), [&](auto &barrier) {
@@ -4879,7 +5264,7 @@ public:
                       return !no_order(barrier) &&
                              (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !after || (after & ~pixels));
                     }),
-                    all_hoist_barriers);
+                    order_kind);
     }
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, draw_writes = uav | D3D12_RESOURCE_STATE_RENDER_TARGET |
                        D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT;
@@ -4979,6 +5364,9 @@ public:
       ordered = Order(other || ((states.StateBefore & draw_writes) && PassWrote(states.pResource)),
                       other || ((states.StateBefore | states.StateAfter) & uav));
     }
+    if (close_after_target_rest &&
+        (allocator_->encoder_current == plain_pass_ || allocator_->encoder_current == deferred_hoist_blit_))
+      allocator_->InvalidateCurrentPass();
   };
 
   void STDMETHODCALLTYPE
@@ -7961,6 +8349,10 @@ public:
   OrderEnhancedBarriers(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
     WriteMarkers();
     used_enhanced_barriers_ = true;
+    leading_acquire_valid_ = false;
+    leading_target_acquire_count_ = 0;
+    pass_trailing_target_rest_blocked_ = true;
+    pass_trailing_target_rest_count_ = 0;
     CancelDeferredHoist();
     if (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Render) {
       pass_opaque_buffer_reads_ = true;

@@ -596,15 +596,49 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     RenderEncoderData *render = nullptr;
     BlitEncoderData *blit = nullptr;
     EncoderData *trailing_order_null = nullptr;
+    // earliest list index in this ExecuteCommandLists submission whose trailing render pass (and any later list's
+    // up to this list) was synchronously verified hazard-free ahead of `blit`
+    uint32_t cross_list_safe_from = UINT32_MAX;
   };
+
+  // true when Pass A's trailing target rest-state transitions match Pass B's leading target acquire transitions
+  // symmetrically, allowing Pass B to continue Pass A's render encoder despite those round-trip barriers
+  static bool
+  TargetBarriersMatch(
+      const std::array<RenderTargetBarrier, RenderEncoderData::kMaxTargetBarriers> &rest, uint8_t rest_count,
+      const RenderEncoderData *b
+  ) {
+    if (rest_count == 0)
+      return b->overlap != PassOverlap::Ordered && b->leading_target_acquire_count == 0;
+    if (b->overlap != PassOverlap::Ordered || !b->ordered_only_by_target_acquire ||
+        b->leading_target_acquire_count != rest_count)
+      return false;
+    for (uint8_t i = 0; i < rest_count; i++) {
+      const auto &r = rest[i];
+      bool found = false;
+      for (uint8_t j = 0; j < b->leading_target_acquire_count; j++) {
+        const auto &a = b->leading_target_acquire[j];
+        if (a.texture == r.texture && a.subresource == r.subresource && a.state == r.state && a.is_dsv == r.is_dsv) {
+          found = true;
+          break;
+        }
+      }
+      if (!found)
+        return false;
+    }
+    return true;
+  }
 
   // a list's first and last passes that encode, each null where a Null pass that orders or has timestamps is between
   // it and the list's end (MTLD3D12GraphicsCommandList's StartRecord and Close)
   static std::pair<EncoderData *, EncoderData *>
-  Ends(EncoderData *list, const ApprovedHoist &hoist = {}) {
+  Ends(EncoderData *list, const ApprovedHoist &hoist = {}, bool hoist_deferred_to_chain = false) {
     EncoderData *first = nullptr, *last = nullptr;
     bool open = true;
     auto visit = [&](EncoderData *pass) {
+      if (pass->type == EncoderType::Null && !pass->stamps && last && last->type == EncoderType::Render &&
+          static_cast<const RenderEncoderData *>(last)->trailing_rest_null == pass)
+        return;
       bool orders = pass->type == EncoderType::Null && (pass->overlap == PassOverlap::Ordered || pass->stamps);
       if (pass->type != EncoderType::Null && !first && open)
         first = pass;
@@ -618,7 +652,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       if (pass == hoist.blit || pass == hoist.trailing_order_null)
         continue;
       if (pass == hoist.render) {
-        visit(hoist.blit);
+        if (hoist.blit && !hoist_deferred_to_chain)
+          visit(hoist.blit);
         visit(hoist.render);
       } else {
         visit(pass);
@@ -665,6 +700,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     uint8_t dsv_readonly_flags = 0;
     bool rasterless = false;
     std::array<WMTSamplePosition, std::size(WMTRenderPassInfo{}.sample_positions)> sample_positions{};
+    std::array<RenderTargetBarrier, RenderEncoderData::kMaxTargetBarriers> trailing_target_rest{};
+    uint8_t trailing_target_rest_count = 0;
   };
 
   static void
@@ -714,6 +751,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     desc.dsv_readonly_flags = r->dsv_readonly_flags;
     desc.rasterless = r->rasterless;
     desc.sample_positions = r->sample_positions;
+    desc.trailing_target_rest = r->trailing_target_rest;
+    desc.trailing_target_rest_count = r->trailing_target_rest_count;
     return desc;
   }
 
@@ -730,12 +769,14 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   bool
   CanContinueBatchPass(const EncoderData *b, obj_handle_t sparse_mappings) const {
     if (!batch_open_pass_.encoder.handle || batch_open_sparse_mappings_ != sparse_mappings ||
-        !b || b->type != EncoderType::Render || b->overlap == PassOverlap::Ordered || b->stamps)
+        !b || b->type != EncoderType::Render || b->stamps)
       return false;
     if (!CanChainOnBatchPass(b))
       return false;
     auto *y = static_cast<const RenderEncoderData *>(b);
     const auto &x = batch_open_desc_;
+    if (!TargetBarriersMatch(x.trailing_target_rest, x.trailing_target_rest_count, y))
+      return false;
     auto same = [](const BatchPassDesc::Attachment &p, const auto &q) {
       return p.texture == q.attachment.texture().handle &&
              (!p.texture || (p.level == q.level && p.slice == q.slice && p.depth_plane == q.depth_plane &&
@@ -772,10 +813,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // goes on in (EncodePass's `joined`): as no ordering point is between the two, what they read was there then too
   static bool
   Continues(const EncoderData *a, const EncoderData *b, uint32_t scissors, uint32_t viewports) {
-    if (!a || !b || a->type != EncoderType::Render || b->type != EncoderType::Render ||
-        b->overlap == PassOverlap::Ordered || a->stamps || b->stamps)
+    if (!a || !b || a->type != EncoderType::Render || b->type != EncoderType::Render || a->stamps || b->stamps)
       return false;
     auto x = static_cast<const RenderEncoderData *>(a), y = static_cast<const RenderEncoderData *>(b);
+    if (!TargetBarriersMatch(x->trailing_target_rest, x->trailing_target_rest_count, y))
+      return false;
     auto same = [](auto &p, auto &q) {
       return p.attachment.texture().handle == q.attachment.texture().handle &&
              (!p.attachment || (p.level == q.level && p.slice == q.slice && p.depth_plane == q.depth_plane &&
@@ -1997,6 +2039,36 @@ public:
     });
   };
 
+  // synchronously verifies whether a later list's deferred-hoist copy destinations are hazard-free ahead of an earlier
+  // list's render pass (direct VB/IB/root CBV/SRV/hoisted ranges + live CBV/SRV descriptor-table overlap)
+  static bool
+  IsHoistSafeBeforePass(std::span<const DeferredHoistDstRange> dst_ranges, const RenderPassReadSummary &reads) {
+    if (reads.opaque_buffer_reads || dst_ranges.empty())
+      return false;
+    std::vector<DeferredHoistExactCheck> exact_checks;
+    for (const auto &dst : dst_ranges) {
+      if (dst.dst_va_begin >= dst.dst_va_end)
+        return false;
+      if (BufferRangesOverlap(reads.buffer_ranges, dst.dst_va_begin, dst.dst_va_end))
+        return false;
+      if (!reads.used_cbv_table && !reads.used_srv_table)
+        continue;
+      if (!dst.usage)
+        return false;
+      const uint8_t live_usage = dst.usage.Load(std::memory_order_acquire);
+      const bool need_cbv = reads.used_cbv_table && ((live_usage & MTLD3D12Resource::kEverHadCBV) != 0);
+      const bool need_srv = reads.used_srv_table && ((live_usage & MTLD3D12Resource::kEverHadSRV) != 0);
+      if (!need_cbv && !need_srv)
+        continue;
+      if ((need_cbv && reads.cbv_table_opaque) || (need_srv && reads.srv_table_opaque) || !dst.usage.IsLinearVA())
+        return false;
+      exact_checks.push_back({dst.dst_va_begin, dst.dst_va_end, need_cbv, need_srv});
+    }
+    if (!exact_checks.empty() && TableSlicesOverlapChecks(reads.table_slices, exact_checks))
+      return false;
+    return true;
+  }
+
   void STDMETHODCALLTYPE
   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
     device_->AgeTexturePool();
@@ -2009,11 +2081,13 @@ public:
     // capture live emulation bits synchronously at ExecuteCommandLists: any descriptor referenced by these lists
     // (including version 1.0, DESCRIPTORS_VOLATILE, and directly indexed heaps) must already have been written
     const unsigned live = device_->sampler_emulations.load(std::memory_order_acquire);
+    const bool imported_aliases = device_->ImportedAliases();
     // what the lists recorded, which is theirs no longer: the application may record them again at once
     std::vector<EncoderData *> recorded(Count);
     std::vector<Com<MTLD3D12CommandAllocator>> allocators(Count);
     std::vector<std::shared_ptr<PsoPatchList>> patches;
     std::vector<ApprovedHoist> hoists;
+    bool any_hoist = false;
     for (UINT i = 0; i < Count; i++) {
       auto list = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
       recorded[i] = list->entry;
@@ -2021,7 +2095,8 @@ public:
         allocators[i]->pending++;
       if (list->pso_patches && (list->pso_patches->left_out.load(std::memory_order_acquire) & live))
         patches.push_back(list->pso_patches);
-      if (const auto &cand = list->deferred_hoist; cand && cand->render && cand->blit) {
+      if (const auto &cand = list->deferred_hoist;
+          !imported_aliases && cand && cand->render && cand->blit && cand->pass_reads) {
         bool ok = true;
         std::vector<DeferredHoistExactCheck> exact_checks;
         for (const auto &check : cand->checks) {
@@ -2031,20 +2106,68 @@ public:
             continue;
           const bool need_cbv = (conflict & MTLD3D12Resource::kEverHadCBV) != 0;
           const bool need_srv = (conflict & MTLD3D12Resource::kEverHadSRV) != 0;
-          if ((need_cbv && cand->cbv_table_opaque) || (need_srv && cand->srv_table_opaque) ||
+          if ((need_cbv && cand->pass_reads->cbv_table_opaque) || (need_srv && cand->pass_reads->srv_table_opaque) ||
               !check.usage.IsLinearVA() || check.dst_va_begin >= check.dst_va_end) {
             ok = false;
             break;
           }
           exact_checks.push_back({check.dst_va_begin, check.dst_va_end, need_cbv, need_srv});
         }
-        if (ok && !exact_checks.empty() && TableSlicesOverlapChecks(cand->table_slices, exact_checks))
+        if (ok && !exact_checks.empty() && TableSlicesOverlapChecks(cand->pass_reads->table_slices, exact_checks))
           ok = false;
         if (ok) {
           if (hoists.empty())
             hoists.resize(Count);
-          hoists[i] = {cand->render, cand->blit, cand->trailing_order_null};
+          hoists[i] = {cand->render, cand->blit, cand->trailing_order_null, i};
+          any_hoist = true;
         }
+      }
+    }
+    // synchronously verify multi-list hoist chains before returning so descriptor heaps are read at ExecuteCommandLists
+    if (any_hoist && Count > 1 && !imported_aliases) {
+      std::vector<const RenderEncoderData *> chain_renders(Count, nullptr);
+      uint32_t chain_start = 0;
+      auto e0 = Ends(recorded[0], hoists[0], false);
+      EncoderData *prev_last = e0.second;
+      if (prev_last && prev_last->type == EncoderType::Render)
+        chain_renders[0] = static_cast<const RenderEncoderData *>(prev_last);
+      for (UINT m = 1; m < Count; m++) {
+        const bool has_hoist = hoists[m].blit != nullptr;
+        auto em = Ends(recorded[m], hoists[m], has_hoist);
+        if (em.second && em.second->type == EncoderType::Render)
+          chain_renders[m] = static_cast<const RenderEncoderData *>(em.second);
+        const bool can_link =
+            prev_last && em.first && (!has_hoist || em.first == hoists[m].render) &&
+            Continues(prev_last, em.first, 0, 0);
+        if (!can_link) {
+          chain_start = m;
+          prev_last = em.second;
+          continue;
+        }
+        if (has_hoist) {
+          auto *list_m = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[m]);
+          const auto &cand_m = list_m->deferred_hoist;
+          uint32_t safe_from = m;
+          if (cand_m && !cand_m->dst_ranges.empty()) {
+            for (uint32_t j = m; j-- > chain_start;) {
+              auto *list_j = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[j]);
+              const auto &reads_j = list_j->pass_read_summary;
+              if (!reads_j || !chain_renders[j] || reads_j->render != chain_renders[j] ||
+                  !IsHoistSafeBeforePass(cand_m->dst_ranges, *reads_j))
+                break;
+              safe_from = j;
+            }
+          }
+          hoists[m].cross_list_safe_from = safe_from;
+          if (safe_from > chain_start) {
+            chain_start = m;
+            prev_last = em.second;
+            continue;
+          }
+        }
+        if (em.first != em.second)
+          chain_start = m;
+        prev_last = em.second;
       }
     }
     Trace("ExecuteCommandLists of ", Count);
@@ -2249,6 +2372,10 @@ public:
     // not where something of the queue's is between passes
     std::vector<std::pair<EncoderData *, EncoderData *>> ends(recorded.size());
     std::vector<char> joins(recorded.size());
+    // deferred-hoist blits collected onto the head of a merged render chain (`chain_blits[head]` runs ahead of
+    // `ends[head].second`, while each joined list `m > head` with `hoist_to_chain[m]` skips its own blit)
+    std::vector<char> hoist_to_chain(recorded.size());
+    std::vector<std::vector<BlitEncoderData *>> chain_blits;
     auto hoist_for = [&](size_t i) -> ApprovedHoist { return i < hoists.size() ? hoists[i] : ApprovedHoist{}; };
     for (uint32_t i = 0; i < recorded.size(); i++)
       ends[i] = Ends(recorded[i], hoist_for(i));
@@ -2261,16 +2388,34 @@ public:
     uint32_t scissors = batch_continued ? batch_open_pass_.scissors : 0;
     uint32_t viewports = batch_continued ? batch_open_pass_.viewports : 0;
     bool on_batch_pass = batch_continued;
+    uint32_t chain_head = 0;
     for (uint32_t i = 0; i < recorded.size(); i++) {
-      joins[i] = i && !isolate && !record_totals_ &&
-                 Continues(ends[i - 1].second, ends[i].first, scissors, viewports) &&
-                 (!on_batch_pass || CanChainOnBatchPass(ends[i].first));
+      const auto h = hoist_for(i);
+      if (i && !isolate && !record_totals_) {
+        if (Continues(ends[i - 1].second, ends[i].first, scissors, viewports) &&
+            (!on_batch_pass || CanChainOnBatchPass(ends[i].first))) {
+          joins[i] = true;
+        } else if (h.blit && !on_batch_pass && h.cross_list_safe_from <= chain_head) {
+          auto deferred_ends = Ends(recorded[i], h, true);
+          if (deferred_ends.first == h.render &&
+              Continues(ends[i - 1].second, deferred_ends.first, scissors, viewports)) {
+            joins[i] = true;
+            hoist_to_chain[i] = true;
+            ends[i] = deferred_ends;
+            if (chain_blits.empty())
+              chain_blits.resize(recorded.size());
+            chain_blits[chain_head].push_back(h.blit);
+          }
+        }
+      }
       if (i && (!joins[i] || ends[i].first != ends[i].second)) {
         scissors = viewports = 0;
         on_batch_pass = false;
+        chain_head = i;
       } else if (!i && (!batch_continued || ends[0].first != ends[0].second)) {
         scissors = viewports = 0;
         on_batch_pass = false;
+        chain_head = 0;
       }
       if (auto last = ends[i].second; last && last->type == EncoderType::Render)
         scissors += static_cast<RenderEncoderData *>(last)->scissors,
@@ -2291,7 +2436,8 @@ public:
     // a list's passes, and those of the list the queue records on. `kept` goes on in the next list's first
     auto encode = [&](auto &encode, EncoderData *current, MTLD3D12CommandAllocator *allocator,
                       const EncoderData *kept = nullptr, std::span<EncoderData *const> joined = {},
-                      ApprovedHoist hoist = {}) -> void {
+                      ApprovedHoist hoist = {}, const EncoderData *chain_blits_target = nullptr,
+                      std::span<BlitEncoderData *const> extra_blits = {}, bool skip_own_hoist_blit = false) -> void {
       auto records = record_totals_
                          ? static_cast<MTLD3D12CommandAllocatorImpl *>(allocator)->GPURecordsFor(current) : nullptr;
       // records commands on the queue's list, which is free once what it recorded before has run, as are that
@@ -2641,10 +2787,22 @@ public:
           current = current->next;
           continue;
         }
-        if (current == hoist.render) {
-          EncoderData *blit = hoist.blit;
-          if (!encode_one(blit, false))
-            return;
+        BlitEncoderData *own_blit =
+            (current == hoist.render && hoist.blit && !skip_own_hoist_blit) ? hoist.blit : nullptr;
+        const bool emit_extra = current == chain_blits_target && !extra_blits.empty();
+        if (own_blit || emit_extra) {
+          if (own_blit) {
+            EncoderData *blit = own_blit;
+            if (!encode_one(blit, false))
+              return;
+          }
+          if (emit_extra) {
+            for (BlitEncoderData *extra : extra_blits) {
+              EncoderData *blit = extra;
+              if (!encode_one(blit, false))
+                return;
+            }
+          }
           if (!encode_one(current, true))
             return;
         } else if (!encode_one(current, false)) {
@@ -2690,9 +2848,19 @@ public:
       passes.clear();
       kept.clear();
       force_ordered.clear();
+      size_t chain_start_j = i;
+      size_t chain_start_passes = 0;
+      uint64_t chain_start_commands = 0;
       for (; parallel && unresolved_.empty() && j < recorded.size(); j++) {
-        auto first = passes.size();
+        if (!joins[j]) {
+          chain_start_j = j;
+          chain_start_passes = passes.size();
+          chain_start_commands = commands;
+        }
         const auto hoist = hoist_for(j);
+        const std::span<BlitEncoderData *const> extra_blits =
+            j < chain_blits.size() ? std::span<BlitEncoderData *const>(chain_blits[j])
+                                   : std::span<BlitEncoderData *const>{};
         auto push_pass = [&](EncoderData *pass, bool ordered) {
           if (!Parallel(pass))
             return false;
@@ -2705,8 +2873,25 @@ public:
         for (auto pass = recorded[j]; pass; pass = pass->next) {
           if (pass == hoist.blit || pass == hoist.trailing_order_null)
             continue;
-          if (pass == hoist.render) {
-            if (!push_pass(hoist.blit, false) || !push_pass(hoist.render, true)) {
+          BlitEncoderData *own_blit =
+              (pass == hoist.render && hoist.blit && !hoist_to_chain[j]) ? hoist.blit : nullptr;
+          const bool emit_extra = pass == ends[j].second && !extra_blits.empty();
+          if (own_blit || emit_extra) {
+            if (own_blit && !push_pass(own_blit, false)) {
+              ok = false;
+              break;
+            }
+            if (emit_extra) {
+              for (BlitEncoderData *extra : extra_blits) {
+                if (!push_pass(extra, false)) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (!ok)
+                break;
+            }
+            if (!push_pass(pass, true)) {
               ok = false;
               break;
             }
@@ -2716,11 +2901,12 @@ public:
           }
         }
         if (!ok) {
-          for (auto k = first; k < passes.size(); k++)
-            commands -= passes[k].second;
-          passes.resize(first);
-          kept.resize(first);
-          force_ordered.resize(first);
+          // roll back the whole chain so pre-hoisted chain_blits are never split across parallel and serial runs
+          passes.resize(chain_start_passes);
+          kept.resize(chain_start_passes);
+          force_ordered.resize(chain_start_passes);
+          commands = chain_start_commands;
+          j = chain_start_j;
           break;
         }
       }
@@ -2750,14 +2936,21 @@ public:
       }
       // one thread encodes the lists of a run in order, and without encoding threads all of them. a list's last pass
       // goes on in the first of each list after it that joins, while that first is also its list's last
-      for (j = parallel ? std::max(j, i + 1) : recorded.size(); i < j; i++) {
+      j = parallel ? std::max(j, i + 1) : recorded.size();
+      while (j < recorded.size() && joins[j])
+        j++;
+      for (; i < j; i++) {
         chain.clear();
         for (auto k = i + 1; k < j && joins[k] && (k == i + 1 || ends[k - 1].first == ends[k - 1].second); k++)
           chain.push_back(ends[k].first);
         const EncoderData *kept_pass = !chain.empty()                                             ? ends[i].second
                                        : (i + 1 == recorded.size() && may_keep_batch_pass)        ? ends[i].second
                                                                                                   : nullptr;
-        encode(encode, recorded[i], keeps.allocators[i].ptr(), kept_pass, chain, hoist_for(i));
+        const std::span<BlitEncoderData *const> extra_blits =
+            i < chain_blits.size() ? std::span<BlitEncoderData *const>(chain_blits[i])
+                                   : std::span<BlitEncoderData *const>{};
+        encode(encode, recorded[i], keeps.allocators[i].ptr(), kept_pass, chain, hoist_for(i), ends[i].second,
+               extra_blits, hoist_to_chain[i] != 0);
       }
     }
     if (BatchSubmit() && scope.inflight && scope.inflight->cmdbuf && SUCCEEDED(device_->RemovedReason())) {
