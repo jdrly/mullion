@@ -1002,6 +1002,7 @@ public:
     ResetState(nullptr);
     entry = nullptr;
     encoder_count = 0;
+    pso_patches.reset();
   }
 
   ~MTLD3D12GraphicsCommandListImpl() {}
@@ -1082,6 +1083,7 @@ public:
       allocator_ = allocator;
 
     ResetState(pInitialPipelineState);
+    pso_patches.reset();
     in_render_pass_ = false;
     bundle_.clear();
     clears_.clear();
@@ -1190,8 +1192,10 @@ public:
       recording_error_ = hr;
     // a list whose recording failed is closed with nothing in it ("If an error was encountered during recording,
     // the error code is returned here", ID3D12GraphicsCommandList::Close)
-    if (FAILED(recording_error_))
+    if (FAILED(recording_error_)) {
       allocator_->Discard(entry);
+      pso_patches.reset();
+    }
     return recording_error_;
   };
 
@@ -1674,6 +1678,7 @@ public:
       auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
       cmd_setpso.type = WMTRenderCommandSetPSO;
       cmd_setpso.pso = pipeline;
+      RecordGraphicsPsoPatch(cmd_setpso, false);
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": graphics pipeline ", pso_graphics_->name);
       if (device_->NamesPasses())
@@ -2165,6 +2170,64 @@ public:
     }
   }
 
+  PsoPatchList &
+  EnsurePsoPatches() {
+    if (!pso_patches) {
+      pso_patches = std::make_shared<PsoPatchList>();
+      allocator_->pso_patches_.push_back(pso_patches);
+    }
+    return *pso_patches;
+  }
+
+  void
+  RecordGraphicsPsoPatch(wmtcmd_render_setpso &cmd, bool counting) {
+    if (!pso_graphics_ || !pso_graphics_->left_out)
+      return;
+    auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+    PsoPatchEntry entry{};
+    entry.pso = pso_graphics_.ptr();
+    entry.pso_slot = &cmd.pso;
+    entry.pass = pass;
+    entry.left_out = pso_graphics_->left_out;
+    entry.is_compute = false;
+    entry.graphics.topology = topology_;
+    entry.graphics.dsv_planar_flags = pass->dsv_planar_flags;
+    entry.graphics.counting = counting;
+    entry.graphics.statistics = !active_statistics_.empty();
+    entry.graphics.occluded = !active_queries_.empty();
+    entry.graphics.coarse = CoarseShading();
+    entry.graphics.dsv_format = dsv.Texture ? dsv.Texture->pixelFormat(dsv.View) : WMTPixelFormatInvalid;
+    uint8_t mask = 0;
+    for (unsigned i = 0; i < std::size(pass->colors); i++)
+      if (pass->colors[i].attachment) {
+        mask |= uint8_t(1u << i);
+        if (rtvs[i].Texture)
+          entry.graphics.color_formats[i] = rtvs[i].Texture->pixelFormat(rtvs[i].View);
+      }
+    entry.graphics.rtv_mask = mask;
+    auto &patches = EnsurePsoPatches();
+    patches.entries.push_back(std::move(entry));
+    patches.left_out.store(patches.left_out.load(std::memory_order_relaxed) | pso_graphics_->left_out,
+                           std::memory_order_relaxed);
+  }
+
+  void
+  RecordComputePsoPatch(wmtcmd_compute_setpso &cmd, uint64_t *at_once_slot = nullptr) {
+    if (!pso_compute_ || !pso_compute_->left_out)
+      return;
+    PsoPatchEntry entry{};
+    entry.pso = pso_compute_.ptr();
+    entry.pso_slot = &cmd.pso;
+    entry.at_once_slot = at_once_slot;
+    entry.pass = allocator_->encoder_current;
+    entry.left_out = pso_compute_->left_out;
+    entry.is_compute = true;
+    auto &patches = EnsurePsoPatches();
+    patches.entries.push_back(std::move(entry));
+    patches.left_out.store(patches.left_out.load(std::memory_order_relaxed) | pso_compute_->left_out,
+                           std::memory_order_relaxed);
+  }
+
   // MULLION_SPECIALIZE: the pipeline specialized on the root constants the draw has, once made, or the one the list
   // set (MTLD3D12PipelineState::Specialized). Not for an ExecuteIndirect that sets root arguments, whose constants
   // are the GPU's
@@ -2359,10 +2422,11 @@ public:
     EncodeBuffer(WMTRenderCommandSetObjectBuffer, TargetsOffset, SM50_BINDING_INDEX_STREAM_OUTPUT0);
     EncodeBuffer(WMTRenderCommandSetMeshBuffer, TargetsOffset, SM50_BINDING_INDEX_STREAM_OUTPUT0);
     EncodeBuffer(WMTRenderCommandSetVertexBuffer, single ? TargetsOffset : ScratchOffset, kCustomBufferArgumentIndex0);
-    auto set_pso = [&](WMT::RenderPipelineState pso) {
+    auto set_pso = [&](WMT::RenderPipelineState pso) -> wmtcmd_render_setpso & {
       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = pso;
+      return cmd;
     };
     auto barrier = [&](WMTRenderStages after, WMTRenderStages before) {
       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_memory_barrier>();
@@ -2379,7 +2443,7 @@ public:
       cmd.vertex_count = std::size(so_views_);
       cmd.instance_count = 1;
       barrier(WMTRenderStageVertex, WMTRenderStagePreRaster);
-      set_pso(Pipeline());
+      RecordGraphicsPsoPatch(set_pso(Pipeline()), false);
       draw();
       barrier(WMTRenderStagePreRaster, WMTRenderStages(WMTRenderStagePreRaster | WMTRenderStageFragment));
       return;
@@ -2387,11 +2451,11 @@ public:
     set_pso(device_->GetLib().ZeroWords());
     zero();
     barrier(WMTRenderStageVertex, WMTRenderStagePreRaster);
-    set_pso(Pipeline(true));
+    RecordGraphicsPsoPatch(set_pso(Pipeline(true)), true);
     draw();
     // without a geometry shader the object stage streams out
     barrier(WMTRenderStagePreRaster, WMTRenderStagePreRaster);
-    set_pso(Pipeline());
+    RecordGraphicsPsoPatch(set_pso(Pipeline()), false);
     draw();
     // the next draw may read what this one wrote, as vertices or filled sizes
     barrier(WMTRenderStagePreRaster, WMTRenderStages(WMTRenderStagePreRaster | WMTRenderStageFragment));
@@ -2585,7 +2649,7 @@ public:
   }
 
   bool
-  PreDispatch(bool SkipResourceBinding = false) {
+  PreDispatch(bool SkipResourceBinding = false, uint64_t *AtOnceSlot = nullptr) {
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
       Overlap(StartComputePass(), {});
 
@@ -2605,6 +2669,7 @@ public:
       cmd_setpso.type = WMTComputeCommandSetPSO;
       cmd_setpso.pso = pso_compute_->pso;
       cmd_setpso.threadgroup_size = pso_compute_->threadgroup_size;
+      RecordComputePsoPatch(cmd_setpso, AtOnceSlot);
       dirty_state_.clr(DirtyState::ComputePipelineState);
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": compute pipeline ", pso_compute_->name);
@@ -2661,7 +2726,7 @@ public:
     if (pso_compute_ && pso_compute_->groups_work_together) {
       PredicatedPasses predicated(this);
       auto parts = static_cast<ComputePartsEncoderData *>(StartComputePass(true));
-      if (!PreDispatch())
+      if (!PreDispatch(false, &parts->at_once))
         return;
       parts->at_once = pso_compute_->groups_at_once;
       parts->size = {X, Y, Z};
@@ -5289,8 +5354,11 @@ public:
           Isolate(0, 0, 0);
           return;
         }
+        wmtcmd_compute_setpso *indirect_setpso = nullptr;
         cmd = parts ? allocator_->EncodeComputeResolver(sig, MaxCommandCount)
-                    : allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount);
+                    : allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount, &indirect_setpso);
+        if (indirect_setpso)
+          RecordComputePsoPatch(*indirect_setpso);
         if (!active_statistics_.empty()) {
           // the resolver's threads write a command each
           size_t size = std::max<size_t>(MaxCommandCount, 1) * sizeof(uint64_t);
@@ -5325,7 +5393,7 @@ public:
         cmd->dispatches = allocator_->gpu_heap_buffer_address_ + at;
         for (UINT i = 0; i < MaxCommandCount; i++) {
           auto pass = static_cast<ComputePartsEncoderData *>(StartComputePass(true));
-          PreDispatch(sig->UpdateRootArguments);
+          PreDispatch(sig->UpdateRootArguments, &pass->at_once);
           if (sig->UpdateRootArguments) {
             const std::pair<uint64_t, uint8_t> bindings[] = {
                 {root_arguments + i * rootsig_compute_->UploadQwords * sizeof(uint64_t), SM50_BINDING_INDEX_ROOT_ARGUMENTS},

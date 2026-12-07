@@ -60,21 +60,21 @@ main(int argc, char **argv) {
   sampler.MaxLOD = D3D12_FLOAT32_MAX;
   sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-  // version 1.1 static SRV table (!LateSRVs)
+  // version 1.1 static SRV table
   D3D12_DESCRIPTOR_RANGE1 static_range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_FLAG_NONE};
   D3D12_ROOT_PARAMETER1 static_params[2] = {{D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
                                             {D3D12_ROOT_PARAMETER_TYPE_UAV}};
   static_params[0].DescriptorTable = {1, &static_range};
   auto rs_static = root_signature1(device.Get(), {2, static_params, 1, &sampler});
 
-  // version 1.0 SRV table (LateSRVs)
+  // version 1.0 SRV table (implicitly volatile)
   D3D12_DESCRIPTOR_RANGE v10_range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0};
   D3D12_ROOT_PARAMETER v10_params[2] = {{D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
                                         {D3D12_ROOT_PARAMETER_TYPE_UAV}};
   v10_params[0].DescriptorTable = {1, &v10_range};
   auto rs_v10 = root_signature(device.Get(), {2, v10_params, 1, &sampler});
 
-  // version 1.1 volatile SRV table (LateSRVs)
+  // version 1.1 volatile SRV table
   D3D12_DESCRIPTOR_RANGE1 volatile_range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0,
                                          D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE};
   D3D12_ROOT_PARAMETER1 volatile_params[2] = {{D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
@@ -82,7 +82,7 @@ main(int argc, char **argv) {
   volatile_params[0].DescriptorTable = {1, &volatile_range};
   auto rs_volatile = root_signature1(device.Get(), {2, volatile_params, 1, &sampler});
 
-  // directly indexed resource heap (LateSRVs, DXIL SM 6.6 only)
+  // directly indexed resource heap (DXIL SM 6.6 only)
   D3D12_ROOT_PARAMETER1 heap_param{D3D12_ROOT_PARAMETER_TYPE_UAV};
   ComPtr<ID3D12RootSignature> rs_heap;
   if (compiler.dxc)

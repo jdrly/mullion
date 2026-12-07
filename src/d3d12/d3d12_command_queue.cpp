@@ -38,6 +38,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <shared_mutex>
 #include <span>
 #include <type_traits>
 #include <sstream>
@@ -1444,19 +1445,23 @@ private:
             auto label = device_->PassName(pass.pass, false, pipeline);
             return label.empty() ? str::format(kind, ':', pipeline) : label;
           };
-          if (pass.type == EncoderType::Render)
-            runs = diag::PipelineRuns(static_cast<const RenderEncoderData *>(pass.pass)->cmd_head, name);
-          else if (pass.type == EncoderType::Compute)
-            runs = diag::PipelineRuns(static_cast<const ComputeEncoderData *>(pass.pass)->cmd_head, name);
-          else if (pass.type == EncoderType::ComputeParts) {
-            // one dispatch, which the queue cuts in parts: its pipeline, the fewest parts it takes and its groups
-            auto data = static_cast<const ComputePartsEncoderData *>(pass.pass);
-            auto size = data->indirect ? WMTSize{data->indirect->ThreadGroupCountX, data->indirect->ThreadGroupCountY,
-                                                 data->indirect->ThreadGroupCountZ}
-                                       : data->size;
-            uint64_t groups = size.width * size.height * size.depth;
-            runs = str::format(name(reinterpret_cast<const wmtcmd_compute_setpso *>(data->cmd_head.next.ptr)->pso), '*',
-                               (groups + data->at_once - 1) / data->at_once, '*', groups, "*0");
+          if (pass.type == EncoderType::Render || pass.type == EncoderType::Compute ||
+              pass.type == EncoderType::ComputeParts) {
+            std::shared_lock<mullion::shared_mutex> patch_lock(device_->pso_patch_lock);
+            if (pass.type == EncoderType::Render)
+              runs = diag::PipelineRuns(static_cast<const RenderEncoderData *>(pass.pass)->cmd_head, name);
+            else if (pass.type == EncoderType::Compute)
+              runs = diag::PipelineRuns(static_cast<const ComputeEncoderData *>(pass.pass)->cmd_head, name);
+            else {
+              // one dispatch, which the queue cuts in parts: its pipeline, the fewest parts it takes and its groups
+              auto data = static_cast<const ComputePartsEncoderData *>(pass.pass);
+              auto size = data->indirect ? WMTSize{data->indirect->ThreadGroupCountX, data->indirect->ThreadGroupCountY,
+                                                   data->indirect->ThreadGroupCountZ}
+                                         : data->size;
+              uint64_t groups = size.width * size.height * size.depth;
+              runs = str::format(name(reinterpret_cast<const wmtcmd_compute_setpso *>(data->cmd_head.next.ptr)->pso),
+                                 '*', (groups + data->at_once - 1) / data->at_once, '*', groups, "*0");
+            }
           }
           auto line = diag::Line("pass", profile_->id, internal_seq, pass.id, kind, pass.encoding, runs);
           line.pop_back();
@@ -1980,20 +1985,27 @@ public:
         device_->LoseDevice(DXGI_ERROR_INVALID_CALL);
         return;
       }
+    // capture live emulation bits synchronously at ExecuteCommandLists: any descriptor referenced by these lists
+    // (including version 1.0, DESCRIPTORS_VOLATILE, and directly indexed heaps) must already have been written
+    const unsigned live = device_->sampler_emulations.load(std::memory_order_acquire);
     // what the lists recorded, which is theirs no longer: the application may record them again at once
     std::vector<EncoderData *> recorded(Count);
     std::vector<Com<MTLD3D12CommandAllocator>> allocators(Count);
+    std::vector<std::shared_ptr<PsoPatchList>> patches;
     for (UINT i = 0; i < Count; i++) {
       auto list = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
       recorded[i] = list->entry;
       if ((allocators[i] = list->recorded_on))
         allocators[i]->pending++;
+      if (list->pso_patches && (list->pso_patches->left_out.load(std::memory_order_acquire) & live))
+        patches.push_back(list->pso_patches);
     }
     Trace("ExecuteCommandLists of ", Count);
     FLIGHT_HEAVY(Sync, "queue %p: ExecuteCommandLists of %llu", this, uint64_t(Count));
-    auto work = [this, recorded = std::move(recorded), allocators = std::move(allocators)]() mutable {
+    auto work = [this, recorded = std::move(recorded), allocators = std::move(allocators),
+                 patches = std::move(patches), live]() mutable {
       auto began = profile_ ? diag::Now() : 0;
-      Commit(recorded, std::move(allocators));
+      Commit(recorded, std::move(allocators), patches, live);
       if (profile_)
         diag::Write(diag::Line("span", "execute", recorded.size(), GetCurrentThreadId(), began, diag::Now() - began));
     };
@@ -2002,8 +2014,117 @@ public:
     Trace("ExecuteCommandLists returns");
   }
 
+  static WMT::RenderPipelineState
+  ResolveGraphicsPipeline(MTLD3D12GraphicsPipelineState *gpso, const PsoPatchEntry::GraphicsVariant &v) {
+    gpso->WaitPipeline();
+    bool strip = v.topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP ||
+                 v.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP ||
+                 v.topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ ||
+                 v.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
+    bool passes_adjacency = gpso->adjacency &&
+                            v.topology >= D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ &&
+                            v.topology <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
+    WMT::RenderPipelineState base;
+    if (v.counting && gpso->threads_per_patch)
+      base = gpso->tessellation_counting;
+    else if (passes_adjacency || gpso->patches)
+      base = gpso->TopologyPipeline(v.topology, v.counting);
+    else if (gpso->geometry_shader && (strip || v.counting))
+      base = gpso->GeometryPipeline(strip, v.counting);
+    else
+      base = gpso->pso;
+    return gpso->RenderTargets(
+        base, v.rtv_mask, v.dsv_planar_flags, v.statistics, v.occluded, v.coarse, v.dsv_format, v.color_formats
+    );
+  }
+
+  // cold path: resolves fuller Metal pipelines outside the lock, then patches recorded SetPSO slots under
+  // device_->pso_patch_lock so concurrent encoding on another queue or a profile walk cannot observe a torn swap
   void
-  Commit(const std::vector<EncoderData *> &recorded, std::vector<Com<MTLD3D12CommandAllocator>> &&allocators = {}) {
+  PatchCommandLists(const std::vector<std::shared_ptr<PsoPatchList>> &patches, unsigned live) {
+    struct Candidate {
+      size_t index;
+      Com<MTLD3D12PipelineState, false> pso;
+    };
+    struct Resolved {
+      size_t index;
+      Com<MTLD3D12PipelineState, false> pso;
+      obj_handle_t metal_pso = 0;
+      uint64_t groups_at_once = 0;
+    };
+    std::vector<Candidate> todo;
+    std::vector<Resolved> resolved;
+    for (const auto &patch_list : patches) {
+      if (!patch_list || !(patch_list->left_out.load(std::memory_order_acquire) & live))
+        continue;
+      todo.clear();
+      {
+        std::shared_lock<mullion::shared_mutex> lock(device_->pso_patch_lock);
+        if (!(patch_list->left_out.load(std::memory_order_acquire) & live))
+          continue;
+        for (size_t i = 0; i < patch_list->entries.size(); i++) {
+          auto &entry = patch_list->entries[i];
+          if (entry.left_out & live)
+            todo.push_back({i, entry.pso});
+        }
+      }
+      if (todo.empty())
+        continue;
+      resolved.clear();
+      resolved.reserve(todo.size());
+      for (auto &item : todo) {
+        auto &entry = patch_list->entries[item.index];
+        MTLD3D12PipelineState *cur = item.pso.ptr();
+        while (cur && (cur->left_out & (live | device_->sampler_emulations.load(std::memory_order_acquire))))
+          cur = static_cast<MTLD3D12PipelineState *>(cur->Fuller(device_));
+        if (!cur)
+          continue;
+        obj_handle_t metal = 0;
+        uint64_t groups_at_once = 0;
+        if (entry.is_compute) {
+          auto *cpso = static_cast<MTLD3D12ComputePipelineState *>(cur);
+          cpso->WaitPipeline();
+          metal = cpso->pso;
+          groups_at_once = cpso->groups_at_once;
+        } else {
+          auto *gpso = static_cast<MTLD3D12GraphicsPipelineState *>(cur);
+          if (!gpso->failed)
+            metal = ResolveGraphicsPipeline(gpso, entry.graphics);
+        }
+        if (!metal)
+          continue;
+        if (diag::profile && entry.pass)
+          device_->NamePass(entry.pass, cur->name, metal);
+        resolved.push_back({item.index, cur, metal, groups_at_once});
+      }
+      if (resolved.empty())
+        continue;
+      std::unique_lock<mullion::shared_mutex> lock(device_->pso_patch_lock);
+      for (auto &item : resolved) {
+        auto &entry = patch_list->entries[item.index];
+        if (!(entry.left_out & ~item.pso->left_out))
+          continue;
+        *entry.pso_slot = item.metal_pso;
+        if (entry.at_once_slot)
+          *entry.at_once_slot = item.groups_at_once;
+        patch_list->kept_pipelines.push_back(std::move(entry.pso));
+        entry.pso = std::move(item.pso);
+        entry.left_out = entry.pso->left_out;
+      }
+      unsigned remaining = 0;
+      for (const auto &entry : patch_list->entries)
+        remaining |= entry.left_out;
+      patch_list->left_out.store(remaining, std::memory_order_release);
+    }
+  }
+
+  void
+  Commit(
+      const std::vector<EncoderData *> &recorded, std::vector<Com<MTLD3D12CommandAllocator>> &&allocators = {},
+      const std::vector<std::shared_ptr<PsoPatchList>> &patches = {}, unsigned live = 0
+  ) {
+    if (!patches.empty())
+      PatchCommandLists(patches, live);
     // "calling ExecuteCommandLists twice in succession ... guarantees that the first workload (A) finishes before the
     // second workload (B)": the call's first pass waits for all before it
     order_next_ = true;
@@ -2597,7 +2718,10 @@ public:
       // a pass the next goes on in (`keep`, Continues) leaves its encoder open, which then ends with the next's draws
       // and updates the first pass's fence
       auto draw = [&](auto &encoder) {
-        encoder.encodeCommands(&data->cmd_head);
+        {
+          std::shared_lock<mullion::shared_mutex> patch_lock(device_->pso_patch_lock);
+          encoder.encodeCommands(&data->cmd_head);
+        }
         open.scissors += data->scissors, open.viewports += data->viewports;
         open.dirty_uav |= data->writes_uav;
         open.dirty_depth_bounds |= data->used_depth_bounds;
@@ -2815,7 +2939,10 @@ public:
         binding.index = kSparseBufferArgumentIndex;
         encoder.encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&binding));
       }
-      encoder.encodeCommands(&data->cmd_head);
+      {
+        std::shared_lock<mullion::shared_mutex> patch_lock(device_->pso_patch_lock);
+        encoder.encodeCommands(&data->cmd_head);
+      }
       end(encoder);
       break;
     }
@@ -2839,7 +2966,6 @@ public:
         binding.index = kSparseBufferArgumentIndex;
         encoder.encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&binding));
       }
-      encoder.encodeCommands(&data->cmd_head);
       auto parts = [&](auto &parts, std::array<uint64_t, 3> origin, std::array<uint64_t, 3> size) -> void {
         if (size[0] * size[1] * size[2] > data->at_once) {
           auto axis = std::max_element(size.begin(), size.end()) - size.begin();
@@ -2861,7 +2987,11 @@ public:
         barrier.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
         encoder.encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&barrier));
       };
-      parts(parts, {}, extent);
+      {
+        std::shared_lock<mullion::shared_mutex> patch_lock(device_->pso_patch_lock);
+        encoder.encodeCommands(&data->cmd_head);
+        parts(parts, {}, extent);
+      }
       end(encoder);
       break;
     }

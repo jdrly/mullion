@@ -590,8 +590,6 @@ public:
             switch (range.RangeType) {
             case D3D12_DESCRIPTOR_RANGE_TYPE_SRV:
               is_normal_range = true;
-              // a version 1.0 range is deserialized as volatile
-              LateSRVs |= bool(flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
               break;
             case D3D12_DESCRIPTOR_RANGE_TYPE_UAV:
             case D3D12_DESCRIPTOR_RANGE_TYPE_CBV:
@@ -599,8 +597,6 @@ public:
               break;
             case D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER:
               is_sampler_range = true;
-              // a version 1.0 range is deserialized as volatile
-              LateSamplers |= bool(flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
               break;
             default:
               return FAIL(E_INVALIDARG);
@@ -712,12 +708,9 @@ public:
       ResourceHeapQword = total_qwords++;
       HasCBVDescriptorTable = true;
       HasSRVDescriptorTable = true;
-      LateSRVs = true;
     }
-    if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) {
+    if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED)
       SamplerHeapQword = total_qwords++;
-      LateSamplers = true;
-    }
     AtomicLocksQword = total_qwords++;
     UploadQwords = total_qwords;
     StreamOutput = desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;

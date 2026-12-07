@@ -141,6 +141,7 @@ constexpr uint64_t kGPUTimestampFrequency = 1'000'000'000;
 
 class MTLD3D12CommandAllocator;
 class MTLD3D12Device;
+struct PsoPatchList;
 
 class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList9 {
 public:
@@ -148,6 +149,8 @@ public:
   size_t encoder_count;
   // the allocator the closed list recorded into, which a queue keeps until the list has run
   MTLD3D12CommandAllocator *recorded_on = nullptr;
+  // lean pipelines bound in this closed list, patched before encoding if newer emulations are live at ExecuteCommandLists
+  std::shared_ptr<PsoPatchList> pso_patches;
   // whether a command on an acceleration structure that is not there is left for the queue (LaterEncoderData),
   // which records it on a list that leaves nothing
   bool leaves_for_later = true;
@@ -519,14 +522,6 @@ public:
   // (D3D12_ROOT_SIGNATURE_FLAG_*_HEAP_DIRECTLY_INDEXED); ~0u without
   uint32_t ResourceHeapQword = ~0u;
   uint32_t SamplerHeapQword = ~0u;
-  // a sampler its shaders read may be written after a command list is recorded (a version 1.0 sampler table, a range
-  // with D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, a directly indexed sampler heap), later than a draw can
-  // check what the device's samplers need (MTLD3D12PipelineState::left_out)
-  bool LateSamplers = false;
-  // an SRV its shaders read may be written after a command list is recorded (a version 1.0 SRV table, a range with
-  // D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, a directly indexed resource heap), later than a draw can check
-  // what the device's SRVs need (MTLD3D12PipelineState::left_out)
-  bool LateSRVs = false;
   // whether any descriptor table (or direct CBV/SRV/UAV heap indexing) can read CBVs or SRVs from a descriptor heap
   bool HasCBVDescriptorTable = false;
   bool HasSRVDescriptorTable = false;
@@ -604,7 +599,7 @@ public:
   std::vector<std::shared_ptr<const void>> functions;
   // the sampler and SRV emulations its shaders leave out, as no sampler or view of the device needed them when it was
   // made (MTLD3D12Device::sampler_emulations), and what it is made of, to make it again with them once a draw or
-  // dispatch can read a sampler or view that does
+  // dispatch — or an ExecuteCommandLists submission after late descriptor writes — can read a sampler or view that does
   unsigned left_out = 0;
   // what names its Metal pipelines in the program's archive: library_key, and what it leaves out when it does, as a
   // lean pipeline's functions are not the full one's (Lean)
@@ -813,6 +808,39 @@ public:
   uint64_t groups_at_once = 1;
 };
 
+// a recorded SetPSO command whose pipeline left out sampler or SRV emulations (MTLD3D12PipelineState::left_out), so
+// the queue can patch its Metal pipeline handle in place if those emulations became live before ExecuteCommandLists
+struct PsoPatchEntry {
+  // the pipeline currently bound at `pso_slot` (upgraded in place when patched)
+  Com<MTLD3D12PipelineState, false> pso;
+  obj_handle_t *pso_slot = nullptr;
+  // ComputePartsEncoderData::at_once for compute-parts dispatches; null otherwise
+  uint64_t *at_once_slot = nullptr;
+  const EncoderData *pass = nullptr;
+  unsigned left_out = 0;
+  bool is_compute = false;
+  // graphics variant context matching MTLD3D12GraphicsCommandListImpl::Pipeline and RenderTargets
+  struct GraphicsVariant {
+    D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    uint8_t rtv_mask = 0;
+    uint8_t dsv_planar_flags = 0;
+    bool counting = false;
+    bool statistics = false;
+    bool occluded = false;
+    bool coarse = false;
+    WMTPixelFormat dsv_format = WMTPixelFormatInvalid;
+    WMTPixelFormat color_formats[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+  } graphics;
+};
+
+struct PsoPatchList {
+  // union of left_out across entries; updated under MTLD3D12Device::pso_patch_lock
+  std::atomic<unsigned> left_out{0};
+  std::vector<PsoPatchEntry> entries;
+  // prior pipeline states replaced by fuller variants, kept alive until the allocator resets or retires
+  std::vector<Com<MTLD3D12PipelineState, false>> kept_pipelines;
+};
+
 // timestamp queries sample the GPU's clock into counter sample buffers. Metal makes few of them, with few samples
 // each, so they go round the device's command buffers, one each: a command buffer that needs one while the others hold
 // them all waits for the first to complete
@@ -853,6 +881,8 @@ public:
                                                  SM50_SHADER_FLAG_NO_ANISO_SAMPLER_BIAS;
   static constexpr unsigned kSrvEmulations = SM50_SHADER_FLAG_NO_EMPTY_SRV_CLAMP;
   std::atomic<unsigned> sampler_emulations{0};
+  // serializes cold-path in-place PSO patching against command encoding and profile walks of a re-executed list
+  mullion::shared_mutex pso_patch_lock;
   // the samplers made so far, by description (GetSampler): the same description again takes the one made for it
   struct {
     mullion::shared_mutex mutex;

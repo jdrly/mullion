@@ -2606,11 +2606,11 @@ Specializing() {
 void
 Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
      const MTLD3D12RootSignature &signature) {
-  // a sampler or SRV written after a draw is recorded is not seen by the draw's check (TakeFuller): such a pipeline
-  // keeps those emulations
-  unsigned emulations = (signature.LateSamplers ? 0u : MTLD3D12Device::kSamplerEmulations) |
-                        (signature.LateSRVs ? 0u : MTLD3D12Device::kSrvEmulations);
-  pso.left_out = emulations & ~device->sampler_emulations;
+  // samplers or SRVs written after recording (version 1.0, DESCRIPTORS_VOLATILE, or directly indexed heaps) are
+  // resolved before execution in ExecuteCommandLists/Commit, so every root signature can leave out emulations the
+  // device has not needed yet
+  constexpr unsigned emulations = MTLD3D12Device::kSamplerEmulations | MTLD3D12Device::kSrvEmulations;
+  pso.left_out = emulations & ~device->sampler_emulations.load(std::memory_order_acquire);
   pso.archive_key = pso.library_key;
   if (creating_specialized)
     pso.specialized_on = *creating_specialized;

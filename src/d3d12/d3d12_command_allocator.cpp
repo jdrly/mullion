@@ -241,6 +241,7 @@ struct MTLD3D12CommandAllocatorImpl::Retired {
   std::vector<WMT::Reference<WMT::Buffer>> depth_bounds_samples;
   std::vector<std::shared_ptr<AccelerationStructure>> acceleration_structures;
   std::vector<std::shared_ptr<const AccelerationStructureInputs>> acceleration_structure_inputs;
+  std::vector<std::shared_ptr<PsoPatchList>> pso_patches;
   std::vector<TempBuffer> temp_buffers;
 
   ~Retired() {
@@ -280,6 +281,7 @@ MTLD3D12CommandAllocatorImpl::Retire() {
   retired->depth_bounds_samples = std::exchange(depth_bounds_samples_, {});
   retired->acceleration_structures = std::exchange(acceleration_structures_, {});
   retired->acceleration_structure_inputs = std::exchange(acceleration_structure_inputs_, {});
+  retired->pso_patches = std::exchange(pso_patches_, {});
   retired->temp_buffers = std::exchange(temp_buffers_, {});
   OutlastCommandQueues(device_, retired);
 }
@@ -435,6 +437,7 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
   depth_bounds_length_ = 0;
   acceleration_structures_.clear();
   acceleration_structure_inputs_.clear();
+  pso_patches_.clear();
 
   // the next lists copy in the last buffer while the last lists took half of it: an allocator keeps at most twice what
   // its last lists copied
@@ -551,7 +554,10 @@ MTLD3D12CommandAllocatorImpl::AcquireICB(WMTIndirectCommandBufferInfo &info, uin
 }
 
 IndirectComputeCommandData *
-MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount) {
+MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(
+    MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount,
+    wmtcmd_compute_setpso **ppSetPSO
+) {
   WMTIndirectCommandBufferInfo info;
   info.inherit_buffers = !pCmdSig->UpdateRootArguments;
   info.inherit_pso = 1;
@@ -591,6 +597,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   cmd_setpso.type = WMTComputeCommandSetPSO;
   cmd_setpso.pso = pPSO->pso;
   cmd_setpso.threadgroup_size = pPSO->threadgroup_size; // not really used
+  if (ppSetPSO)
+    *ppSetPSO = &cmd_setpso;
   if (device_->NamesPasses())
     device_->NamePass(encoder_current, pPSO->name, pPSO->pso);
 
