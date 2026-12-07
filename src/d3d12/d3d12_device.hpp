@@ -523,6 +523,10 @@ public:
   // with D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, a directly indexed sampler heap), later than a draw can
   // check what the device's samplers need (MTLD3D12PipelineState::left_out)
   bool LateSamplers = false;
+  // an SRV its shaders read may be written after a command list is recorded (a version 1.0 SRV table, a range with
+  // D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, a directly indexed resource heap), later than a draw can check
+  // what the device's SRVs need (MTLD3D12PipelineState::left_out)
+  bool LateSRVs = false;
   // whether any descriptor table (or direct CBV/SRV/UAV heap indexing) can read CBVs or SRVs from a descriptor heap
   bool HasCBVDescriptorTable = false;
   bool HasSRVDescriptorTable = false;
@@ -598,9 +602,9 @@ public:
   PipelineShaderCache cached_shaders;
   // what of the device's it is made of: functions (MTLD3D12Device::functions), flexible pipelines (::flexible)
   std::vector<std::shared_ptr<const void>> functions;
-  // the sampler emulations its shaders leave out, as no sampler of the device needed them when it was made
-  // (MTLD3D12Device::sampler_emulations), and what it is made of, to make it again with them once a draw or dispatch
-  // can read a sampler that does
+  // the sampler and SRV emulations its shaders leave out, as no sampler or view of the device needed them when it was
+  // made (MTLD3D12Device::sampler_emulations), and what it is made of, to make it again with them once a draw or
+  // dispatch can read a sampler or view that does
   unsigned left_out = 0;
   // what names its Metal pipelines in the program's archive: library_key, and what it leaves out when it does, as a
   // lean pipeline's functions are not the full one's (Lean)
@@ -840,12 +844,14 @@ public:
     std::unordered_set<std::shared_ptr<Reached>> values;
   } fences;
 
-  // what the device's samplers have needed of kSamplerEmulations: a border color Metal lacks (PopulateWMTSamplerInfo),
-  // a minimum or maximum filter Metal's sampler does not apply (mullion::Sampler). pipelines made from now on emulate
-  // it (MTLD3D12PipelineState::left_out)
+  // what the device's samplers and SRVs have needed of kSamplerEmulations / kSrvEmulations: a border color Metal lacks
+  // (PopulateWMTSamplerInfo), a minimum or maximum filter Metal's sampler does not apply (mullion::Sampler), an
+  // anisotropic or biased anisotropic sampler (GetSampler), or an SRV whose ResourceMinLODClamp removes every mip
+  // (CreateShaderResourceView). pipelines made from now on emulate it (MTLD3D12PipelineState::left_out)
   static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
                                                  SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS |
                                                  SM50_SHADER_FLAG_NO_ANISO_SAMPLER_BIAS;
+  static constexpr unsigned kSrvEmulations = SM50_SHADER_FLAG_NO_EMPTY_SRV_CLAMP;
   std::atomic<unsigned> sampler_emulations{0};
   // the samplers made so far, by description (GetSampler): the same description again takes the one made for it
   struct {

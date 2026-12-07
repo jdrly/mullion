@@ -501,6 +501,8 @@ public:
   // runtime stores the mip count for such a clamp
   llvm::Value *
   ClampSample(const TextureResourceHandle &Tex, llvm::Value *Value) {
+    if (air.noEmptySrvClamp())
+      return Value;
     auto Mips = air.CreateTextureQuery(Tex.Texture, Tex.Handle, llvm::air::Texture::num_mip_levels, ir.getInt32(0));
     auto Empty = ir.CreateFCmpOGE(
         DecodeTextureMinLODClamp(Tex.Metadata), air.CreateConvertToFloat(Mips, llvm::air::Signedness::Unsigned)

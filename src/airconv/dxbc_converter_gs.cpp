@@ -1228,6 +1228,7 @@ convert_dxbc_geometry_shader(
           .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
           .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
           .noAnisoSamplerBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_SAMPLER_BIAS),
+          .noEmptySrvClamp = bool(shader_flags & SM50_SHADER_FLAG_NO_EMPTY_SRV_CLAMP),
       },
       builder, nulldbg
   );
@@ -3585,6 +3586,7 @@ convert_dxbc_vertex_for_geometry_shader(
           .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
           .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
           .noAnisoSamplerBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_SAMPLER_BIAS),
+          .noEmptySrvClamp = bool(shader_flags & SM50_SHADER_FLAG_NO_EMPTY_SRV_CLAMP),
       },
       builder, nulldbg
   );
