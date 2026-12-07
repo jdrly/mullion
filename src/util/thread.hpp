@@ -11,11 +11,17 @@
 #pragma once
 
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <mutex>
+#include <ratio>
 #include <shared_mutex>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <unknwn.h>
 
 #include "util_error.hpp"
@@ -34,7 +40,194 @@ enum class ThreadPriority : int32_t {
   Lowest,
 };
 
+namespace detail {
+
+// Win32 INFINITE is 0xFFFFFFFFu; finite sleeps stay below it so a long wait never becomes infinite.
+inline constexpr uint32_t kMaxWaitMs = 0xFFFFFFFEu;
+
+template <typename TargetPeriod, typename Rep, typename Period>
+inline uint64_t
+duration_to_ticks_ceil_clamped(const std::chrono::duration<Rep, Period> &timeout, uint64_t max_ticks) {
+  if (max_ticks == 0 || !(timeout > std::chrono::duration<Rep, Period>::zero()))
+    return 0u;
+
+  if constexpr (std::is_floating_point_v<Rep>) {
+    const Rep ticks = std::chrono::duration_cast<std::chrono::duration<Rep, TargetPeriod>>(timeout).count();
+    const Rep ceiled = std::ceil(ticks);
+    if (ceiled < Rep(1))
+      return 1u;
+    if (!(ceiled < static_cast<Rep>(max_ticks)))
+      return max_ticks;
+    const uint64_t result = static_cast<uint64_t>(ceiled);
+    return result > max_ticks ? max_ticks : result;
+  } else {
+    using Ratio = std::ratio_divide<Period, TargetPeriod>;
+    constexpr uint64_t kNum = static_cast<uint64_t>(Ratio::num);
+    constexpr uint64_t kDen = static_cast<uint64_t>(Ratio::den);
+    const uint64_t count = static_cast<uint64_t>(timeout.count());
+
+    if constexpr (kDen == 1) {
+      if (count > max_ticks / kNum)
+        return max_ticks;
+      const uint64_t ticks = count * kNum;
+      return ticks >= max_ticks ? max_ticks : ticks;
+    } else {
+      const uint64_t q = count / kDen;
+      const uint64_t r = count % kDen;
+      if (q > max_ticks / kNum)
+        return max_ticks;
+      const uint64_t whole = q * kNum;
+      if (whole >= max_ticks)
+        return max_ticks;
+      if (r == 0)
+        return whole;
+
+      const uint64_t rem = max_ticks - whole;
+      uint64_t frac = 0;
+      if constexpr (kNum == 1) {
+        frac = 1;
+      } else if (r <= (std::numeric_limits<uint64_t>::max() - (kDen - 1)) / kNum) {
+        frac = (r * kNum + (kDen - 1)) / kDen;
+      } else {
+        auto mul64 = [](uint64_t a, uint64_t b, uint64_t &hi, uint64_t &lo) {
+          const uint64_t a0 = a & 0xFFFFFFFFu, a1 = a >> 32;
+          const uint64_t b0 = b & 0xFFFFFFFFu, b1 = b >> 32;
+          const uint64_t p0 = a0 * b0;
+          const uint64_t p1 = a0 * b1;
+          const uint64_t p2 = a1 * b0;
+          const uint64_t p3 = a1 * b1;
+          const uint64_t mid = (p0 >> 32) + (p1 & 0xFFFFFFFFu) + (p2 & 0xFFFFFFFFu);
+          hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+          lo = (mid << 32) | (p0 & 0xFFFFFFFFu);
+        };
+        uint64_t target_hi = 0, target_lo = 0;
+        mul64(r, kNum, target_hi, target_lo);
+        uint64_t lo_k = 1, hi_k = rem;
+        while (lo_k < hi_k) {
+          const uint64_t mid = lo_k + (hi_k - lo_k) / 2;
+          uint64_t prod_hi = 0, prod_lo = 0;
+          mul64(mid, kDen, prod_hi, prod_lo);
+          if (prod_hi > target_hi || (prod_hi == target_hi && prod_lo >= target_lo))
+            hi_k = mid;
+          else
+            lo_k = mid + 1;
+        }
+        frac = lo_k;
+      }
+      return frac >= rem ? max_ticks : whole + frac;
+    }
+  }
+}
+
+template <typename Rep, typename Period>
+inline uint32_t
+timeout_to_win32_ms(const std::chrono::duration<Rep, Period> &timeout) {
+  return static_cast<uint32_t>(duration_to_ticks_ceil_clamped<std::milli>(timeout, kMaxWaitMs));
+}
+
+template <typename Clock, typename Rep, typename Period>
+inline typename Clock::time_point
+deadline_after(typename Clock::time_point now, const std::chrono::duration<Rep, Period> &timeout) {
+  using ClockDur = typename Clock::duration;
+  using ClockRep = typename Clock::rep;
+  using ClockPeriod = typename Clock::period;
+  static_assert(std::is_integral_v<ClockRep>, "deadline_after requires an integral clock representation");
+
+  if (!(timeout > std::chrono::duration<Rep, Period>::zero()))
+    return now;
+
+  const ClockDur max_delta =
+      now.time_since_epoch() < ClockDur::zero() ? ClockDur::max() : (Clock::time_point::max() - now);
+  const uint64_t max_ticks = static_cast<uint64_t>(max_delta.count());
+  const uint64_t ticks = duration_to_ticks_ceil_clamped<ClockPeriod>(timeout, max_ticks);
+  return now + ClockDur(static_cast<ClockRep>(ticks));
+}
+
+template <typename Clock, typename Duration>
+inline uint32_t
+time_until_win32_ms(typename Clock::time_point now, const std::chrono::time_point<Clock, Duration> &time) {
+  using CommonDur = std::common_type_t<typename Clock::duration, Duration>;
+  using Rep = typename CommonDur::rep;
+
+  if constexpr (std::is_integral_v<Rep> && std::is_integral_v<typename Duration::rep>) {
+    using TimeScale = std::ratio_divide<typename Duration::period, typename CommonDur::period>;
+    static_assert(TimeScale::den == 1);
+    if constexpr (TimeScale::num > 1) {
+      const auto t_count = time.time_since_epoch().count();
+      if (std::cmp_greater(t_count, std::numeric_limits<Rep>::max() / TimeScale::num))
+        return timeout_to_win32_ms(CommonDur::max());
+      if constexpr (std::is_signed_v<typename Duration::rep>) {
+        if (std::cmp_less(t_count, std::numeric_limits<Rep>::min() / TimeScale::num))
+          return 0u;
+      }
+    }
+  }
+
+  const auto now_c = std::chrono::time_point_cast<CommonDur>(now);
+  const auto time_c = std::chrono::time_point_cast<CommonDur>(time);
+  if (!(now_c < time_c))
+    return 0u;
+
+  if constexpr (std::is_integral_v<Rep> && std::is_signed_v<Rep>) {
+    const Rep now_count = now_c.time_since_epoch().count();
+    const Rep time_count = time_c.time_since_epoch().count();
+    if (now_count < 0 && time_count > std::numeric_limits<Rep>::max() + now_count)
+      return timeout_to_win32_ms(CommonDur::max());
+  }
+  return timeout_to_win32_ms(time_c - now_c);
+}
+
+// sleeps at most once so callers (including predicate loops) re-check their condition before waiting again,
+// and reports timeout only once Clock::now() reaches time (C++20 [thread.condition.condvar]).
+template <typename Clock, typename Duration, typename SleepMs>
+inline std::cv_status
+wait_until_ms(const std::chrono::time_point<Clock, Duration> &time, SleepMs &&sleep_ms) {
+  const uint32_t ms = time_until_win32_ms<Clock>(Clock::now(), time);
+  if (ms == 0)
+    return std::cv_status::timeout;
+  if (sleep_ms(ms))
+    return std::cv_status::no_timeout;
+  return time_until_win32_ms<Clock>(Clock::now(), time) == 0 ? std::cv_status::timeout
+                                                             : std::cv_status::no_timeout;
+}
+
+template <typename Clock, typename Duration, typename Predicate, typename SleepMs>
+inline bool
+wait_until_ms(const std::chrono::time_point<Clock, Duration> &time, Predicate &&pred, SleepMs &&sleep_ms) {
+  while (!pred()) {
+    if (wait_until_ms(time, sleep_ms) == std::cv_status::timeout)
+      return pred();
+  }
+  return true;
+}
+
+template <typename Clock, typename Rep, typename Period, typename SleepMs>
+inline std::cv_status
+wait_for_ms(const std::chrono::duration<Rep, Period> &timeout, SleepMs &&sleep_ms) {
+  if (!(timeout > std::chrono::duration<Rep, Period>::zero()))
+    return std::cv_status::timeout;
+  return wait_until_ms(deadline_after<Clock>(Clock::now(), timeout), std::forward<SleepMs>(sleep_ms));
+}
+
+template <typename Clock, typename Rep, typename Period, typename Predicate, typename SleepMs>
+inline bool
+wait_for_ms(const std::chrono::duration<Rep, Period> &timeout, Predicate &&pred, SleepMs &&sleep_ms) {
+  if (pred())
+    return true;
+  if (!(timeout > std::chrono::duration<Rep, Period>::zero()))
+    return false;
+  const auto deadline = deadline_after<Clock>(Clock::now(), timeout);
+  do {
+    if (wait_until_ms(deadline, sleep_ms) == std::cv_status::timeout)
+      return pred();
+  } while (!pred());
+  return true;
+}
+
+} // namespace detail
+
 #ifdef _WIN32
+static_assert(detail::kMaxWaitMs == static_cast<DWORD>(INFINITE) - 1, "kMaxWaitMs must be INFINITE - 1");
 /**
  * \brief Thread helper class
  *
@@ -277,43 +470,39 @@ public:
   std::cv_status
   wait_until(std::unique_lock<mullion::mutex> &lock,
              const std::chrono::time_point<Clock, Duration> &time) {
-    auto now = Clock::now();
-
-    return (now < time) ? wait_for(lock, now - time) : std::cv_status::timeout;
+    auto srw = lock.mutex()->native_handle();
+    return detail::wait_until_ms(time, [&](uint32_t ms) {
+      return SleepConditionVariableSRW(&m_cond, srw, static_cast<DWORD>(ms), 0) != 0;
+    });
   }
 
   template <typename Clock, typename Duration, typename Predicate>
   bool wait_until(std::unique_lock<mullion::mutex> &lock,
                   const std::chrono::time_point<Clock, Duration> &time,
                   Predicate pred) {
-    if (pred())
-      return true;
-
-    auto now = Clock::now();
-    return now < time && wait_for(lock, now - time, pred);
+    auto srw = lock.mutex()->native_handle();
+    return detail::wait_until_ms(time, pred, [&](uint32_t ms) {
+      return SleepConditionVariableSRW(&m_cond, srw, static_cast<DWORD>(ms), 0) != 0;
+    });
   }
 
   template <typename Rep, typename Period>
   std::cv_status wait_for(std::unique_lock<mullion::mutex> &lock,
                           const std::chrono::duration<Rep, Period> &timeout) {
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(timeout);
     auto srw = lock.mutex()->native_handle();
-
-    return SleepConditionVariableSRW(&m_cond, srw, ms.count(), 0)
-               ? std::cv_status::no_timeout
-               : std::cv_status::timeout;
+    return detail::wait_for_ms<std::chrono::steady_clock>(timeout, [&](uint32_t ms) {
+      return SleepConditionVariableSRW(&m_cond, srw, static_cast<DWORD>(ms), 0) != 0;
+    });
   }
 
   template <typename Rep, typename Period, typename Predicate>
   bool wait_for(std::unique_lock<mullion::mutex> &lock,
                 const std::chrono::duration<Rep, Period> &timeout,
                 Predicate pred) {
-    bool result = pred();
-
-    if (!result && wait_for(lock, timeout) == std::cv_status::no_timeout)
-      result = pred();
-
-    return result;
+    auto srw = lock.mutex()->native_handle();
+    return detail::wait_for_ms<std::chrono::steady_clock>(timeout, pred, [&](uint32_t ms) {
+      return SleepConditionVariableSRW(&m_cond, srw, static_cast<DWORD>(ms), 0) != 0;
+    });
   }
 
   native_handle_type native_handle() { return &m_cond; }
