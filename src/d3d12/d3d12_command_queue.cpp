@@ -551,6 +551,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   void
   EncodeWorker() {
     env::setThreadName("mullion-encode-thread");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    qos::Render();
     std::unique_lock<mullion::mutex> lock(encode_mutex_);
     for (;;) {
       encode_changed_.wait(lock, [&] { return encode_stop_ || !encode_jobs_.empty(); });
@@ -869,6 +871,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   void
   CommitHeld() {
     env::setThreadName("mullion-held-work-thread");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    qos::Render();
     held_thread_id_ = GetCurrentThreadId();
     std::unique_lock<mullion::mutex> lock(held_mutex_);
     for (;;) {
