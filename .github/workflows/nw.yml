@@ -358,6 +358,7 @@ jobs:
           unset MULLION_NGX_SIGNING_KEY
           osslsigncode sign -certs src/nvngx/signing/mullion-ngx.pem -key "$key" -n "Mullion NGX" -h sha256 \
             -in "$dll" -out "$signed"
+          rm -f -- "$key"
           mv -f -- "$signed" "$dll"
           osslsigncode verify -CAfile src/nvngx/signing/mullion-ngx.pem -in "$dll"
           python3 -I .github/check-arm64x.py "$dll"
