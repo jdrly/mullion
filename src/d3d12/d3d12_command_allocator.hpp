@@ -264,6 +264,8 @@ private:
   std::vector<std::shared_ptr<AccelerationStructure>> acceleration_structures_;
   // and the inputs they kept, which a rebuilt structure replaces
   std::vector<std::shared_ptr<const AccelerationStructureInputs>> acceleration_structure_inputs_;
+  // lean-PSO patch tables for lists recorded on this allocator, keeping patched pipelines alive until Reset or Retire
+  std::vector<std::shared_ptr<PsoPatchList>> pso_patches_;
 
   WMT::Reference<WMT::ComputePipelineState> d24_copy_pso_[2];
   RGB32Copy<MTLD3D12CommandAllocatorImpl> rgb32_copy_{*this};
@@ -675,7 +677,10 @@ public:
   }
 
   IndirectComputeCommandData *EncodeComputeResolver(MTLD3D12CommandSignature *pCmdSig, size_t MaxCount);
-  IndirectComputeCommandData *EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount);
+  IndirectComputeCommandData *EncodeIndirectComputeCommand(
+      MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount,
+      wmtcmd_compute_setpso **ppSetPSO = nullptr
+  );
 
   // `Pipeline` is the variant of pPSO that the commands draw with
   IndirectRenderCommandData *EncodeIndirectRenderCommand(
