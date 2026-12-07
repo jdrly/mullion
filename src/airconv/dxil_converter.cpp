@@ -1303,6 +1303,7 @@ read_dxil(
       {InnerCoverage, D3D11_SB_OPERAND_TYPE_INNER_COVERAGE},
   };
   std::set<uint32_t> used_ops, evaluated_barycentrics;
+  uint32_t ps_read_rows = 0;
   for (auto &F : M) {
     if (!F.getName().startswith("dx.op."))
       continue;
@@ -1310,22 +1311,33 @@ read_dxil(
       auto call = cast<CallInst>(user);
       auto op = opcode(call);
       used_ops.insert(op);
-      if (op != EvalSnapped && op != EvalSampleIndex && op != EvalCentroid && op != AttributeAtVertex)
+      if (op != LoadInput && op != EvalSnapped && op != EvalSampleIndex && op != EvalCentroid &&
+          op != AttributeAtVertex)
         continue;
       auto id = cast<ConstantInt>(call->getArgOperand(1))->getZExtValue();
+      if (id >= entry.input.size())
+        continue;
       auto &e = entry.input[id];
       if (e.semantic == SemanticBarycentrics) {
-        evaluated_barycentrics.insert(id);
+        if (op != LoadInput)
+          evaluated_barycentrics.insert(id);
         continue;
       }
       // the rows it reads: all of the element's for a dynamic row
-      uint32_t rows = uint32_t((1ull << e.rows) - 1) << e.row;
-      if (auto row = dyn_cast<ConstantInt>(call->getArgOperand(2)))
-        rows = 1u << (e.row + row->getZExtValue());
+      uint32_t rows = 0;
+      if (auto row = dyn_cast<ConstantInt>(call->getArgOperand(2))) {
+        uint64_t r = uint64_t(e.row) + row->getZExtValue();
+        if (r < 32)
+          rows = 1u << r;
+      } else {
+        for (uint32_t r = 0; r < e.rows && uint64_t(e.row) + r < 32; r++)
+          rows |= 1u << (e.row + r);
+      }
+      ps_read_rows |= rows;
       if (op == AttributeAtVertex)
         info.vertex_value_reg_mask |= rows;
       // evaluated attributes are interpolated in the shader, as DXBC's eval instructions mark them
-      else if (isa<ConstantInt>(call->getArgOperand(2)))
+      else if (op != LoadInput && isa<ConstantInt>(call->getArgOperand(2)))
         info.pull_mode_reg_mask |= rows;
     }
   }
@@ -1410,6 +1422,11 @@ read_dxil(
       for (uint32_t row = e.row; row < e.row + e.rows; row++) {
         uint32_t mask = ((1u << e.cols) - 1) << e.col;
         auto name = system_value(parser, row, mask);
+        // omit unread user varying inputs of a pixel shader (keeping sample-rate inputs that force per-sample execution)
+        if (pixel && type == D3D10_SB_OPERAND_TYPE_INPUT && name == D3D10_SB_NAME_UNDEFINED && row < 32 &&
+            !(ps_read_rows >> row & 1) && e.interpolation != D3D10_SB_INTERPOLATION_LINEAR_SAMPLE &&
+            e.interpolation != D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE_SAMPLE)
+          continue;
         declarations[{
             opcode_of(name), type, row, name, name == D3D10_SB_NAME_UNDEFINED ? id : ~0u, e.interpolation, phase
         }] |= mask;

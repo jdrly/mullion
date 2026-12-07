@@ -539,10 +539,10 @@ CompileFunction(
       break;
     }
     case SM50_SHADER_PSO_TESSELLATOR: {
-      auto &[next, type, factor, size, groups, geometry, conservative, flat, noperspective, barycentrics] =
+      auto &[next, type, factor, size, groups, geometry, conservative, flat, noperspective, barycentrics, dead_outputs] =
           *(SM50_SHADER_PSO_TESSELLATOR_DATA *)arg;
       // `geometry` is the conversion state of a shader among `shaders`, which tell whether there is one
-      hash(factor, size, groups, conservative, flat, noperspective, barycentrics);
+      hash(factor, size, groups, conservative, flat, noperspective, barycentrics, dead_outputs);
       break;
     }
     case SM50_SHADER_ROOT_SIGNATURE:
@@ -2195,7 +2195,13 @@ public:
       SM50_SHADER_PSO_TESSELLATOR_DATA pso_tess{};
       pso_tess.type = SM50_SHADER_PSO_TESSELLATOR;
       pso_tess.max_potential_tess_factor = D3D12_TESSELLATOR_MAX_TESSELLATION_FACTOR;
-      pso_tess.mesh_vertex_size = ref_ds.PostTessellator.MeshVertexSize;
+      pso_tess.dead_outputs =
+          pixel_shader && !pDesc->GS.pShaderBytecode && !stream_output && !conservative
+              ? ref_ds.PostTessellator.UserOutputs & ~ref_ps.PixelShader.UsedInputs
+              : 0;
+      pso_tess.mesh_vertex_size = dxbc::tessellation_mesh_vertex_size(
+          ref_ds.PostTessellator.MeshVertexSize, ref_ds.PostTessellator.UserOutputs, pso_tess.dead_outputs
+      );
       pso_tess.conservative = conservative;
       pso_tess.flat_inputs = pixel_shader ? ref_ps.PixelShader.FlatInputs : 0;
       pso_tess.noperspective_inputs = pixel_shader ? ref_ps.PixelShader.NoPerspectiveInputs : 0;

@@ -610,9 +610,27 @@ public:
   std::vector<ScalarInfo> cull_distance_scalars;
   microsoft::D3D10_SB_PRIMITIVE gs_input_primitive = {};
   std::vector<std::function<IREffect(MeshOutputContext &)>> mesh_output_handlers;
+  struct MeshVarying {
+    uint32_t reg;
+    uint32_t component;
+    std::string name;
+    air::MSLScalerOrVectorType type;
+  };
+  std::vector<MeshVarying> mesh_varyings;
   uint32_t num_mesh_vertex_data = 0;
   // the output registers already declared as varyings
   uint32_t varying_registers = 0;
+  // the output registers declared as system values (never stripped from mesh outputs)
+  uint32_t system_value_output_registers = 0;
+  // non-system user varying output registers (< 32) eligible to strip when unread by a pixel shader
+  uint32_t
+  user_varying_registers() const {
+    uint32_t sys = system_value_output_registers;
+    for (auto &element : output_signature)
+      if (element.systemValue() != microsoft::D3D10_SB_NAME_UNDEFINED && element.reg() < 32)
+        sys |= 1u << element.reg();
+    return varying_registers & ~sys;
+  }
   // the type of each component of an output register: its element's there, or `declared` where it has none
   std::array<RegisterComponentType, 4>
   register_types(uint32_t reg, RegisterComponentType declared) const {
@@ -640,8 +658,24 @@ public:
   // a view instanced draw (`view`) writes both, the location of its view (llvm::air::AIRBuilder::ViewLayer) where the
   // shader writes none
   std::vector<std::function<IREffect(MeshOutputContext &)>>
-  mesh_handlers(air::FunctionSignatureBuilder &signature, bool view = false) const {
+  mesh_handlers(
+      air::FunctionSignatureBuilder &signature, bool view = false, uint32_t dead_outputs = 0,
+      uint32_t *out_vertex_data = nullptr
+  ) const {
     auto handlers = mesh_output_handlers;
+    uint32_t stripped = dead_outputs & user_varying_registers();
+    uint32_t vertex_data = 0;
+    for (auto &v : mesh_varyings) {
+      if (v.reg < 32 && (stripped >> v.reg & 1))
+        continue;
+      uint32_t index = vertex_data++;
+      signature.DefineMeshVertexOutput(air::OutputMeshData{.user = v.name, .type = v.type, .index = index});
+      handlers.push_back([reg = v.reg, c = v.component, index, type = v.type](MeshOutputContext &output) -> IREffect {
+        return pop_mesh_output_vertex_data(reg, 1u << c, index, output.vertex_id, type);
+      });
+    }
+    if (out_vertex_data)
+      *out_vertex_data = vertex_data;
     bool layer = false, viewport = false;
     for (auto &element : output_signature) {
       layer |= element.systemValue() == microsoft::D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX;
@@ -666,8 +700,8 @@ public:
   uint32_t gs_instance_count = 1;
   uint32_t ps_has_coverage_output = 0;
   uint32_t ps_has_coverage_input = 0;
-  // the pixel shader's input registers it takes flat, and those it interpolates without perspective
-  uint32_t ps_flat_input_mask = 0, ps_noperspective_input_mask = 0;
+  // the pixel shader's input registers it reads as varyings, takes flat, and interpolates without perspective
+  uint32_t ps_used_input_mask = 0, ps_flat_input_mask = 0, ps_noperspective_input_mask = 0;
   // a pixel shader that runs per pixel or sample at any shading rate (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool ps_fine_shading = false;
   // the input register a pixel shader has SV_Position in, and its components

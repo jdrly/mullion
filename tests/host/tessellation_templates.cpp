@@ -376,6 +376,36 @@ main() {
     if (raised_interior_groups >= base_interior_groups)
       fail("raised limit reduced interior-template ring-0 groups", reference::quad, reference::integer, 16,
            raised_interior_groups, base_interior_groups - 1);
+
+    // stripping unread domain-shader user outputs shrinks mesh_vertex_size by 16 bytes per stripped user register,
+    // never strips non-user / system-value bits, never underflows, and can unlock templates / single-group packing
+    check_limit("dead_outputs=0 preserves vertex size", tessellation_mesh_vertex_size(192, 0x0ffeu, 0u), 192);
+    // 12 outputs (o0 SV_Position + o1..o11 user), 3 unread by PS -> 192 - 48 = 144 B
+    uint32_t stripped_192 = tessellation_mesh_vertex_size(192, 0x0ffeu, (1u << 2) | (1u << 5) | (1u << 9));
+    check_limit("stripping 3 user outputs from 192 B yields 144 B", stripped_192, 144);
+    check_limit("128v/256p template mesh shrinks from 25600 B to 19456 B",
+                mesh_size(tessellation_template_vertices, stripped_192, tessellation_template_primitives), 19456);
+    // system-value bits (e.g. o0 SV_Position, o12 SV_ClipDistance) not in user_outputs are ignored
+    check_limit("system-value bits in dead_outputs are never stripped",
+                tessellation_mesh_vertex_size(192, 0x0ffeu, (1u << 0) | (1u << 12) | (1u << 31)), 192);
+    // wide DS (256 B = o0 SV_Position + 15 user outputs) fails template fit at 256 B, fits after stripping 4 outputs
+    uint32_t base_256 = tessellation_group_size(
+        16, D3D11_SB_TESSELLATOR_DOMAIN_QUAD, D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW, 256
+    );
+    check_limit("256 B vertices do not fit templates",
+                tessellation_templates_fit(base_256, D3D11_SB_TESSELLATOR_DOMAIN_QUAD,
+                                           D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW, 256),
+                0);
+    uint32_t stripped_256 = tessellation_mesh_vertex_size(256, 0xfffeu, (1u << 2) | (1u << 3) | (1u << 6) | (1u << 7));
+    check_limit("stripping 4 user outputs from 256 B yields 192 B", stripped_256, 192);
+    uint32_t base_stripped = tessellation_group_size(
+        16, D3D11_SB_TESSELLATOR_DOMAIN_QUAD, D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW, stripped_256
+    );
+    check_limit("192 B post-strip vertices fit templates",
+                tessellation_templates_fit(base_stripped, D3D11_SB_TESSELLATOR_DOMAIN_QUAD,
+                                           D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW, stripped_256),
+                1);
+    check_limit("underflow guard clamps stripped size to 0", tessellation_mesh_vertex_size(16, 0x000eu, 0x000eu), 0);
   }
 
   if (failures) {

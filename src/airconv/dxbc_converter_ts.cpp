@@ -1187,8 +1187,18 @@ convert_dxbc_tesselator_domain_shader(
 
   // TESS TODO: 17e30e0855effcaa4da9a05c018a3ba7189d7653 changes
 
+  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
+  args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess);
+  uint32_t corners = get_primitive_vertices(pHullStage->tessellator_output_primitive);
+  // conservative rasterization of its triangles: each one Metal triangle of its own (conservative_triangle), from
+  // corners that wait in threadgroup memory for every thread of the piece
+  bool conservative = pso_tess && pso_tess->conservative && !tessellation_geometry(pArgs) && corners == 3;
+  uint32_t dead_outputs = (pso_tess && !conservative && !tessellation_geometry(pArgs)) ? pso_tess->dead_outputs : 0;
+
   uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
-  auto ds_output_handlers = pShaderInternal->mesh_handlers(func_signature, view_idx != ~0u);
+  uint32_t num_vertex_data = 0;
+  auto ds_output_handlers =
+      pShaderInternal->mesh_handlers(func_signature, view_idx != ~0u, dead_outputs, &num_vertex_data);
 
   auto binding_map = rootsig ? setup_binding_rootsig(
                                    shader_info, func_signature, module, D3D11_SB_DOMAIN_SHADER, rootsig->bytecode,
@@ -1230,12 +1240,6 @@ convert_dxbc_tesselator_domain_shader(
 
   // the most vertices a mesh threadgroup makes, which its primitives do not outnumber: its workload's, or those of
   // the primitives it makes of a workload that several share (tessellation_pieces)
-  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
-  args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess);
-  uint32_t corners = get_primitive_vertices(pHullStage->tessellator_output_primitive);
-  // conservative rasterization of its triangles: each one Metal triangle of its own (conservative_triangle), from
-  // corners that wait in threadgroup memory for every thread of the piece
-  bool conservative = pso_tess && pso_tess->conservative && !tessellation_geometry(pArgs) && corners == 3;
   auto pieces = tessellation_pieces(
       factor_int, pHullStage->tessellation_domain, pHullStage->tessellator_output_primitive,
       pso_tess ? pso_tess->mesh_vertex_size : 0, conservative
@@ -1286,7 +1290,7 @@ convert_dxbc_tesselator_domain_shader(
 
   // the clip distances, or as varyings after the stage's own
   bool clip_varyings = gs_passthrough && gs_passthrough->ClipDistanceVaryings;
-  uint32_t clip_data = pShaderInternal->num_mesh_vertex_data;
+  uint32_t clip_data = num_vertex_data;
   for (uint32_t i = 0; clip_varyings && i < pShaderInternal->clip_distance_scalars.size(); i++)
     func_signature.DefineMeshVertexOutput(
         air::OutputMeshData{.user = clip_varying_name(i), .type = air::msl_float, .index = clip_data + i}
@@ -1299,7 +1303,7 @@ convert_dxbc_tesselator_domain_shader(
 
   // the viewports, the window coordinates the pixel shader tests against, and the corners' registers and whether
   // each is the piece's
-  uint32_t viewports_idx = 0, conservative_at = pShaderInternal->num_mesh_vertex_data;
+  uint32_t viewports_idx = 0, conservative_at = num_vertex_data;
   llvm::GlobalVariable *stash = nullptr, *made = nullptr;
   auto registers_type = llvm::ArrayType::get(types._int4, std::max(max_output_register, 1u));
   if (conservative) {

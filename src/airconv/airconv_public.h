@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 158
+#define AIRCONV_VERSION 159
 
 #ifdef __cplusplus
 #include <string>
@@ -162,6 +162,8 @@ struct MTL_GEOMETRY_SHADER_REFLECTION {
 struct MTL_POST_TESSELLATOR_REFLECTION {
   /* the bytes of a vertex of the domain shader's in a mesh */
   uint32_t MeshVertexSize;
+  /* bitmask of non-system user varying output registers (each a float4 / 16 bytes in a mesh vertex) */
+  uint32_t UserOutputs;
 };
 
 struct MTL_PIXEL_SHADER_REFLECTION {
@@ -193,6 +195,8 @@ struct MTL_PIXEL_SHADER_REFLECTION {
   uint32_t InnerCoverage;
   /* the shader reads SV_Position.z, which a depth bias moves (SM50_SHADER_PSO_PIXEL_SHADER_DATA's depth_bias) */
   uint32_t PositionDepth;
+  /* bitmask of input registers the shader reads as user varyings */
+  uint32_t UsedInputs;
 };
 
 struct MTL_SHADER_REFLECTION {
@@ -975,6 +979,8 @@ struct SM50_SHADER_PSO_TESSELLATOR_DATA {
   uint32_t flat_inputs;
   uint32_t noperspective_inputs;
   bool barycentrics;
+  /* bitmask of domain-shader user varying output registers not read by the pixel shader; 0 strips nothing */
+  uint32_t dead_outputs;
 };
 
 /* the libraries whose functions a library's shader may call: those of its state object */

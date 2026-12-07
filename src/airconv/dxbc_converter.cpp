@@ -2379,7 +2379,8 @@ static int SM50InitializeUncached(
           .MeshVertexSize = uint32_t(
               sm50_shader->max_output_register * sizeof(float[4]) +
               sm50_shader->clip_distance_scalars.size() * sizeof(float)
-          )
+          ),
+          .UserOutputs = sm50_shader->user_varying_registers(),
       };
     }
     if (sm50_shader->shader_type == microsoft::D3D10_SB_GEOMETRY_SHADER) {
@@ -2432,6 +2433,7 @@ static int SM50InitializeUncached(
       pRefl->PixelShader.VertexValues = sm50_shader->shader_info.vertex_value_reg_mask != 0;
       pRefl->PixelShader.InnerCoverage = sm50_shader->shader_info.use_inner_coverage;
       pRefl->PixelShader.PositionDepth = (sm50_shader->ps_position_mask & 4) != 0;
+      pRefl->PixelShader.UsedInputs = sm50_shader->ps_used_input_mask;
       for (auto &out : sm50_shader->output_signature) {
         if (out.reg() >= std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats))
           continue;
