@@ -153,6 +153,8 @@ tessellation_pieces(
 // many primitives, since the workloads of a group share vertices, at most a mesh's 512 and as far as the mesh's size
 // allows. 0 where a workload does not fit a mesh, and threadgroups share its primitives instead (tessellation_pieces)
 constexpr uint32_t mesh_primitive_limit = 512;
+// a template's meshlet's limits (air_tessellation.metal's template_vertices and template_primitives)
+constexpr uint32_t tessellation_template_vertices = 128, tessellation_template_primitives = 256;
 
 inline uint32_t
 pack_group_size(uint32_t vertices, uint32_t primitives) {
@@ -171,6 +173,36 @@ tessellation_group_size(
     if (mesh_size(vertices, vertex_size, primitives) <= mesh_size_limit)
       return pack_group_size(vertices, primitives);
   return 0;
+}
+
+// whether a template's meshlet fits the pipeline's mesh together with a group of `group_limit` (packed by
+// pack_group_size) for a tessellator of `domain` outputting `primitive` with vertices of `vertex_size` bytes: the mesh
+// declares the larger of both so both template meshlets and non-template workload groups share one InputMesh
+inline bool
+tessellation_templates_fit(
+    uint32_t group_limit, microsoft::D3D11_SB_TESSELLATOR_DOMAIN domain,
+    microsoft::D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE primitive, uint32_t vertex_size
+) {
+  if (!group_limit ||
+      (domain != microsoft::D3D11_SB_TESSELLATOR_DOMAIN_TRI && domain != microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD) ||
+      (primitive != microsoft::D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW &&
+       primitive != microsoft::D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CCW))
+    return false;
+  uint32_t vertices = std::max(group_limit & 0xffff, tessellation_template_vertices);
+  uint32_t primitives = std::max(group_limit >> 16, tessellation_template_primitives);
+  return mesh_size(vertices, vertex_size, primitives) <= mesh_size_limit;
+}
+
+// raise a smaller group_limit to the template meshlet's size when templates are enabled, so non-template workload
+// groups pack into the mesh memory InputMesh already reserves for templates
+inline uint32_t
+tessellation_group_size_with_templates(uint32_t group_limit, bool templates) {
+  if (!group_limit || !templates)
+    return group_limit;
+  return pack_group_size(
+      std::max(group_limit & 0xffff, tessellation_template_vertices),
+      std::max(group_limit >> 16, tessellation_template_primitives)
+  );
 }
 
 // the largest factor a pipeline tessellates at, and the segments it cuts an edge into at most: the hull shader's

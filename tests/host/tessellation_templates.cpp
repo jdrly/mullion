@@ -198,6 +198,186 @@ main() {
   t::quad_patch uneven;
   if (t::make_patch(uneven, t::partitioning::integer, 8, 8, 8, 9, 8, 8) && t::template_points(uneven))
     fail("a template of unequal points", reference::quad, reference::integer, 9, 1, 0);
+
+  // when templates are enabled, InputMesh already reserves room for a template meshlet (128v / 256p): check that
+  // tessellation_templates_fit keeps the combined InputMesh within mesh_size_limit and that
+  // tessellation_group_size_with_templates raises smaller group limits to pack into that same room
+  {
+    using namespace mullion::dxbc;
+    using namespace microsoft;
+    auto check_limit = [&](const char *what, size_t got, size_t want) {
+      if (got != want)
+        fail(what, reference::quad, reference::integer, 0, got, want);
+    };
+    // 192 B vertices at max factor 17: base group is 40v/80p, raised to 128v/256p (25600 B <= 32768 B)
+    uint32_t base17 = tessellation_group_size(
+        17, D3D11_SB_TESSELLATOR_DOMAIN_QUAD, D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW, 192
+    );
+    check_limit("base group vertices at factor 17", base17 & 0xffff, 40);
+    check_limit("base group primitives at factor 17", base17 >> 16, 80);
+    bool fit17 = tessellation_templates_fit(
+        base17, D3D11_SB_TESSELLATOR_DOMAIN_QUAD, D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW, 192
+    );
+    check_limit("templates fit at factor 17, 192 B", fit17, 1);
+    uint32_t raised17 = tessellation_group_size_with_templates(base17, fit17);
+    check_limit("raised group vertices at factor 17", raised17 & 0xffff, tessellation_template_vertices);
+    check_limit("raised group primitives at factor 17", raised17 >> 16, tessellation_template_primitives);
+    // 236 B vertices at factor 64: base (134v/168p) and template (128v/256p) each fit 32 KB alone, but their combined
+    // InputMesh (134v/256p = 33120 B) exceeds 32768 B, so templates must be refused
+    uint32_t base64 = tessellation_group_size(
+        64, D3D11_SB_TESSELLATOR_DOMAIN_QUAD, D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW, 236
+    );
+    check_limit("base group vertices at factor 64, 236 B", base64 & 0xffff, 134);
+    check_limit("base group primitives at factor 64, 236 B", base64 >> 16, 168);
+    bool fit64 = tessellation_templates_fit(
+        base64, D3D11_SB_TESSELLATOR_DOMAIN_QUAD, D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW, 236
+    );
+    check_limit("templates refused when combined InputMesh exceeds 32 KB", fit64, 0);
+    check_limit(
+        "group limit unchanged when templates refused", tessellation_group_size_with_templates(base64, fit64), base64
+    );
+    // boundary at 248 B (32768 B exact) vs 252 B (33280 B)
+    uint32_t base1_248 = tessellation_group_size(
+        1, D3D11_SB_TESSELLATOR_DOMAIN_TRI, D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CCW, 248
+    );
+    check_limit(
+        "templates fit at 248 B (32768 B exact)",
+        tessellation_templates_fit(
+            base1_248, D3D11_SB_TESSELLATOR_DOMAIN_TRI, D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CCW, 248
+        ),
+        1
+    );
+    uint32_t base1_252 = tessellation_group_size(
+        1, D3D11_SB_TESSELLATOR_DOMAIN_TRI, D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CCW, 252
+    );
+    check_limit(
+        "templates refused at 252 B (33280 B)",
+        tessellation_templates_fit(
+            base1_252, D3D11_SB_TESSELLATOR_DOMAIN_TRI, D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CCW, 252
+        ),
+        0
+    );
+    // sweep domains, primitives, factors and vertex sizes for mesh_size and bit-31 invariants
+    for (auto sb_domain :
+         {D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE, D3D11_SB_TESSELLATOR_DOMAIN_TRI, D3D11_SB_TESSELLATOR_DOMAIN_QUAD})
+      for (auto sb_prim : {D3D11_SB_TESSELLATOR_OUTPUT_POINT, D3D11_SB_TESSELLATOR_OUTPUT_LINE,
+                           D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW, D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CCW})
+        for (uint32_t factor : {1u, 4u, 16u, 17u, 32u, 60u, 61u, 62u, 63u, 64u})
+          for (uint32_t vsize : {16u, 48u, 128u, 192u, 232u, 236u, 240u, 248u, 252u}) {
+            uint32_t base = tessellation_group_size(factor, sb_domain, sb_prim, vsize);
+            bool fit = tessellation_templates_fit(base, sb_domain, sb_prim, vsize);
+            if (sb_domain == D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE ||
+                (sb_prim != D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW &&
+                 sb_prim != D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CCW)) {
+              if (fit)
+                fail(
+                    "templates enabled for non-triangle domain or primitive", reference::quad, reference::integer,
+                    factor, 1, 0
+                );
+              continue;
+            }
+            uint32_t raised = tessellation_group_size_with_templates(base, fit);
+            if (!fit) {
+              if (raised != base)
+                fail(
+                    "group limit changed without templates", reference::quad, reference::integer, factor, raised, base
+                );
+              continue;
+            }
+            uint32_t v = raised & 0xffff, p = raised >> 16;
+            if ((raised & 0x80000000u) || v < tessellation_template_vertices || v > 256 ||
+                p < tessellation_template_primitives || p > mesh_primitive_limit ||
+                v < (base & 0xffff) || p < (base >> 16) || mesh_size(v, vsize, p) > mesh_size_limit)
+              fail("raised group limit violates mesh invariants", reference::quad, reference::integer, factor,
+                   mesh_size(v, vsize, p), mesh_size_limit);
+          }
+
+    // run non-template and interior-template patches at max factor 16 (192 B vertices) with the base vs raised limit:
+    // verify reference triangles, < 31 workloads per group, vertex/primitive bounds, and strictly fewer groups emitted
+    size_t base_non_template_groups = 0, raised_non_template_groups = 0;
+    size_t base_interior_groups = 0, raised_interior_groups = 0;
+    for (Partitioning partitioning :
+         {reference::integer, reference::pow2, reference::fractional_odd, reference::fractional_even}) {
+      auto sb_partitioning = D3D11_SB_TESSELLATOR_PARTITIONING(partitioning + 1);
+      uint32_t factor_int = get_integer_factor(16.0f, sb_partitioning);
+      int capacity = get_max_potential_workload_count(factor_int, D3D11_SB_TESSELLATOR_DOMAIN_QUAD, sb_partitioning);
+      uint32_t base = tessellation_group_size(factor_int, D3D11_SB_TESSELLATOR_DOMAIN_QUAD,
+                                              D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW, 192);
+      bool fit = tessellation_templates_fit(base, D3D11_SB_TESSELLATOR_DOMAIN_QUAD,
+                                            D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW, 192);
+      uint32_t raised = tessellation_group_size_with_templates(base, fit);
+      uint32_t max_v = raised & 0xffff, max_p = raised >> 16;
+      // unequal inside factors (no template) and equal inside with mixed edges (interior template + ring-0 frames)
+      const float patch_cases[2][6] = {
+          {10.0f, 14.0f, 12.0f, 16.0f, 12.0f, 16.0f},
+          {8.0f, 10.0f, 14.0f, 16.0f, 12.0f, 12.0f},
+      };
+      for (int c = 0; c < 2; c++) {
+        const float (&f)[6] = patch_cases[c];
+        auto run_patch = [&](uint32_t glimit, bool check_triangles) -> int {
+          std::vector<t::tess_workload> workloads(capacity);
+          std::vector<int> groups(capacity + 1, -1);
+          int next[5] = {};
+          auto data = (int *)workloads.data();
+          t::generate_workload_quad(
+              0, next, data, capacity, groups.data(), int(glimit | 0x80000000u), int(partitioning), f[4], f[5], f[0],
+              f[1], f[2], f[3], templates
+          );
+          if (check_triangles) {
+            std::multiset<Primitive> got;
+            for (int g = 0; g < next[1]; g++) {
+              int first = groups[g] & 0xffff, end = uint(groups[g]) >> 16;
+              if (!t::is_template(first, end) && (end - first <= 0 || end - first >= 32))
+                fail("workloads in a raised group", reference::quad, partitioning, f[4], end - first, 31);
+              std::vector<Corner> at;
+              while (true) {
+                auto location = t::get_group_location(first, end, at.size(), int4(0, 0, 0, 0), data, templates);
+                if (!location.active)
+                  break;
+                at.push_back(corner(location.uv));
+              }
+              if (at.size() > max_v)
+                fail("vertices in a raised group", reference::quad, partitioning, f[4], at.size(), max_v);
+              metal::recorder lanes;
+              t::Mesh mesh{&lanes};
+              for (int lane = 0; lane < 32; lane++)
+                t::generateGroupTriangle(first, end, data, mesh, nullptr, lane, templates);
+              if (lanes.primitives > max_p)
+                fail("primitives in a raised group", reference::quad, partitioning, f[4], lanes.primitives, max_p);
+              for (uint n = 0; n < lanes.primitives; n++) {
+                Primitive p;
+                for (int k = 0; k < 3; k++) {
+                  uint index = n * 3 + k < lanes.indices.size() ? lanes.indices[n * 3 + k] : ~0u;
+                  p.push_back(index < at.size() ? at[index] : Corner{});
+                }
+                got.insert(primitive(p));
+              }
+            }
+            auto want = expected(reference::quad, partitioning, f);
+            if (got != want)
+              fail("raised group triangles", reference::quad, partitioning, f[4], got.size(), want.size());
+          }
+          return next[1];
+        };
+        int base_groups = run_patch(base, false);
+        int raised_groups = run_patch(raised, true);
+        if (c == 0) {
+          base_non_template_groups += base_groups;
+          raised_non_template_groups += raised_groups;
+        } else {
+          base_interior_groups += base_groups;
+          raised_interior_groups += raised_groups;
+        }
+      }
+    }
+    if (raised_non_template_groups >= base_non_template_groups)
+      fail("raised limit reduced non-template groups", reference::quad, reference::integer, 16,
+           raised_non_template_groups, base_non_template_groups - 1);
+    if (raised_interior_groups >= base_interior_groups)
+      fail("raised limit reduced interior-template ring-0 groups", reference::quad, reference::integer, 16,
+           raised_interior_groups, base_interior_groups - 1);
+  }
+
   if (failures) {
     printf("failed: %u wrong\n", failures);
     return 1;
