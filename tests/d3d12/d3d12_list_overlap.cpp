@@ -13,11 +13,16 @@
 #include <functional>
 #include <iterator>
 
+template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename Data> struct alignas(void *) PsoSubobject {
+  D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = Type;
+  Data data;
+};
+
 static constexpr UINT size = 512, group = 64, repeats = 4;
 // so many iterations a pixel or thread that work after the slow one which did not wait for it would run first
 static constexpr UINT work = 1u << 15;
 static const char hlsl[] = R"hlsl(
-cbuffer Parameters : register(b0) { uint value; uint work; uint mask; };
+cbuffer Parameters : register(b0) { uint value; uint work; uint mask; uint depth_bits; };
 cbuffer Extra : register(b1) { uint cb_val; };
 RWStructuredBuffer<uint> written : register(u0);
 RWStructuredBuffer<uint> read : register(u1);
@@ -25,6 +30,9 @@ StructuredBuffer<uint> source : register(t0);
 struct VsOut { float4 pos : SV_Position; nointerpolation uint val : VALUE; };
 float4 vs(uint id : SV_VertexID) : SV_Position {
   return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1);
+}
+float4 vs_depth(uint id : SV_VertexID) : SV_Position {
+  return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, asfloat(depth_bits), 1);
 }
 VsOut vs_vb(uint val : VALUE, uint id : SV_VertexID) {
   VsOut o;
@@ -80,6 +88,11 @@ enum Case {
   TrailingUploadV10Table,
   TrailingUploadV10LateCBV,
   TrailingUploadV10Reexecute,
+  DsvToggleDsvFirst,
+  DsvToggleNoDsvFirst,
+  DsvPromotionFailClosed,
+  DsvSwitchDepthBounds,
+  ArraySliceOverlap,
   Cases
 };
 static const char *names[] = {
@@ -97,7 +110,12 @@ static const char *names[] = {
     "trailing VB upload past v1.1 non-volatile CBV+SRV tables (immediate hoist and pass continuation)",
     "trailing VB upload past v1.0 CBV+SRV tables (deferred hoist and pass continuation)",
     "trailing upload past v1.0 CBV table with late CreateConstantBufferView after Close (no hoist)",
-    "re-executing a closed list after creating a CBV on its deferred upload target (no hoist on second run)"};
+    "re-executing a closed list after creating a CBV on its deferred upload target (no hoist on second run)",
+    "alternating DSV-on and DSV-off PSOs and OMSetRenderTargets DSV toggles (DSV first, single pass)",
+    "alternating DSV-off and DSV-on PSOs and OMSetRenderTargets DSV toggles (retroactive DSV promotion)",
+    "retroactive DSV promotion fails closed when DSV dimensions are smaller than the open pass",
+    "depth-bounds test recomputes samples after OMSetRenderTargets switches DSV",
+    "distinct 2D texture array slices overlap independently while repeated slice draws preserve order"};
 
 static std::string
 read_file(const std::filesystem::path &path) {
@@ -134,13 +152,14 @@ main(int argc, char **argv) {
   if (!front_end(argc, argv, compiler))
     return 77;
   const std::vector<std::string> defines = {"GROUP=" + std::to_string(group), "SIZE=" + std::to_string(size)};
-  auto vs = compiler.compile(hlsl, "vs", "vs", defines), vs_vb = compiler.compile(hlsl, "vs_vb", "vs", defines),
-       ps = compiler.compile(hlsl, "ps", "ps", defines), write = compiler.compile(hlsl, "write", "ps", defines),
+  auto vs = compiler.compile(hlsl, "vs", "vs", defines), vs_depth = compiler.compile(hlsl, "vs_depth", "vs", defines),
+       vs_vb = compiler.compile(hlsl, "vs_vb", "vs", defines), ps = compiler.compile(hlsl, "ps", "ps", defines),
+       write = compiler.compile(hlsl, "write", "ps", defines),
        read_srv = compiler.compile(hlsl, "read_srv", "ps", defines), ps_vb = compiler.compile(hlsl, "ps_vb", "ps", defines),
        ps_cbv = compiler.compile(hlsl, "ps_cbv", "ps", defines), copy = compiler.compile(hlsl, "copy", "cs", defines),
        fill = compiler.compile(hlsl, "fill", "cs", defines);
-  if (!expect(!vs.empty() && !vs_vb.empty() && !ps.empty() && !write.empty() && !read_srv.empty() && !ps_vb.empty() &&
-                  !ps_cbv.empty() && !copy.empty() && !fill.empty(),
+  if (!expect(!vs.empty() && !vs_depth.empty() && !vs_vb.empty() && !ps.empty() && !write.empty() && !read_srv.empty() &&
+                  !ps_vb.empty() && !ps_cbv.empty() && !copy.empty() && !fill.empty(),
               "HLSL did not compile"))
     return verdict();
 
@@ -153,14 +172,15 @@ main(int argc, char **argv) {
       {D3D12_ROOT_PARAMETER_TYPE_SRV},
       {D3D12_ROOT_PARAMETER_TYPE_CBV},
   };
-  parameters[0].Constants.Num32BitValues = 3;
+  parameters[0].Constants.Num32BitValues = 4;
   parameters[2].Descriptor.ShaderRegister = 1;
   parameters[4].Descriptor.ShaderRegister = 1;
   auto roots = root_signature(
       device.Get(),
       {UINT(std::size(parameters)), parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
   CHECK(roots ? S_OK : E_FAIL);
-  ComPtr<ID3D12PipelineState> writing, writing_masked, reading, reading_vb, reading_cbv, copying, filling, drawing;
+  ComPtr<ID3D12PipelineState> writing, writing_masked, reading, reading_vb, reading_cbv, copying, filling, drawing,
+      drawing_depth, drawing_nodepth, drawing_depth_bounds;
   D3D12_COMPUTE_PIPELINE_STATE_DESC compute_desc{roots.Get(), bytecode(copy)};
   CHECK(device->CreateComputePipelineState(&compute_desc, IID_PPV_ARGS(&copying)));
   compute_desc.CS = bytecode(fill);
@@ -174,6 +194,54 @@ main(int argc, char **argv) {
   desc.RTVFormats[0] = DXGI_FORMAT_R32_UINT;
   desc.SampleDesc = {1, 0};
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&drawing)));
+  {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC dsv_desc = desc;
+    dsv_desc.VS = bytecode(vs_depth);
+    dsv_desc.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    dsv_desc.DepthStencilState.DepthEnable = FALSE;
+    dsv_desc.DepthStencilState.StencilEnable = FALSE;
+    CHECK(device->CreateGraphicsPipelineState(&dsv_desc, IID_PPV_ARGS(&drawing_nodepth)));
+    dsv_desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    dsv_desc.DepthStencilState.DepthEnable = TRUE;
+    dsv_desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    dsv_desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    CHECK(device->CreateGraphicsPipelineState(&dsv_desc, IID_PPV_ARGS(&drawing_depth)));
+  }
+  {
+    ComPtr<ID3D12Device2> device2;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS2 options2{};
+    if (SUCCEEDED(device.As(&device2)) &&
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &options2, sizeof(options2))) &&
+        options2.DepthBoundsTestSupported) {
+      struct {
+        PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature *> rs;
+        PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE> vs;
+        PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
+        PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_BLEND_DESC> blend;
+        PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, D3D12_DEPTH_STENCIL_DESC1> depth;
+        PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> depth_format;
+        PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> targets;
+        PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE> topology;
+        PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> rasterizer;
+      } stream{};
+      stream.rs.data = roots.Get();
+      stream.vs.data = bytecode(vs_depth);
+      stream.ps.data = bytecode(ps);
+      stream.blend.data.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+      stream.depth.data.DepthEnable = TRUE;
+      stream.depth.data.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+      stream.depth.data.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+      stream.depth.data.DepthBoundsTestEnable = TRUE;
+      stream.depth_format.data = DXGI_FORMAT_D32_FLOAT;
+      stream.targets.data.RTFormats[0] = DXGI_FORMAT_R32_UINT;
+      stream.targets.data.NumRenderTargets = 1;
+      stream.topology.data = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+      stream.rasterizer.data = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
+      stream.rasterizer.data.DepthClipEnable = TRUE;
+      D3D12_PIPELINE_STATE_STREAM_DESC stream_desc{sizeof(stream), &stream};
+      CHECK(device2->CreatePipelineState(&stream_desc, IID_PPV_ARGS(&drawing_depth_bounds)));
+    }
+  }
   desc.PS = bytecode(read_srv);
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&reading)));
   desc.PS = bytecode(ps_cbv);
@@ -197,7 +265,7 @@ main(int argc, char **argv) {
       {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
       {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
   };
-  table_params_v10[0].Constants = {0, 0, 3};
+  table_params_v10[0].Constants = {0, 0, 4};
   table_params_v10[1].DescriptorTable = {1, &cbv_range_v10};
   table_params_v10[2].DescriptorTable = {1, &srv_range_v10};
   auto roots_table_v10 = root_signature(
@@ -213,7 +281,7 @@ main(int argc, char **argv) {
       {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
       {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
   };
-  table_params_v11[0].Constants = {0, 0, 3};
+  table_params_v11[0].Constants = {0, 0, 4};
   table_params_v11[1].DescriptorTable = {1, &cbv_range_v11};
   table_params_v11[2].DescriptorTable = {1, &srv_range_v11};
   auto roots_table_v11 = root_signature1(
@@ -299,7 +367,7 @@ main(int argc, char **argv) {
       D3D12_RECT scissor{0, 0, LONG(side), LONG(side)};
       list->RSSetViewports(1, &viewport);
       list->RSSetScissorRects(1, &scissor);
-      UINT constants[] = {i, bench_work, 0};
+      UINT constants[] = {i, bench_work, 0, 0};
       list->SetGraphicsRoot32BitConstants(0, UINT(std::size(constants)), constants, 0);
       list->DrawInstanced(3, 1, 0, 0);
       CHECK(list->Close());
@@ -429,18 +497,102 @@ main(int argc, char **argv) {
     device->CreateShaderResourceView(srv_table_buf.Get(), &srv_desc, table_cpu(1));
   }
   bool cb_table_ready = false, pure_v11_ready = false, pure_v10_ready = false, other_cb_ready = false;
-  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
-  UINT64 image_bytes;
+
+  // depth targets for DSV toggle coalescing and fail-closed promotion cases, plus a 6-slice 2D array for subresource
+  // overlap verification
+  D3D12_CLEAR_VALUE depth_clear{};
+  depth_clear.Format = DXGI_FORMAT_D32_FLOAT;
+  depth_clear.DepthStencil.Depth = 1.0f;
+  depth_clear.DepthStencil.Stencil = 0;
+  D3D12_RESOURCE_DESC depth_desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, size, size, 1, 1, DXGI_FORMAT_D32_FLOAT,
+                                 {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+  D3D12_RESOURCE_DESC small_depth_desc = depth_desc;
+  small_depth_desc.Width = size / 2;
+  small_depth_desc.Height = size / 2;
+  ComPtr<ID3D12Resource> depth, depth_b, small_depth;
+  CHECK(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &depth_desc,
+                                        D3D12_RESOURCE_STATE_DEPTH_WRITE, &depth_clear, IID_PPV_ARGS(&depth)));
+  CHECK(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &depth_desc,
+                                        D3D12_RESOURCE_STATE_DEPTH_WRITE, &depth_clear, IID_PPV_ARGS(&depth_b)));
+  CHECK(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &small_depth_desc,
+                                        D3D12_RESOURCE_STATE_DEPTH_WRITE, &depth_clear, IID_PPV_ARGS(&small_depth)));
+  ComPtr<ID3D12DescriptorHeap> dsv_heap;
+  D3D12_DESCRIPTOR_HEAP_DESC dsv_heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 3};
+  CHECK(device->CreateDescriptorHeap(&dsv_heap_desc, IID_PPV_ARGS(&dsv_heap)));
+  const UINT dsv_step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+  D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle{dsv_heap->GetCPUDescriptorHandleForHeapStart().ptr};
+  D3D12_CPU_DESCRIPTOR_HANDLE small_dsv_handle{dsv_heap->GetCPUDescriptorHandleForHeapStart().ptr + dsv_step};
+  D3D12_CPU_DESCRIPTOR_HANDLE dsv_b_handle{dsv_heap->GetCPUDescriptorHandleForHeapStart().ptr + 2 * dsv_step};
+  device->CreateDepthStencilView(depth.Get(), nullptr, dsv_handle);
+  device->CreateDepthStencilView(small_depth.Get(), nullptr, small_dsv_handle);
+  device->CreateDepthStencilView(depth_b.Get(), nullptr, dsv_b_handle);
+
+  constexpr UINT array_slices = 6;
+  D3D12_RESOURCE_DESC array_desc = color_desc;
+  array_desc.DepthOrArraySize = array_slices;
+  ComPtr<ID3D12Resource> array_tex;
+  CHECK(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &array_desc,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&array_tex)));
+  ComPtr<ID3D12DescriptorHeap> array_rtv_heap;
+  D3D12_DESCRIPTOR_HEAP_DESC array_rtv_heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, array_slices};
+  CHECK(device->CreateDescriptorHeap(&array_rtv_heap_desc, IID_PPV_ARGS(&array_rtv_heap)));
+  const UINT rtv_step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+  D3D12_CPU_DESCRIPTOR_HANDLE array_rtvs[array_slices];
+  for (UINT s = 0; s < array_slices; s++) {
+    array_rtvs[s] = {array_rtv_heap->GetCPUDescriptorHandleForHeapStart().ptr + s * rtv_step};
+    D3D12_RENDER_TARGET_VIEW_DESC slice_rtv{};
+    slice_rtv.Format = DXGI_FORMAT_R32_UINT;
+    slice_rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+    slice_rtv.Texture2DArray.MipSlice = 0;
+    slice_rtv.Texture2DArray.FirstArraySlice = s;
+    slice_rtv.Texture2DArray.ArraySize = 1;
+    device->CreateRenderTargetView(array_tex.Get(), &slice_rtv, array_rtvs[s]);
+  }
+
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint, depth_footprint, small_depth_footprint;
+  UINT64 image_bytes, depth_image_bytes, small_depth_image_bytes;
   device->GetCopyableFootprints(&color_desc, 0, 1, 0, &footprint, nullptr, nullptr, &image_bytes);
-  auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, std::max(image_bytes, bytes), D3D12_RESOURCE_STATE_COPY_DEST);
+  device->GetCopyableFootprints(&depth_desc, 0, 1, 0, &depth_footprint, nullptr, nullptr, &depth_image_bytes);
+  device->GetCopyableFootprints(&small_depth_desc, 0, 1, 0, &small_depth_footprint, nullptr, nullptr,
+                                &small_depth_image_bytes);
+  auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK,
+                         std::max({image_bytes, depth_image_bytes, small_depth_image_bytes, bytes}),
+                         D3D12_RESOURCE_STATE_COPY_DEST);
   CHECK(readback ? S_OK : E_FAIL);
 
-  auto constants = [&](ID3D12GraphicsCommandList *list, bool graphics, UINT value, UINT iterations) {
-    UINT values[] = {value, iterations, 0};
+  auto float_bits = [](float f) {
+    UINT bits = 0;
+    memcpy(&bits, &f, sizeof(bits));
+    return bits;
+  };
+  auto constants = [&](ID3D12GraphicsCommandList *list, bool graphics, UINT value, UINT iterations,
+                       UINT depth_bits = 0) {
+    UINT values[] = {value, iterations, 0, depth_bits};
     if (graphics)
       list->SetGraphicsRoot32BitConstants(0, UINT(std::size(values)), values, 0);
     else
       list->SetComputeRoot32BitConstants(0, UINT(std::size(values)), values, 0);
+  };
+  auto draw_depth = [&](ID3D12GraphicsCommandList *list, ID3D12PipelineState *pipeline,
+                        const D3D12_CPU_DESCRIPTOR_HANDLE *bound_dsv, UINT value, float z, D3D12_RECT scissor,
+                        float vp_size = float(size)) {
+    list->SetPipelineState(pipeline);
+    list->OMSetRenderTargets(1, &rtv, FALSE, bound_dsv);
+    D3D12_VIEWPORT viewport{0, 0, vp_size, vp_size, 0, 1};
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &scissor);
+    constants(list, true, value, 0, float_bits(z));
+    list->DrawInstanced(3, 1, 0, 0);
+  };
+  auto draw_slice = [&](ID3D12GraphicsCommandList *list, UINT slice, UINT value, UINT iterations) {
+    list->SetPipelineState(drawing.Get());
+    list->OMSetRenderTargets(1, &array_rtvs[slice], FALSE, nullptr);
+    D3D12_VIEWPORT viewport{0, 0, float(size), float(size), 0, 1};
+    D3D12_RECT scissor{0, 0, LONG(size), LONG(size)};
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &scissor);
+    constants(list, true, value, iterations);
+    list->DrawInstanced(3, 1, 0, 0);
   };
   auto draw = [&](ID3D12GraphicsCommandList *list, ID3D12PipelineState *pipeline, UINT value, UINT iterations,
                   ID3D12Resource *uav_buf = nullptr, ID3D12Resource *srv_buf = nullptr,
@@ -543,6 +695,12 @@ main(int argc, char **argv) {
       first_case = TrailingUploadV10LateCBV, last_case = TrailingUploadV10LateCBV + 1;
     else if (!strcmp(trace_case, "v10-reexecute"))
       first_case = TrailingUploadV10Reexecute, last_case = TrailingUploadV10Reexecute + 1;
+    else if (!strcmp(trace_case, "dsv-toggle-dsv-first"))
+      first_case = DsvToggleDsvFirst, last_case = DsvToggleDsvFirst + 1;
+    else if (!strcmp(trace_case, "dsv-toggle-no-dsv-first"))
+      first_case = DsvToggleNoDsvFirst, last_case = DsvToggleNoDsvFirst + 1;
+    else if (!strcmp(trace_case, "dsv-promotion-fail-closed"))
+      first_case = DsvPromotionFailClosed, last_case = DsvPromotionFailClosed + 1;
     else {
       expect(false, "unknown trace case: %s", trace_case);
       return verdict();
@@ -617,7 +775,7 @@ main(int argc, char **argv) {
         const float zero[4] = {};
         setup->ClearRenderTargetView(rtv, zero, 0, nullptr);
         CHECK(submit(device.Get(), queue.Get(), setup));
-      } else if (c >= TrailingUploadV11StaticTable) {
+      } else if (c >= TrailingUploadV11StaticTable && c <= TrailingUploadV10Reexecute) {
         BYTE *mapped_up;
         CHECK(table_upload->Map(0, nullptr, (void **)&mapped_up));
         memset(mapped_up, 0, 4 * slice_bytes);
@@ -676,6 +834,34 @@ main(int argc, char **argv) {
         }
         const float zero[4] = {};
         setup->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        CHECK(submit(device.Get(), queue.Get(), setup));
+      } else if (c == DsvPromotionFailClosed) {
+        CHECK(begin(2));
+        auto setup = lists[2].Get();
+        const float zero[4] = {};
+        setup->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        setup->ClearDepthStencilView(small_dsv_handle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+        CHECK(submit(device.Get(), queue.Get(), setup));
+      } else if (c == DsvSwitchDepthBounds) {
+        ComPtr<ID3D12GraphicsCommandList1> list0_1;
+        if (!drawing_depth_bounds || FAILED(lists[0].As(&list0_1))) {
+          if (r == 0)
+            printf("note: skipping depth-bounds DSV switch check (depth bounds test unsupported)\n");
+          break;
+        }
+        CHECK(begin(2));
+        auto setup = lists[2].Get();
+        const float zero[4] = {};
+        setup->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        setup->ClearDepthStencilView(dsv_handle, D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0, 0, nullptr);
+        setup->ClearDepthStencilView(dsv_b_handle, D3D12_CLEAR_FLAG_DEPTH, 0.75f, 0, 0, nullptr);
+        CHECK(submit(device.Get(), queue.Get(), setup));
+      } else if (c == ArraySliceOverlap) {
+        CHECK(begin(2));
+        auto setup = lists[2].Get();
+        const float zero[4] = {};
+        for (UINT s = 0; s < array_slices; s++)
+          setup->ClearRenderTargetView(array_rtvs[s], zero, 0, nullptr);
         CHECK(submit(device.Get(), queue.Get(), setup));
       }
       CHECK(begin(0));
@@ -838,6 +1024,56 @@ main(int argc, char **argv) {
                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
         draw_table_vb(second, roots_table_v10.Get(), reading_vb_table_v10.Get(), 3, reexec_buf->GetGPUVirtualAddress(),
                       0, {LONG(size / 2), 0, LONG(size), LONG(size)});
+      } else if (c == DsvToggleDsvFirst) {
+        // DSV-first pass kept alive across DSV-disabled PSOs and OMSetRenderTargets DSV=nullptr / &dsv toggles
+        const float zero[4] = {};
+        first->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        first->ClearDepthStencilView(dsv_handle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+        draw_depth(first, drawing_depth.Get(), &dsv_handle, value + 1, 0.5f, {0, 0, LONG(size / 2), LONG(size)});
+        draw_depth(first, drawing_nodepth.Get(), nullptr, value + 2, 0.25f, {0, 0, LONG(size / 2), LONG(size / 2)});
+        draw_depth(first, drawing_depth.Get(), &dsv_handle, value + 99, 0.75f, {0, 0, LONG(size / 2), LONG(size / 2)});
+        draw_depth(first, drawing_depth.Get(), &dsv_handle, value + 3, 0.25f,
+                   {LONG(size / 2), 0, LONG(size), LONG(size / 2)});
+        draw_depth(first, drawing_nodepth.Get(), &dsv_handle, value + 4, 0.125f,
+                   {LONG(size / 2), LONG(size / 2), LONG(size), LONG(size)});
+      } else if (c == DsvToggleNoDsvFirst) {
+        // no-DSV-first pass retroactively promotes DSV in place, folds pending depth clear, and patches Draw 1's PSO
+        const float zero[4] = {};
+        first->ClearRenderTargetView(rtv, zero, 0, nullptr);
+        first->ClearDepthStencilView(dsv_handle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+        draw_depth(first, drawing_nodepth.Get(), nullptr, value + 1, 0.125f, {0, 0, LONG(size), LONG(size)});
+        draw_depth(first, drawing_depth.Get(), &dsv_handle, value + 2, 0.5f, {0, 0, LONG(size / 2), LONG(size)});
+        draw_depth(first, drawing_nodepth.Get(), nullptr, value + 3, 0.25f,
+                   {0, LONG(size / 2), LONG(size / 2), LONG(size)});
+        draw_depth(first, drawing_depth.Get(), &dsv_handle, value + 99, 0.75f,
+                   {0, LONG(size / 2), LONG(size / 2), LONG(size)});
+        draw_depth(first, drawing_depth.Get(), &dsv_handle, value + 4, 0.25f,
+                   {LONG(size / 2), 0, LONG(size), LONG(size / 2)});
+      } else if (c == DsvPromotionFailClosed) {
+        // smaller DSV than open pass dimensions must fail closed and split into 2 render passes
+        draw_depth(first, drawing_nodepth.Get(), nullptr, value + 1, 0.125f, {0, 0, LONG(size), LONG(size)});
+        draw_depth(first, drawing_depth.Get(), &small_dsv_handle, value + 2, 0.5f,
+                   {0, 0, LONG(size / 2), LONG(size / 2)}, float(size / 2));
+      } else if (c == DsvSwitchDepthBounds) {
+        // switching from depth A (0.25, in [0.1, 0.4]) to depth B (0.75, out of [0.1, 0.4]) without depth writes
+        // must recompute emulated depth-bounds samples for B instead of reusing A's samples
+        ComPtr<ID3D12GraphicsCommandList1> list0_1;
+        CHECK(lists[0].As(&list0_1));
+        list0_1->OMSetDepthBounds(0.1f, 0.4f);
+        draw_depth(first, drawing_depth_bounds.Get(), &dsv_handle, value + 1, 0.5f,
+                   {0, 0, LONG(size / 2), LONG(size)});
+        draw_depth(first, drawing_depth_bounds.Get(), &dsv_b_handle, value + 99, 0.5f,
+                   {LONG(size / 2), 0, LONG(size), LONG(size / 2)});
+        list0_1->OMSetDepthBounds(0.6f, 0.9f);
+        draw_depth(first, drawing_depth_bounds.Get(), &dsv_b_handle, value + 2, 0.5f,
+                   {LONG(size / 2), LONG(size / 2), LONG(size), LONG(size)});
+      } else if (c == ArraySliceOverlap) {
+        // distinct slices of a 2D texture array do not trigger false Shared overlap, while repeated draws to slice 2
+        // still serialize so the quick draw overwrites the slow draw
+        draw_slice(first, 2, value + 100, work);
+        for (UINT s : {0u, 1u, 3u, 4u, 5u})
+          draw_slice(first, s, value + 1 + s, 0);
+        draw_slice(first, 2, value + 200, 0);
       } else {
         // a dispatch ignores the pixel waits of the draws before it: only an ordered pass waits for their pixels' UAV
         // writes. the barrier ends the draws' pass
@@ -860,7 +1096,9 @@ main(int argc, char **argv) {
       if (c == Calls || c == CallsDispatchThenDraw || c == CallsReadThenWrite) {
         queue->ExecuteCommandLists(1, ran);
         CHECK(run(1, ran + 1));
-      } else if (c == MidPassUpload || c == MidPassUploadCoalesce || c == MidPassUploadRootCBV) {
+      } else if (c == MidPassUpload || c == MidPassUploadCoalesce || c == MidPassUploadRootCBV ||
+                 c == DsvToggleDsvFirst || c == DsvToggleNoDsvFirst || c == DsvPromotionFailClosed ||
+                 c == DsvSwitchDepthBounds || c == ArraySliceOverlap) {
         CHECK(run(1, ran));
       } else if (c == MidPassUploadCoalesceConflict || c == MidPassUploadRootCBVConflict) {
         CHECK(run(1, ran));
@@ -885,6 +1123,35 @@ main(int argc, char **argv) {
         CHECK(run(2, ran));
       } else {
         CHECK(run(2, ran));
+      }
+      if (c == ArraySliceOverlap) {
+        for (UINT s = 0; s < array_slices; s++) {
+          CHECK(forget(readback.Get()));
+          CHECK(begin(2));
+          auto back = lists[2].Get();
+          transition(back, array_tex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          D3D12_TEXTURE_COPY_LOCATION src{array_tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+          src.SubresourceIndex = s;
+          D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+          dst.PlacedFootprint = footprint;
+          back->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+          transition(back, array_tex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+          CHECK(submit(device.Get(), queue.Get(), back));
+          BYTE *mapped;
+          CHECK(readback->Map(0, nullptr, (void **)&mapped));
+          const UINT want = s == 2 ? value + 200 : value + 1 + s;
+          UINT wrong = 0, got_first = 0;
+          for (UINT e = 0; e < elements; e++) {
+            UINT got, x = e % size, y = e / size;
+            memcpy(&got, mapped + y * footprint.Footprint.RowPitch + x * sizeof(UINT), sizeof(UINT));
+            if (got != want && !wrong++)
+              got_first = got;
+          }
+          readback->Unmap(0, nullptr);
+          expect(!wrong, "repeat %u slice %u: %u of %u wrong, the first %u, want %u", r, s, wrong, elements, got_first,
+                 want);
+        }
+        continue;
       }
       CHECK(forget(readback.Get()));
       CHECK(begin(2));
@@ -926,6 +1193,14 @@ main(int argc, char **argv) {
           want = x < size / 2 ? value + 1 : value + 20;
         else if (c == TrailingUploadV10LateCBV || c == TrailingUploadV10Reexecute)
           want = x < size / 2 ? value + 1 : value + 99;
+        else if (c == DsvToggleDsvFirst)
+          want = x < size / 2 ? (y < size / 2 ? value + 2 : value + 1) : (y < size / 2 ? value + 3 : value + 4);
+        else if (c == DsvToggleNoDsvFirst)
+          want = x < size / 2 ? (y < size / 2 ? value + 2 : value + 3) : (y < size / 2 ? value + 4 : value + 1);
+        else if (c == DsvPromotionFailClosed)
+          want = (x < size / 2 && y < size / 2) ? value + 2 : value + 1;
+        else if (c == DsvSwitchDepthBounds)
+          want = x < size / 2 ? value + 1 : (y < size / 2 ? 0u : value + 2);
         auto offset = reads_color ? y * footprint.Footprint.RowPitch + x * sizeof(UINT) : e * sizeof(UINT);
         memcpy(&got, mapped + offset, sizeof(UINT));
         if (got != want && !wrong++)
@@ -933,6 +1208,40 @@ main(int argc, char **argv) {
       }
       readback->Unmap(0, nullptr);
       expect(!wrong, "repeat %u: %u of %u wrong, the first %u, want %u", r, wrong, elements, got_first, want_first);
+      if (c == DsvToggleDsvFirst || c == DsvToggleNoDsvFirst || c == DsvPromotionFailClosed) {
+        ID3D12Resource *depth_src = c == DsvPromotionFailClosed ? small_depth.Get() : depth.Get();
+        const auto &dfp = c == DsvPromotionFailClosed ? small_depth_footprint : depth_footprint;
+        const UINT dw = c == DsvPromotionFailClosed ? size / 2 : size;
+        const UINT dh = dw;
+        CHECK(forget(readback.Get()));
+        CHECK(begin(2));
+        auto dback = lists[2].Get();
+        transition(dback, depth_src, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION dsrc{depth_src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION ddst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        ddst.PlacedFootprint = dfp;
+        dback->CopyTextureRegion(&ddst, 0, 0, 0, &dsrc, nullptr);
+        transition(dback, depth_src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        CHECK(submit(device.Get(), queue.Get(), dback));
+        BYTE *dmapped;
+        CHECK(readback->Map(0, nullptr, (void **)&dmapped));
+        UINT dwrong = 0;
+        float dgot_first = 0.0f, dwant_first = 0.0f;
+        for (UINT y = 0; y < dh; y++) {
+          for (UINT x = 0; x < dw; x++) {
+            float got = 0.0f;
+            memcpy(&got, dmapped + y * dfp.Footprint.RowPitch + x * sizeof(float), sizeof(float));
+            float want = 0.5f;
+            if (c != DsvPromotionFailClosed)
+              want = x < size / 2 ? 0.5f : (y < size / 2 ? 0.25f : 1.0f);
+            if (got != want && !dwrong++)
+              dgot_first = got, dwant_first = want;
+          }
+        }
+        readback->Unmap(0, nullptr);
+        expect(!dwrong, "repeat %u depth: %u of %u wrong, the first %g, want %g", r, dwrong, dw * dh, dgot_first,
+               dwant_first);
+      }
     }
   }
 
@@ -971,6 +1280,9 @@ main(int argc, char **argv) {
             {"trace-v10-table", 1},
             {"trace-v10-late-cbv", 2},
             {"trace-v10-reexecute", 3},
+            {"trace-dsv-toggle-dsv-first", 1},
+            {"trace-dsv-toggle-no-dsv-first", 1},
+            {"trace-dsv-promotion-fail-closed", 2},
         };
         for (const auto &tc : checks) {
           step("pass trace: %s", tc.arg);
