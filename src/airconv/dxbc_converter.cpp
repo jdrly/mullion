@@ -2115,12 +2115,21 @@ static int SM50InitializeUncached(
       "meta_cb" + std::to_string(range_id),
       GetArgumentIndex(SM50BindingType::ConstantBuffer, range_id) + 1
     );
+    uint32_t cb_flags = MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS;
+    const bool cb_dynamic = cbv.dynamic_indexed || cbv.range.size != 1 || cbv.size_in_vec4 == 0;
+    if (cb_dynamic)
+      cb_flags |= MTL_SM50_SHADER_ARGUMENT_DYNAMIC_INDEXED;
+    const uint32_t cb_bytes =
+        cb_dynamic ? 0u : uint32_t(std::min<uint64_t>(uint64_t(cbv.size_in_vec4) * 16, kMaxConstantBufferBytes));
     sm50_shader->args_reflection_cbuffer.push_back({
       .Type = SM50BindingType::ConstantBuffer,
       .SM50BindingSlot = range_id,
-      .Flags =
-        MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS,
+      .Flags = (MTL_SM50_SHADER_ARGUMENT_FLAG)cb_flags,
       .StructurePtrOffset = cbv.arg_index,
+      .Register = cbv.range.lower_bound,
+      .Space = cbv.range.space,
+      .RangeSize = cbv.range.size,
+      .ConstantBufferSize = cb_bytes,
     });
     binding_cbuffer_mask |= (1 << range_id);
   }

@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 160
+#define AIRCONV_VERSION 161
 
 #ifdef __cplusplus
 #include <string>
@@ -85,6 +85,7 @@ enum MTL_SM50_SHADER_ARGUMENT_FLAG : uint32_t {
   MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET = 1 << 5,
   MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY = 1 << 6,
   MTL_SM50_SHADER_ARGUMENT_TEXTURE_MULTISAMPLE = 1 << 7,
+  MTL_SM50_SHADER_ARGUMENT_DYNAMIC_INDEXED = 1 << 8,
   MTL_SM50_SHADER_ARGUMENT_READ_ACCESS = 1 << 10,
   MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS = 1 << 11,
 };
@@ -111,6 +112,12 @@ struct MTL_SM50_SHADER_ARGUMENT {
   uint32_t SM50BindingSlot;
   enum MTL_SM50_SHADER_ARGUMENT_FLAG Flags;
   uint32_t StructurePtrOffset;
+  /* Constant-buffer binding metadata (populated for SM50BindingType::ConstantBuffer; 0 otherwise).
+     ConstantBufferSize is the conservative byte size in bytes, or 0 if unknown or dynamically indexed. */
+  uint32_t Register;
+  uint32_t Space;
+  uint32_t RangeSize;
+  uint32_t ConstantBufferSize;
 };
 
 enum MTL_TESSELLATOR_OUTPUT_PRIMITIVE {

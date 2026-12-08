@@ -361,6 +361,8 @@ read_control_flow(
               {.range_id = RangeID, .lower_bound = LB, .size = RangeSize, .space = Inst.m_ConstantBufferDecl.Space},
           .size_in_vec4 = CBufferSize,
           .arg_index = 0, // set it later
+          .dynamic_indexed =
+              Inst.m_ConstantBufferDecl.AccessPattern == D3D10_SB_CONSTANT_BUFFER_DYNAMIC_INDEXED || RangeSize != 1,
       };
       break;
     }

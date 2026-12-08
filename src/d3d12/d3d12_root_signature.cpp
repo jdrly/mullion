@@ -410,6 +410,7 @@ struct RootSignatureSlots {
   std::vector<uint32_t> qword_offsets;
   std::vector<D3D12_ROOT_PARAMETER_TYPE> types;
   std::vector<uint32_t> constants;
+  std::vector<MTLD3D12RootSignature::RootDescriptorBinding> descriptors;
   uint32_t qwords = 0;
 };
 
@@ -423,15 +424,20 @@ CalculateRootSignatureQwordOffsets(const D3D12_ROOT_SIGNATURE_DESC1 &Desc) {
     switch (Parameter.ParameterType) {
     case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
       slots.qword_offsets.push_back(slots.qwords++);
+      slots.descriptors.push_back({0, 0, Parameter.ShaderVisibility});
       break;
     case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
       slots.qword_offsets.push_back(slots.qwords);
       slots.qwords += (Parameter.Constants.Num32BitValues / 2) + (Parameter.Constants.Num32BitValues & 1);
+      slots.descriptors.push_back({Parameter.Constants.ShaderRegister, Parameter.Constants.RegisterSpace,
+                                   Parameter.ShaderVisibility});
       break;
     case D3D12_ROOT_PARAMETER_TYPE_CBV:
     case D3D12_ROOT_PARAMETER_TYPE_SRV:
     case D3D12_ROOT_PARAMETER_TYPE_UAV:
       slots.qword_offsets.push_back(slots.qwords++);
+      slots.descriptors.push_back({Parameter.Descriptor.ShaderRegister, Parameter.Descriptor.RegisterSpace,
+                                   Parameter.ShaderVisibility});
       break;
     default:
       continue;
@@ -452,6 +458,7 @@ class MTLD3D12RootSignatureImpl : public MTLD3D12DeviceChild<MTLD3D12RootSignatu
   std::vector<uint32_t> qword_offsets_;
   std::vector<D3D12_ROOT_PARAMETER_TYPE> slot_types_;
   std::vector<uint32_t> slot_constants_;
+  std::vector<RootDescriptorBinding> slot_descriptors_;
   std::vector<TableViewRange> table_view_ranges_;
 
   std::vector<Rc<Sampler>> static_samplers_; // which is not really "static"
@@ -739,6 +746,7 @@ public:
     qword_offsets_ = std::move(slots.qword_offsets);
     slot_types_ = std::move(slots.types);
     slot_constants_ = std::move(slots.constants);
+    slot_descriptors_ = std::move(slots.descriptors);
     auto total_qwords = slots.qwords;
     /* after the parameters, in the order the shader compiler declares them (dxbc_binding_rootsig.cpp) */
     if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) {
@@ -758,6 +766,7 @@ public:
     SlotQwordOffsets = qword_offsets_.data();
     SlotTypes = slot_types_.data();
     SlotConstants = slot_constants_.data();
+    SlotDescriptors = slot_descriptors_.data();
     TableViewRanges = table_view_ranges_;
     // the first parameter of constants a pixel shader can read, which MULLION_SPECIALIZE specializes it on
     for (UINT i = 0; i < desc.NumParameters && i < ParameterSlots; i++) {
