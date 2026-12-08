@@ -31,6 +31,9 @@ test('host_budget', executable('host_budget', 'budget.cpp', override_options : [
 test('host_buffer_pool',
      executable('host_buffer_pool', 'buffer_pool.cpp', override_options : ['cpp_std=c++20'], native : true),
      suite : 'host')
+test('host_fence_poll',
+     executable('host_fence_poll', 'fence_poll.cpp', override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host')
 test('host_residency_tracker',
      executable('host_residency_tracker', 'residency_tracker.cpp', override_options : ['cpp_std=c++20'], native : true),
      suite : 'host')

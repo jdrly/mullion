@@ -135,6 +135,7 @@ struct RenderTargetBarrier {
   uint32_t subresource = 0;
   uint32_t state = 0;
   bool is_dsv = false;
+  bool single_subresource = false;
 };
 
 struct RenderEncoderData : EncoderData {
