@@ -18,8 +18,10 @@
 
 #include "d3d12_device.hpp"
 #include "d3d12_device_child.hpp"
+#include "d3d12_fence_poll.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
+#include <chrono>
 #include <set>
 
 namespace mullion {
@@ -136,6 +138,7 @@ class MTLD3D12FenceImpl : public MTLD3D12DeviceChild<MTLD3D12Fence> {
   std::shared_ptr<Completion> completion_ = std::make_shared<Completion>();
   // the registered name of a shared fence's mach port, which its handles carry; empty for a fence that is not shared
   char mach_port_name_[54] = {};
+  FencePollPolicy poll_policy_{};
 
 public:
   MTLD3D12FenceImpl(
@@ -229,10 +232,25 @@ public:
     // "if the device has been removed, the return value will be UINT64_MAX" (ID3D12Fence::GetCompletedValue)
     if (FAILED(device_->RemovedReason()))
       return UINT64_MAX;
-    if (pending_signals.load(std::memory_order_acquire) > 0)
-      FlushBatchedCommandQueues(device_);
     auto &event = completion_->event;
-    return event ? event.signaledValue() : completion->value.load();
+    auto read_value = [&] { return event ? event.signaledValue() : completion->value.load(); };
+    if (pending_signals.load(std::memory_order_acquire) == 0) {
+      poll_policy_.ResetIfActive();
+      return read_value();
+    }
+    uint64_t completed = read_value();
+    static const auto clock_base = std::chrono::steady_clock::now();
+    const auto elapsed = std::chrono::steady_clock::now() - clock_base;
+    const uint64_t now_ns = elapsed.count() > 0
+                                ? static_cast<uint64_t>(
+                                      std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()
+                                  )
+                                : 0;
+    if (poll_policy_.Observe(completed, signal_epoch.load(std::memory_order_relaxed), now_ns)) {
+      FlushBatchedCommandQueues(device_);
+      completed = read_value();
+    }
+    return completed;
   }
 
   HRESULT STDMETHODCALLTYPE

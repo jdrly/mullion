@@ -597,7 +597,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   static bool
   NormalizeTargetBarrierTexture(
-      ID3D12Resource *pResource, UINT subresource, obj_handle_t &out_tex, uint32_t &out_subresource
+      ID3D12Resource *pResource, UINT subresource, obj_handle_t &out_tex, uint32_t &out_subresource,
+      bool &out_single_subresource
   ) {
     if (!pResource)
       return false;
@@ -613,10 +614,12 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       return false;
     const auto planar = DepthStencilPlanarFlags(tex->pixelFormat());
     const bool multi_plane = planar == (D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL);
-    if (subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && SingleSubresource(tex) && !multi_plane)
+    const bool single = SingleSubresource(tex);
+    if (subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && single && !multi_plane)
       subresource = 0;
     out_tex = handle;
     out_subresource = subresource;
+    out_single_subresource = single;
     return true;
   }
 
@@ -5432,10 +5435,11 @@ public:
             continue;
           obj_handle_t tex_handle = 0;
           uint32_t norm_sub = 0;
+          bool single_sub = false;
           if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
               (barrier.Flags & (D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY | D3D12_RESOURCE_BARRIER_FLAG_END_ONLY)) ||
               !NormalizeTargetBarrierTexture(barrier.Transition.pResource, barrier.Transition.Subresource, tex_handle,
-                                             norm_sub)) {
+                                             norm_sub, single_sub)) {
             all_acquires = false;
             break;
           }
@@ -5445,7 +5449,8 @@ public:
                               barrier.Transition.StateBefore != D3D12_RESOURCE_STATE_DEPTH_WRITE;
           if ((!to_rtv && !to_dsv) ||
               !AppendUniqueTargetBarrier(next_acquires, next_count,
-                                         {tex_handle, norm_sub, uint32_t(barrier.Transition.StateBefore), to_dsv})) {
+                                         {tex_handle, norm_sub, uint32_t(barrier.Transition.StateBefore), to_dsv,
+                                          single_sub})) {
             all_acquires = false;
             break;
           }
@@ -5509,9 +5514,10 @@ public:
           }
           obj_handle_t tex_handle = 0;
           uint32_t norm_sub = 0;
+          bool single_sub = false;
           if (pass_trailing_target_rest_blocked_ ||
               !NormalizeTargetBarrierTexture(barrier.Transition.pResource, barrier.Transition.Subresource, tex_handle,
-                                             norm_sub)) {
+                                             norm_sub, single_sub)) {
             all_classified = false;
             break;
           }
@@ -5519,7 +5525,8 @@ public:
                                 barrier.Transition.StateAfter != D3D12_RESOURCE_STATE_RENDER_TARGET;
           const bool from_dsv = barrier.Transition.StateBefore == D3D12_RESOURCE_STATE_DEPTH_WRITE &&
                                 barrier.Transition.StateAfter != D3D12_RESOURCE_STATE_DEPTH_WRITE;
-          const RenderTargetBarrier tb{tex_handle, norm_sub, uint32_t(barrier.Transition.StateAfter), from_dsv};
+          const RenderTargetBarrier tb{tex_handle, norm_sub, uint32_t(barrier.Transition.StateAfter), from_dsv,
+                                       single_sub};
           if ((!from_rtv && !from_dsv) || !TargetBarrierMatchesOpenPass(plain_render, tb) ||
               !AppendUniqueTargetBarrier(next_rest, next_rest_count, tb)) {
             all_classified = false;

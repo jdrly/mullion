@@ -624,6 +624,8 @@ public:
   std::vector<Opener> openers;
   // queue Signal calls for this fence whose command buffer is not yet committed (batched submission)
   std::atomic<uint32_t> pending_signals{0};
+  // incremented on each batched queue Signal so one-shot GetCompletedValue() polls between submissions do not shatter
+  std::atomic<uint32_t> signal_epoch{0};
   // flushes batched queues on `device` when a Signal on this fence has not been committed yet
   inline void FlushIfPending(MTLD3D12Device *device);
   virtual bool IsShared() const = 0;
