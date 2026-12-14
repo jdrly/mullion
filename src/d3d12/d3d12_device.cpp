@@ -582,7 +582,7 @@ public:
   }
 
   uint64_t
-  GetGPUModel() {
+  GetGPUModel() override {
     return gpu_model_;
   }
 
