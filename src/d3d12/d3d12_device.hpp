@@ -845,8 +845,6 @@ public:
       ArchivePipeline(made, pipeline);
     return made;
   }
-  // the device's archive in shards, the last one added to, opened when the first pipeline is made; none without a
-  // shader cache (ShaderCacheDirectory)
   virtual std::span<const obj_handle_t> PipelineArchives() = 0;
   // a pipeline made with keep_for_binary_archive, for the archive's thread to add, and the key of the D3D12 pipeline
   // it is made for (PipelineKey), recorded once its file is written (InArchive)
@@ -864,7 +862,6 @@ public:
     else
       pipeline->at_draw = true; // jdrly/mullion: ARCHIVEDRAW
   }
-  // pipelines are looked up under it shared, and the archive is written under it whole
   mullion::shared_mutex archive_lock;
   // Metal 4's flexible pipelines (MULLION_D3D12_FLEXIBLE=1 turns them on): one pipeline of each state but its targets'
   // formats, write masks and blending, compiled once while a pipeline holds it, and its specializations to those
