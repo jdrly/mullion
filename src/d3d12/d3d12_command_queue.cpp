@@ -914,9 +914,9 @@ private:
   std::function<void(WMT::MTL4CommandQueue)>
   Settle(const Tiling &tiling, MTLD3D12Resource *resource) {
     if (!tiling.texture)
-      return [this, res = Com(resource)](WMT::MTL4CommandQueue queue) {
+      return [tile = device_->SpareTile(), res = Com(resource)](WMT::MTL4CommandQueue queue) {
         auto buffer = res->buffer->current();
-        queue.updateMappings(buffer->buffer(), false, device_->SpareTile(), std::vector<WMTSparseBufferMapping>{
+        queue.updateMappings(buffer->buffer(), false, tile, std::vector<WMTSparseBufferMapping>{
             {WMTSparseMappingModeMap, buffer->sparse_tile_count, 1, 0}});
       };
     auto &mapped = resource->mapped_tiles;
@@ -928,10 +928,10 @@ private:
         queue.copyMappings(texture, texture, true, std::vector<WMTSparseTextureMappingCopy>{
             {at.origin, at.size, at.level, at.slice, at.origin, at.level, at.slice}});
       };
-    return [this, res = Com(resource), at](WMT::MTL4CommandQueue queue) mutable {
+    return [tile = device_->SpareTile(), res = Com(resource), at](WMT::MTL4CommandQueue queue) mutable {
       for (auto mode : {WMTSparseMappingModeMap, WMTSparseMappingModeUnmap}) {
         at.mode = mode;
-        queue.updateMappings(res->texture->current()->texture(), true, device_->SpareTile(), std::vector{at});
+        queue.updateMappings(res->texture->current()->texture(), true, tile, std::vector{at});
       }
     };
   }

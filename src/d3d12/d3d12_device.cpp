@@ -55,6 +55,7 @@ namespace mullion {
 // its frame time is measured (docs/swtor/README.md). Read once per process; it is a compile flag, so the shader
 // cache keys on it
 static sw::Switch<bool> kGuardStaticRanges{"MULLION_D3D12_GUARD_STATIC_RANGES", false, sw::exactlyOne};
+static sw::Switch<bool> kQueueResidency{"MULLION_D3D12_QUEUE_RESIDENCY", false, sw::exactlyOne};
 static sw::Switch<bool> kAsyncArchive{"MULLION_D3D12_ASYNC_ARCHIVE", false, sw::exactlyOne};
 
 // jdrly/mullion: ARCHIVEDRAW after STATS (docs/swtor/README.md): the pipelines made at their first draw from the
@@ -355,7 +356,6 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   uint64_t late_pipelines_ = 0;
   double pipeline_ms_ = 0, longest_pipeline_ms_ = 0;
   mullion::mutex acceleration_structure_lock_;
-  std::map<uint64_t, std::shared_ptr<AccelerationStructure>> acceleration_structures_;
   // compacted sizes are uint64s of shared buffers the GPU writes
   std::vector<WMT::Reference<WMT::Buffer>> compacted_size_buffers_;
   std::vector<CompactedSize> free_compacted_sizes_;
@@ -363,6 +363,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   std::vector<uint32_t> free_ray_functions_;
   uint32_t next_ray_function_ = SM50_RAY_FUNCTION_FIRST_SHADER;
   WMT::Reference<WMT::ResidencySet> residency_set_;
+  mullion::mutex spare_tile_lock_;
   WMT::Reference<WMT::Heap> spare_tile_;
   // SparseTailHolds' answers, by texture type, pixel format, size, mips and page size
   mullion::mutex sparse_tails_lock_;
@@ -373,6 +374,56 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   compression::Textures textures_;
   // allocations were added or removed since the set was last committed (CommitResidency)
   bool residency_dirty_ = false;
+  const bool queue_residency_ = kQueueResidency();
+  mullion::mutex residency_changes_lock_;
+  std::vector<WMT::Reference<WMT::Allocation>> residency_additions_;
+  std::map<uint64_t, std::shared_ptr<AccelerationStructure>> acceleration_structures_;
+
+  void
+  AddResidency(WMT::Allocation allocation) {
+    if (queue_residency_) {
+      std::lock_guard lock(residency_changes_lock_);
+      residency_additions_.emplace_back(allocation);
+      return;
+    }
+    std::lock_guard lock(residency_lock_);
+    residency_set_.addAllocations(&allocation, 1);
+    residency_dirty_ = true;
+  }
+
+  void
+  RemoveResidency(WMT::Allocation allocation) {
+    if (queue_residency_) {
+      WMT::Reference<WMT::Allocation> removed;
+      std::lock_guard lock(residency_changes_lock_);
+      auto listed = std::find_if(residency_additions_.begin(), residency_additions_.end(),
+                                 [&](auto &added) { return added.handle == allocation.handle; });
+      if (listed != residency_additions_.end()) {
+        removed = std::move(*listed);
+        if (listed != residency_additions_.end() - 1)
+          *listed = std::move(residency_additions_.back());
+        residency_additions_.pop_back();
+        return;
+      }
+    }
+    std::lock_guard lock(residency_lock_);
+    residency_set_.removeAllocations(&allocation, 1);
+    residency_dirty_ = true;
+  }
+
+  void
+  ApplyResidencyChanges(std::vector<WMT::Reference<WMT::Allocation>> &additions) {
+    {
+      std::lock_guard lock(residency_changes_lock_);
+      additions.swap(residency_additions_);
+    }
+    if (additions.empty())
+      return;
+    std::vector<WMT::Allocation> run(additions.begin(), additions.end());
+    residency_set_.addAllocations(run.data(), run.size());
+    residency_dirty_ = true;
+  }
+
   // the buffers by GPU address and the sparse ones' mapped tiles, under a lock of their own: every index buffer, root
   // view and immediate write looks an address up, and none of them should wait on residency_lock_, which a queue holds
   // across the residency set's commit (a kernel call)
@@ -584,6 +635,10 @@ public:
     auto encoder = cmdbuf.accelerationStructureCommandEncoder();
     encoder.encodeCommands((const wmtcmd_accelerationstructure_nop *)&build);
     encoder.endEncoding();
+    if (queue_residency_) {
+      Logger::info("Mullion: queueResidency=1");
+      CommitResidency(nullptr);
+    }
     cmdbuf.commit();
     cmdbuf.waitUntilCompleted();
     nothing->structure = null_scene_->header.structure;
@@ -2799,7 +2854,10 @@ public:
   CommitResidency(late_fence::Phase *phase) final {
     if (phase)
       phase->store("residency-lock", std::memory_order_relaxed);
+    std::vector<WMT::Reference<WMT::Allocation>> additions;
     std::unique_lock<mullion::mutex> lock(residency_lock_);
+    if (queue_residency_)
+      ApplyResidencyChanges(additions);
     if (std::exchange(residency_dirty_, false)) {
       if (phase)
         phase->store("residency-dirty", std::memory_order_relaxed);
@@ -2893,17 +2951,13 @@ public:
 
   HRESULT
   RegisterResidency(WMT::Allocation allocation) {
-    std::unique_lock<mullion::mutex> lock(residency_lock_);
-    residency_set_.addAllocations(&allocation, 1);
-    residency_dirty_ = true;
+    AddResidency(allocation);
     return S_OK;
   }
 
   HRESULT
   UnregisterResidency(WMT::Allocation allocation) {
-    std::unique_lock<mullion::mutex> lock(residency_lock_);
-    residency_set_.removeAllocations(&allocation, 1);
-    residency_dirty_ = true;
+    RemoveResidency(allocation);
     return S_OK;
   }
 
@@ -2920,10 +2974,7 @@ public:
     }
     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
       return S_OK;
-    std::unique_lock<mullion::mutex> lock(residency_lock_);
-    auto buffer = allocation->buffer();
-    residency_set_.addAllocations(&buffer, 1);
-    residency_dirty_ = true;
+    AddResidency(allocation->buffer());
     return S_OK;
   }
 
@@ -3086,16 +3137,14 @@ public:
 
   WMT::Heap
   SpareTile() final {
-    std::unique_lock<mullion::mutex> lock(residency_lock_);
+    std::unique_lock<mullion::mutex> lock(spare_tile_lock_);
     if (!spare_tile_) {
       WMTHeapInfo info{};
       info.sparse_page_size = sparse_page_size_;
       info.size = GetMTLDevice().sparseTileSizeInBytes(info.sparse_page_size);
       info.type = WMTHeapTypePlacement;
       spare_tile_ = GetMTLDevice().newHeap(info);
-      WMT::Allocation tile = spare_tile_;
-      residency_set_.addAllocations(&tile, 1);
-      residency_dirty_ = true;
+      AddResidency(spare_tile_);
     }
     return spare_tile_;
   }
