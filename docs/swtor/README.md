@@ -1050,6 +1050,19 @@ minutes to build; push nothing else while that runs. GitHub lets a pull request'
 `swtor-on-mac`. When `.github/swtor/toolchain.zsh` builds LLVM differently, raise `LLVM_BUILD` in the workflow so the
 old cache isn't used.
 
+**Compiler cache and shared host cache.** `build-macos` compiles through pinned `ccache` (`.github/swtor/ccache.zsh setup x86_64 build-win64.txt`):
+a pull request restores the newest cache of its toolchain (`ccache-x86_64-<id>-`), while a push to `swtor-on-mac`
+always compiles through an empty cache and saves it under its commit so published builds are compiled fresh. Locally,
+`.github/swtor/ccache.zsh local` shares `${MULLION_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/mullion}/ccache` across
+worktrees (`CCACHE_MAXSIZE=10G`, `CCACHE_BASEDIR=$PWD`, `CCACHE_NOHASHDIR=true`, `CCACHE_SLOPPINESS=time_macros`,
+bypassed when `CCACHE_DISABLE` is set or `MULLION_NO_CCACHE=1`; `meson.build` defines no precompiled headers),
+`.github/swtor/ccache.zsh stats` prints cache statistics, and `.github/swtor/toolchain.zsh` shares content-stamped
+downloads (`downloads/<sha256>/`), unpacked/built toolchains (`deps/wine-*`, `deps/llvm-mingw-*`, `deps/llvm-*`), and
+bare git mirrors (`mirrors/*.git`, preserving unchanged file mtimes on submodule re-apply via `git read-tree --reset -u`)
+under atomic `mkdir` locks. For fast local verification, `tools/verify.sh --scope auto|docs|ci|airconv|d3d12|tests|full`
+classifies the diff against `origin/swtor-on-mac` and runs only the touched checks and portable host tests via shared
+`ccache`.
+
 **Warnings.** The step prints every distinct warning of the build. When a change removes a warning or has to keep a new
 one, copy that list into `.github/swtor/warnings-x86_64.txt` in the same pull request.
 

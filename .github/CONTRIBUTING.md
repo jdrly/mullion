@@ -81,6 +81,27 @@ The review ends with `APPROVE` or `CHANGES REQUESTED`. A pull request merges wit
 open `Blocker` or `High`. Code added after an approval is reviewed again. `Medium` and `Low` findings may merge with a
 follow-up.
 
+## Local builds, shared cache and lean verification
+
+- **Shared host cache (`MULLION_CACHE_DIR`).** Local builds and host tests share one host cache under
+  `${MULLION_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/mullion}` across worktrees (never per-worktree):
+  - Run `eval "$(.github/swtor/ccache.zsh local [build-win64.txt])"` before local `meson setup` / `meson compile` to
+    share `ccache` (`CCACHE_MAXSIZE=10G`, `CCACHE_BASEDIR=$PWD`, `CCACHE_NOHASHDIR=true`,
+    `CCACHE_SLOPPINESS=time_macros`). Re-run `eval` when switching worktrees in the same shell so `CCACHE_BASEDIR`
+    tracks `$PWD`. Set `CCACHE_DISABLE` (any value) or `MULLION_NO_CCACHE=1` to bypass it.
+  - `.github/swtor/toolchain.zsh` caches downloaded tarballs in `$MULLION_CACHE_DIR/downloads/<sha256>/`, content-stamped
+    unpacked/built toolchains (`ensure wine|llvm-mingw|llvm`) in `$MULLION_CACHE_DIR/deps/`, and bare git mirrors
+    (`mirror`, `clone`, `submodules`) in `$MULLION_CACHE_DIR/mirrors/` under atomic `mkdir` locks.
+- **Diff-scoped verification (`tools/verify.sh`).** Run `tools/verify.sh --scope auto` while iterating (default `--base
+  origin/swtor-on-mac`): docs-only diffs skip builds in under a second; `ci`, `airconv`, `d3d12` and `tests` run only
+  the checks and portable host tests affected by the diff (via shared `ccache`). Pass `--scope full` for the full local
+  suite, `--dry-run` to inspect selection, or `--meson <dir>` on a Mac to include Meson/LLVM host tests.
+- **Lean verification discipline.**
+  - Fix real review findings directly without adding bloated or unjustified regression tests for trivial fixes; add or
+    extend a test only when it guards a real uncovered regression class.
+  - Do not re-run multi-round benchmarks on trivial or non-performance follow-up deltas (docs, tooling, cleanups, or
+    off-hot-path code); benchmark only when measuring a real performance claim.
+
 ## Definition of Done
 
 - [ ] **Build.** The `SWTOR` workflow (`.github/workflows/swtor.yml`) is green on the head commit (a pull request that
