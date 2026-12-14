@@ -3914,14 +3914,11 @@ _MTLBinaryArchive_serialize(void *obj) {
   struct unixcall_mtlbinaryarchive_serialize *params = obj;
   @autoreleasepool {
     NSString *path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
-    NSString *path = resolve_cache_dir(path_str, true), *written = [path stringByAppendingString:@".new"];
-    NSURL *url = [[NSURL alloc] initFileURLWithPath:written];
+    NSString *path = resolve_cache_dir(path_str, true);
+    NSURL *url = [[NSURL alloc] initFileURLWithPath:path];
     NSError *err = NULL;
-    // a file that is replaced whole, never one half written (Apple: an archive updated at runtime needs corruption
-    // resiliency, MTLBinaryArchive.h)
-    if ([(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err] &&
-        rename(written.fileSystemRepresentation, path.fileSystemRepresentation))
-      err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+    // jdrly/mullion: backport db3b4f47. Metal replaces the file whole or succeeds without writing if nothing changed.
+    [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
     params->ret_error = (obj_handle_t)[err retain];
     [url release];
     [path_str release];
