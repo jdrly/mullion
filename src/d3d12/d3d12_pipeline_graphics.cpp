@@ -2663,12 +2663,13 @@ Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStre
 
 std::shared_ptr<const std::string>
 MTLD3D12Device::KeepShader(D3D12_SHADER_BYTECODE code) {
-  auto key = ShaderDigest(code.pShaderBytecode, code.BytecodeLength);
+  auto size = ShaderContainerLength(code.pShaderBytecode, code.BytecodeLength); // jdrly/mullion: 37c05c7e
+  auto key = ShaderDigest(code.pShaderBytecode, size);
   std::lock_guard<mullion::mutex> lock(kept_shaders.mutex);
   auto &kept = kept_shaders.bytes[key];
   auto shader = kept.lock();
   if (!shader)
-    kept = shader = std::make_shared<const std::string>((const char *)code.pShaderBytecode, code.BytecodeLength);
+    kept = shader = std::make_shared<const std::string>((const char *)code.pShaderBytecode, size);
   return shader;
 }
 

@@ -1384,6 +1384,7 @@ bool IsCpuVisibleHeap(const D3D12_HEAP_PROPERTIES *pHeapProps);
 // has none while experimental shader models are on (D3D12EnableExperimentalFeatures). Direct3D checks that before
 // it reads anything else of one, and refuses what is not with E_INVALIDARG
 bool ShaderContainerHolds(const void *container, size_t size);
+size_t ShaderContainerLength(const void *code, size_t size);
 // the SHA1 of a shader's bytecode, which one that held (ShaderContainerHolds) does not compute again
 Sha1Digest ShaderDigest(const void *code, size_t size);
 // MULLION_GPU_ERROR_DETAIL=1, or MULLION_D3D12_GPU_ERRORS or MULLION_TRACE_GPU=heavy: passes record their first

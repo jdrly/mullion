@@ -188,8 +188,25 @@ ShaderContainerHolds(const void *container, size_t size) {
   return hash == md5::DxbcHash::Holds || (hash == md5::DxbcHash::None && experimental_shader_models);
 }
 
+size_t
+ShaderContainerLength(const void *code, size_t size) {
+  struct {
+    uint32_t fourcc;
+    uint8_t hash[16];
+    uint16_t major, minor;
+    uint32_t container_size;
+  } header;
+  if (!code || size < sizeof(header))
+    return size;
+  std::memcpy(&header, code, sizeof(header));
+  if (header.fourcc != microsoft::DXBC_FOURCC_NAME || header.container_size >= size)
+    return size;
+  return header.container_size;
+}
+
 Sha1Digest
 ShaderDigest(const void *code, size_t size) {
+  size = ShaderContainerLength(code, size); // jdrly/mullion: 8900d3c3, 37c05c7e
   if (auto own = Own(code, size)) {
     std::shared_lock lock(known_lock);
     if (auto found = known.find(*own); found != known.end())
