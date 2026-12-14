@@ -12,12 +12,12 @@
 # The LLVM airconv links: static libraries only, no tools, no targets, no zlib, zstd, libxml2 or
 # terminfo, and assertions off. Upstream's CI builds it with assertions on, and an assertion in the
 # converter of a release build ends the game.
-emulate -L zsh
+emulate -R zsh
 setopt err_exit pipe_fail no_unset
 
 script_root=${0:A:h:h:h}
 cache_root=${MULLION_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/mullion}
-lock_timeout=${MULLION_LOCK_TIMEOUT:-600}
+lock_timeout=${MULLION_LOCK_TIMEOUT:-2400}
 typeset -ga held_locks=()
 typeset -ga temp_paths=()
 
@@ -29,9 +29,12 @@ cleanup() {
   for p in "${held_locks[@]}"; do
     [[ -n $p ]] && rm -rf "$p"
   done
+  temp_paths=()
+  held_locks=()
 }
 
-TRAPEXIT() { cleanup }
+TRAPZERR() { cleanup }
+zshexit() { cleanup }
 TRAPINT() { cleanup; exit 130 }
 TRAPTERM() { cleanup; exit 143 }
 
@@ -140,7 +143,7 @@ download_cached() {
     temp_paths=(${temp_paths:#${(b)tmp_file}})
   fi
   release_lock "$lock"
-  print -r -- "$cached"
+  REPLY=$cached
 }
 
 fetch() {
@@ -150,7 +153,8 @@ fetch() {
   fi
   local url=$1 sha=$2 dir=$3 cached
   shift 3
-  cached=$(download_cached "$url" "$sha")
+  download_cached "$url" "$sha"
+  cached=$REPLY
   mkdir -p "$dir"
   tar -xf "$cached" -C "$dir" "$@"
 }
@@ -268,7 +272,7 @@ sanitize_name() {
   print -r -- "$raw"
 }
 
-mirror() {
+mirror_into() {
   local no_fetch=0 url="" name=""
   while (( $# )); do
     case $1 in
@@ -311,7 +315,12 @@ mirror() {
     git -C "$dest" remote update --prune >&2
   fi
   release_lock "$lock"
-  print -r -- "$dest"
+  REPLY=$dest
+}
+
+mirror() {
+  mirror_into "$@"
+  print -r -- "$REPLY"
 }
 
 clone_mirrored() {
@@ -321,7 +330,8 @@ clone_mirrored() {
   fi
   local url=$1 dest=$2 mirror_dir
   shift 2
-  mirror_dir=$(mirror "$url")
+  mirror_into "$url"
+  mirror_dir=$REPLY
   git clone --reference-if-able "$mirror_dir" "$@" "$url" "$dest"
 }
 
@@ -337,7 +347,7 @@ submodules() {
   if [[ ! -f .gitmodules ]]; then
     return 0
   fi
-  local line key sub_name sub_path sub_url mirror_dir recorded_sha
+  local line key sub_name sub_path sub_url mirror_dir recorded_sha current_sha
   local -a mirror_args ref_args
   (( no_fetch )) && mirror_args=(--no-fetch)
   for line in ${(f)"$(git config --file .gitmodules --get-regexp '^submodule\..*\.path$')"}; do
@@ -346,13 +356,22 @@ submodules() {
     sub_name=${key#submodule.}
     sub_name=${sub_name%.path}
     sub_url=$(git config --file .gitmodules --get "submodule.${sub_name}.url")
-    mirror_dir=$(mirror "${mirror_args[@]}" "$sub_url" "$sub_name")
+    mirror_into "${mirror_args[@]}" "$sub_url" "$sub_name"
+    mirror_dir=$REPLY
     recorded_sha=$(git ls-tree HEAD -- "$sub_path" | awk '$2 == "commit" { print $3 }')
     if [[ ! -e "$sub_path/.git" ]]; then
       ref_args=()
       [[ -d "$mirror_dir/objects" ]] && ref_args=(--reference "$mirror_dir")
       git submodule update --init "${ref_args[@]}" -- "$sub_path"
     elif [[ -n $recorded_sha ]]; then
+      if ! git -C "$sub_path" diff --quiet HEAD || ! git -C "$sub_path" diff --cached --quiet HEAD; then
+        print -u2 "toolchain.zsh: submodule $sub_path has uncommitted changes; refusing to overwrite"
+        exit 1
+      fi
+      current_sha=$(git -C "$sub_path" rev-parse HEAD 2>/dev/null || true)
+      if [[ $current_sha == "$recorded_sha" ]]; then
+        continue
+      fi
       if ! git -C "$sub_path" cat-file -e "$recorded_sha^{commit}" 2>/dev/null; then
         git -C "$sub_path" fetch "$mirror_dir" "$recorded_sha" 2>/dev/null || git -C "$sub_path" fetch origin "$recorded_sha"
       fi

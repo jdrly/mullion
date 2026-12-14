@@ -247,7 +247,12 @@ classify_auto() {
         non_doc=1
         AREA_TESTS=1
         case "$f" in
-          tests/d3d12/*|tests/dxgi/*|tests/d3d11/*|tests/d3d10/*|tests/host/layer_apply.c|tests/host/texture_compression.c|tests/host/shader_store.c|tests/host/metal4_parts.c|tests/host/guard_static_ranges.cpp|tests/host/check_root_ranges.cpp|tests/host/converter_fixes.cpp|tests/host/shader_lines.cpp|tests/host/readerio_frame.cpp|tests/host/ray_dispatchers.cpp|tests/host/parse_shared.cpp|tests/host/coherent_version.cpp|tests/host/texel_forms.cpp)
+          tests/host/layer_apply.c|tests/host/texture_compression.c|tests/host/shader_store.c|tests/host/metal4_parts.c|tests/host/guard_static_ranges.cpp|tests/host/check_root_ranges.cpp|tests/host/converter_fixes.cpp|tests/host/shader_lines.cpp|tests/host/readerio_frame.cpp|tests/host/ray_dispatchers.cpp|tests/host/parse_shared.cpp|tests/host/coherent_version.cpp|tests/host/texel_forms.cpp|tests/host/tessellator.cpp|tests/host/dxbchash.cpp)
+            NEEDS_MAC_RUN=1
+            ;;
+          tests/host/*|tests/swtor/*|tests/run.py)
+            ;;
+          *)
             NEEDS_MAC_RUN=1
             ;;
         esac
@@ -349,11 +354,15 @@ shared_fallback = (
     "tests/host/metal/",
     "tests/host/airconv_host.hpp",
     "tests/host/meson.build",
+    "tests/reference/",
     "tests/swtor/fixtures/session.log",
 )
 
 for c in changed:
-    if any(c == p or (p.endswith("/") and c.startswith(p)) for p in shared_fallback):
+    if (
+        any(c == p or (p.endswith("/") and c.startswith(p)) for p in shared_fallback)
+        or (c.startswith("tests/") and "/" not in c[len("tests/"):] and c.endswith((".h", ".hpp")))
+    ):
         print("FALLBACK_ALL")
         sys.exit(0)
 
@@ -392,7 +401,7 @@ matched_py = [t for t, files in py_roots.items() if set(files) & changed]
 
 unmatched_code = [
     c for c in changed
-    if c.startswith(("src/d3d12/", "src/mullion/", "src/dxgi/", "src/winemetal/", "src/util/", "tests/host/"))
+    if c.startswith(("src/d3d12/", "src/mullion/", "src/dxgi/", "src/winemetal/", "src/util/", "tests/"))
 ]
 if not matched_cpp and not matched_py and unmatched_code:
     print("FALLBACK_ALL")

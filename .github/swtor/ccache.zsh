@@ -5,8 +5,7 @@ setopt err_exit pipe_fail no_unset
 ci_ccache=$PWD/toolchains/ccache/ccache
 
 sh_quote() {
-  local s=$1
-  printf "'%s'" "${s//\'/\'\\\'\'}"
+  print -r -- "${(qq)1}"
 }
 
 sha256_stdin() {
