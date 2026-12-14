@@ -4,8 +4,10 @@
 // before, from the system's totals; MULLION_MEMSTATS's grammar; no line reaches 900 bytes; and the DIAG MEM lines of
 // tests/swtor/fixtures/session.log are what the sampler's samples of its session write
 #include "../../src/mullion/mullion_memory.hpp"
+#include "../../src/d3d12/d3d12_allocation.hpp"
 #include <fstream>
 #include <limits>
+#include <thread>
 #include <vector>
 
 using namespace mullion;
@@ -50,12 +52,68 @@ Session() {
   return written;
 }
 
+static void
+Admission() {
+  using namespace mullion::allocation;
+  struct Device {
+    uint64_t used = 900;
+    uint64_t currentAllocatedSize() const { return used; }
+    uint64_t recommendedMaxWorkingSetSize() const { return 1000; }
+  } device;
+  WorkingSet set;
+  auto fits = [&](uint64_t bytes) {
+    Reservation hold;
+    return hold.acquire(set, device, bytes);
+  };
+  check(fits(49) && fits(50) && !fits(51), "95% working set, inclusive");
+  check(!fits(0) && !fits(UINT64_MAX), "invalid and wrapping requests");
+  device.used = UINT64_MAX;
+  check(!fits(1), "already over limit");
+  device.used = 900;
+  {
+    Reservation first;
+    check(first.acquire(set, device, 30), "reserve 30");
+    bool exact = false, excess = false;
+    std::thread other([&] {
+      exact = fits(20);
+      excess = fits(21);
+    });
+    other.join();
+    check(exact && !excess, "pending bytes across threads");
+    check(!fits(21), "nested allocation sees pending bytes");
+  }
+  auto replace = [&](uint64_t bytes, bool succeeds) {
+    Reservation replacement;
+    if (!replacement.acquire(set, device, bytes) || !succeeds)
+      return false;
+    device.used += bytes;
+    return true;
+  };
+  check(!replace(51, true) && !replace(50, false) && device.used == 900, "keep original on replacement failure");
+  check(replace(50, true) && !fits(1), "rollback restores room, then Metal accounts for both textures");
+  check(Aligned(UINT64_MAX, 65536) == 0 && Aligned(65537, 65536) == 131072, "heap alignment overflow");
+  check(!Aligned(1, 0) && !Aligned(64, 3), "invalid alignment");
+  check(!Product(UINT64_MAX / 8 + 2, 8), "query multiplication overflow");
+  device.used = 0;
+  check(Product(1u << 28, 16) == 1ull << 32 && !fits(Product((1u << 28) + 1, 16)), "stream output over 4 GiB");
+  check(!fits(Product(UINT32_MAX, 88)) && !fits(Product(UINT32_MAX, 8)), "statistics and occlusion");
+  check(TimestampsFit(64, 64) && !TimestampsFit(65, 64) && !TimestampsFit(UINT32_MAX, UINT64_MAX),
+        "CPU timestamp limits");
+  check(TextureBytes(16, 16, 1, 2, 4, 1, 4, 1) == 8192, "MSAA array");
+  check(TextureBytes(5, 5, 1, 1, 1, 3, 8, 4) == 48, "partial blocks in mip chain");
+  check(!TextureBytes(16384, 16384, 1, 1, 4, 1, 4, 1), "4 GiB exceeds bridge texture size");
+  check(!TextureBytes(16384, 16384, 1, 3, 1, 2, 5, 1), "mip sum exceeds bridge size");
+  check(!TextureBytes(1u << 31, 1u << 31, 1, 1, 4, 1, 4, 1), "MSAA overflow");
+}
+
 int
 main(int argc, char **argv) {
   if (argc != 2) {
     std::printf("usage: %s tests/swtor/fixtures/session.log\n", argv[0]);
     return 2;
   }
+
+  Admission();
 
   // the line, by hand
   memory::Numbers n{.frame = 1326, .allocated = 2400 * kMiB + 512 * 1024, .footprint = 4010 * kMiB,

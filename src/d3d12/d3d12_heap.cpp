@@ -84,7 +84,9 @@ public:
       return FAIL(E_INVALIDARG);
     }
 
-    auto size_aligned = align(pDesc->SizeInBytes, desc_.Alignment);
+    auto size_aligned = allocation::Aligned(pDesc->SizeInBytes, desc_.Alignment);
+    if (!size_aligned && pDesc->SizeInBytes && device_->LimitAllocations())
+      return device_->RefuseAllocation();
     if (!size_aligned)
       return FAIL(E_INVALIDARG);
 
@@ -112,6 +114,9 @@ public:
     info.sparse_page_size = device_->GetSparsePageSize();
     info.type = WMTHeapTypePlacement;
 
+    allocation::Reservation reservation;
+    if (!device_->Reserve(reservation, info.size))
+      return device_->RefuseAllocation();
     heap = device_->GetMTLDevice().newHeap(info);
     // Metal makes no heap of a size it cannot give
     if (!heap)

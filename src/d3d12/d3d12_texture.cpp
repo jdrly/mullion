@@ -313,6 +313,11 @@ public:
       break;
     }
 
+    const bool guard = !pHeap && !pTexture && !Reserved && device_->LimitAllocations();
+    if (guard && (!desc_.Width || desc_.Width > UINT32_MAX || !desc_.Height || !desc_.DepthOrArraySize ||
+                  !desc_.SampleDesc.Count || desc_.SampleDesc.Count > UINT8_MAX))
+      return device_->RefuseAllocation();
+
     WMTTextureInfo texture_info{};
     HRESULT hr = PopulateWMTTextureInfo(device_, texture_info, desc_, ~0u);
     if (FAILED(hr))
@@ -384,6 +389,24 @@ public:
         if (planes != 1)
           return E_INVALIDARG;
         texture_info = pTexture->texture_info;
+      }
+      allocation::Reservation reservation;
+      if (guard) {
+        auto info = texture_info;
+        if (flags.test(TextureAllocationFlag::CpuInvisible))
+          info.options |= WMTResourceStorageModePrivate;
+        auto pixel = WMTPixelFormat(ORIGINAL_FORMAT(info.pixel_format));
+        auto element = pixel == WMTPixelFormatDepth32Float_Stencil8 ? 8u : MTLGetTexelSize(pixel);
+        auto payload = allocation::TextureBytes(
+            info.width, info.height, info.depth, info.array_length, info.sample_count, info.mipmap_level_count,
+            element, IsBlockCompressionFormat(pixel) ? 4 : 1
+        );
+        if (!payload)
+          return device_->RefuseAllocation();
+        auto layout = device_->GetMTLDevice().heapTextureSizeAndAlign(info);
+        auto bytes = allocation::Aligned(layout.size, std::max<uint64_t>(layout.align, desc_.Alignment));
+        if (!std::has_single_bit(layout.align) || layout.size < payload || !device_->Reserve(reservation, bytes))
+          return device_->RefuseAllocation();
       }
       Rc<Texture> storage = new Texture(texture_info, device_->GetMTLDevice());
       WMT::Texture adopted;
