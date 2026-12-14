@@ -18,6 +18,7 @@
 
 #pragma once
 #include "d3d12.h"
+#include "d3d12_allocation.hpp"
 #include "d3d12_command_encoder.hpp"
 #include "d3d12_deferred_pipeline.hpp"
 #include "d3d12_descriptor_heap.hpp"
@@ -759,6 +760,11 @@ struct MTLD3D12SamplerKeyHash {
 class MTLD3D12Device : public ID3D12Device15 {
 public:
   virtual WMT::Device GetMTLDevice() = 0;
+  allocation::WorkingSet working_set;
+  static bool LimitAllocations();
+  static HRESULT RefuseAllocation();
+  bool Reserve(allocation::Reservation &reservation, uint64_t bytes);
+
   TimestampSamples timestamp_samples;
   struct {
     mullion::mutex mutex;

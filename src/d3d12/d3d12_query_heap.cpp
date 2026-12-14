@@ -19,7 +19,7 @@
 #include "com/com_pointer.hpp"
 #include "d3d12_device.hpp"
 #include "d3d12_pageable.hpp"
-#include <limits>
+#include <new>
 
 namespace mullion {
 
@@ -38,26 +38,23 @@ public:
   HRESULT
   Initialize(const D3D12_QUERY_HEAP_DESC *pDesc) {
     desc = *pDesc;
-    auto metal = this->device_->GetMTLDevice();
+    WMTResourceOptions options = WMTResourceStorageModePrivate;
     switch (pDesc->Type) {
-    case D3D12_QUERY_HEAP_TYPE_OCCLUSION: {
-      WMTBufferInfo info{pDesc->Count * sizeof(uint64_t), WMTResourceStorageModePrivate};
-      results = metal.newBuffer(info);
-      return results ? S_OK : FAIL(E_OUTOFMEMORY);
-    }
+    case D3D12_QUERY_HEAP_TYPE_OCCLUSION:
+      break;
     // stream output's last pass adds to these by address (dxbc_converter_gs.cpp)
-    case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS: {
+    case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS:
       result_size = sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
-      WMTBufferInfo info{pDesc->Count * result_size, WMTResourceStorageModePrivate};
-      results = metal.newBuffer(info);
-      if (!results)
-        return FAIL(E_OUTOFMEMORY);
-      results_address = info.gpu_address;
-      return this->device_->RegisterResidency(results);
-    }
+      break;
     case D3D12_QUERY_HEAP_TYPE_TIMESTAMP:
     case D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP:
-      timestamps.resize(pDesc->Count);
+      if (device_->LimitAllocations() && !allocation::TimestampsFit(desc.Count, timestamps.max_size()))
+        return device_->RefuseAllocation();
+      try {
+        timestamps.resize(desc.Count);
+      } catch (const std::bad_alloc &) {
+        return FAIL(E_OUTOFMEMORY);
+      }
       return S_OK;
     // command lists sum ended pipeline statistics into the heap (sum_pipeline_statistics). a query never ended reads
     // zeros: Metal makes a new buffer "with zero values" (newBufferWithLength), and writing them again here would make
@@ -66,16 +63,26 @@ public:
     case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1: {
       result_size = pDesc->Type == D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS ? sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS)
                                                                              : sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1);
-      if (pDesc->Count > std::numeric_limits<size_t>::max() / result_size)
-        return FAIL(E_OUTOFMEMORY);
-      WMTBufferInfo info{uint64_t(pDesc->Count) * result_size, WMTResourceStorageModeShared};
-      results = metal.newBuffer(info);
-      return results ? S_OK : FAIL(E_OUTOFMEMORY);
+      options = WMTResourceStorageModeShared;
+      break;
     }
     default:
       ERR("CreateQueryHeap: query heap type ", pDesc->Type, " is not implemented");
       return E_NOTIMPL;
     }
+
+    WMTBufferInfo info{allocation::Product(desc.Count, result_size), options};
+    allocation::Reservation reservation;
+    auto bytes = allocation::Aligned(info.length, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+    if (!device_->Reserve(reservation, bytes))
+      return device_->RefuseAllocation();
+    results = device_->GetMTLDevice().newBuffer(info);
+    if (!results)
+      return FAIL(E_OUTOFMEMORY);
+    if (desc.Type != D3D12_QUERY_HEAP_TYPE_SO_STATISTICS)
+      return S_OK;
+    results_address = info.gpu_address;
+    return device_->RegisterResidency(results);
   }
 
   HRESULT
@@ -102,6 +109,7 @@ public:
 
 HRESULT
 CreateQueryHeap(MTLD3D12Device *pDevice, const D3D12_QUERY_HEAP_DESC *pDesc, REFIID riid, void **ppQueryHeap) {
+  InitReturnPtr(ppQueryHeap);
   auto heap = Com(new MTLD3D12QueryHeapImpl(pDevice));
   HRESULT hr = heap->Initialize(pDesc);
   if (FAILED(hr))

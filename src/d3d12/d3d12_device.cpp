@@ -175,6 +175,32 @@ HRESULT PopulateWMTTextureInfo(
     MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane = ~0u
 );
 
+static sw::Switch<bool> kLimitAllocations{"MULLION_D3D12_LIMIT_ALLOCATIONS", false, sw::exactlyOne};
+
+bool
+MTLD3D12Device::LimitAllocations() {
+  static const bool enabled = [] {
+    if (!kLimitAllocations())
+      return false;
+    uint64_t major = 0;
+    WMTGetOSVersion(&major, nullptr, nullptr);
+    return major < 27;
+  }();
+  return enabled;
+}
+
+HRESULT
+MTLD3D12Device::RefuseAllocation() {
+  static std::once_flag once;
+  std::call_once(once, [] { WARN("MULLION-ALLOCATION-REFUSED"); });
+  return FAIL(E_OUTOFMEMORY);
+}
+
+bool
+MTLD3D12Device::Reserve(allocation::Reservation &reservation, uint64_t bytes) {
+  return !LimitAllocations() || reservation.acquire(working_set, GetMTLDevice(), bytes);
+}
+
 template <typename T>
 static HRESULT
 NotSupported(void *pFeatureData, UINT DataSize) {
@@ -1789,6 +1815,7 @@ public:
     hr = ValidateResourceStates(InitialState, pHeapProps);
     if (FAILED(hr))
       return hr;
+    allocation::Reservation reservation;
     switch (pDesc->Dimension) {
     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
     case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
@@ -1798,6 +1825,8 @@ public:
           "committed", pDesc, ppResource, str::format(", heap type ", uint32_t(pHeapProps->Type))
       );
     case D3D12_RESOURCE_DIMENSION_BUFFER:
+      if (!Reserve(reservation, allocation::Aligned(pDesc->Width, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)))
+        return RefuseAllocation();
       return TraceResource(
           CreateCommittedBuffer(this, pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource),
           "committed", pDesc, ppResource, str::format(", heap type ", uint32_t(pHeapProps->Type))
