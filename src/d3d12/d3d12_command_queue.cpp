@@ -66,10 +66,10 @@ static sw::Switch<bool> kMetal4ReuseParts{"MULLION_METAL4_REUSE_PARTS", false, s
 // ms to reach its fence value (default 150, 0 disables; docs/swtor/README.md). Read once
 static sw::Switch<unsigned> kLateFenceMs{"MULLION_LATE_FENCE_MS", late_fence::kDefaultMs, late_fence::ThresholdMs};
 
-static unsigned
-LateFenceMs() {
-  static const unsigned ms = kLateFenceMs();
-  return ms;
+static const late_fence::Settings &
+LateFenceSettings() {
+  static const late_fence::Settings settings(sw::processRegistry().requested(kLateFenceMs.name()));
+  return settings;
 }
 
 bool
@@ -99,7 +99,7 @@ PassLabel(const char *kind, const EncoderData *pass) {
 // the process's, whatever Metal its queues use: MULLION-GPU-ERROR's limit of 30 lines in 10 s, the Presents so far
 // (frame=), and the user's and the computer's names the line leaves out (session::UserNames), read at its first line
 static gpu_error::Limiter gpu_error_limiter;
-static late_fence::Limiter late_fence_limiter;
+static late_fence::Limiter late_fence_limiter, pending_limiter;
 static std::atomic_uint64_t presents{0};
 
 uint64_t
@@ -338,6 +338,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // in order by the signal that brings it. one gate is closed at a time, and is open only once its buffers are
   // committed, so the order is the queue's. a queue that ends behind its Wait cancels: its buffers never run
   struct Gate {
+    std::shared_ptr<late_fence::Progress> progress;
     mullion::mutex mutex;
     std::atomic<bool> closed;
     bool cancelled = false;
@@ -444,9 +445,13 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       if (committed)
         *committed = diag::Now();
       if (device)
-        device->CommitResidency();
+        device->CommitResidency(progress ? &progress->commit : nullptr);
       FLIGHT_HEAVY(Gpu, "command buffer %#llx commits", buffer.handle);
+      if (progress)
+        progress->commit.store("metal", std::memory_order_relaxed);
       buffer.commit();
+      if (progress)
+        progress->commit.store("idle", std::memory_order_relaxed);
     }
   };
   std::shared_ptr<Gate> gate_ = std::make_shared<Gate>();
@@ -741,26 +746,58 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     Logger::err(gpu_error::Line(report));
   }
 
+  std::unique_ptr<late_fence::Monitor> monitor_;
+  std::shared_ptr<late_fence::Progress> progress_;
+  mullion::thread fence_thread_;
+
+  void
+  SubmitPhase(const char *phase) {
+    if (progress_)
+      progress_->submit.store(phase, std::memory_order_relaxed);
+  }
+
+  static late_fence::Time
+  FenceTime() {
+    SYSTEMTIME time;
+    GetLocalTime(&time);
+    return {time.wHour, time.wMinute, time.wSecond, time.wMilliseconds};
+  }
+
+  void
+  WatchFences() {
+    env::setThreadName("mullion-fence-watch");
+    monitor_->Run(
+        hitch::SteadyNs, [](const auto &event) { Logger::warn(late_fence::Line(event)); },
+        [this](const auto &snapshot) {
+          uint64_t suppressed;
+          if (pending_limiter.Allow(hitch::SteadyNs(), snapshot.wait_ms, suppressed))
+            Logger::warn(late_fence::PendingLine(
+                snapshot, FenceTime(), late_fence::QueueKind(uint32_t(desc_.Type)), Metal4 ? 4u : 3u, ordinal_, suppressed
+            ));
+        }
+    );
+  }
+
   // jdrly/mullion: MULLION-LATE-FENCE: (mullion_late_fence.hpp): a queue Signal whose fence took longer than
   // MULLION_LATE_FENCE_MS ms to reach its value, on either Metal 3 or Metal 4
   void
   CheckLateFence(
-      unsigned threshold_ms, uint64_t signal_ns, uint64_t seq, uint64_t pending_at_expect,
+      uint64_t id, uint64_t signal_ns, uint64_t seq, uint64_t pending_at_expect,
       const late_fence::CompileSnapshot &compile_at_signal
   ) {
     const uint64_t now_ns = hitch::SteadyNs();
     const uint64_t wait_ms = late_fence::WaitMs(signal_ns, now_ns);
-    if (!late_fence::IsLate(wait_ms, threshold_ms))
+    if (id)
+      monitor_->Complete(id);
+    if (!late_fence::IsLate(wait_ms, LateFenceSettings().completion_ms))
       return;
     uint64_t suppressed = 0;
     if (!late_fence_limiter.Allow(now_ns, wait_ms, suppressed))
       return;
     const uint64_t pending_now =
         inflight_cmdbuf_count_.load(std::memory_order_relaxed) + held_count_.load(std::memory_order_relaxed);
-    SYSTEMTIME time;
-    GetLocalTime(&time);
     late_fence::Event event;
-    event.at = {time.wHour, time.wMinute, time.wSecond, time.wMilliseconds};
+    event.at = FenceTime();
     event.wait_ms = wait_ms;
     event.queue = late_fence::QueueKind(uint32_t(desc_.Type));
     event.metal = Metal4 ? 4u : 3u;
@@ -768,7 +805,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     event.pending = std::max(pending_at_expect, pending_now);
     event.compiling = late_fence::compiling.Overlapped(compile_at_signal);
     event.suppressed = suppressed;
-    Logger::warn(late_fence::Line(event));
+    monitor_->Enqueue(event);
   }
 
   // the queue's number among its device's, from 1: MULLION-GPU-ERROR's queue=
@@ -846,7 +883,8 @@ private:
       if (FAILED(device_->RemovedReason()))
         return;
       // the heaps it maps from must be resident by now, as for a command buffer
-      device_->CommitResidency();
+      device_->CommitResidency(progress_ ? &progress_->submit : nullptr);
+      SubmitPhase("mapping");
       TRACE_IN(Resource, "queue ", this, ": tile mapping ", mapping_value_ + 1, " made; queues: ", QueuesInFlight());
       update(mapping_queue_);
       mapping_queue_.signalEvent(mapped_->sharedEvent(), ++mapping_value_);
@@ -1044,7 +1082,12 @@ private:
         break;
       auto &inflight = inflight_cmdbuf_pool_[internal_seq % kCommandQueueSize];
 
+      const bool gated = progress_ && inflight.gate->closed;
+      if (gated)
+        progress_->gate_wait.store(true, std::memory_order_relaxed);
       inflight.gate->closed.wait(true);
+      if (gated)
+        progress_->gate_wait.store(false, std::memory_order_relaxed);
       // a cancelled gate's: it never runs, and nothing of the queue's follows it
       if (inflight.cmdbuf.status() < WMTCommandBufferStatusCommitted) {
         for (auto &allocator : inflight.allocators)
@@ -1264,7 +1307,9 @@ private:
     // command buffer of the queue's encoded already (Metal 3), which the slot then has
     void
     Start(WMT::Reference<MetalCommandBuffer> encoded = {}) {
+      queue->SubmitPhase("slot");
       queue->inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
+      queue->SubmitPhase("encode");
       queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
       auto seq = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
       inflight = &queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize];
@@ -1324,6 +1369,7 @@ private:
             )
         );
       }
+      queue->SubmitPhase("commit");
       (inflight->gate = queue->gate_)->Commit(
           ended, queue->profile_
                      ? &queue->profile_->buffers[queue->inflight_cmdbuf_seq_.load() % kCommandQueueSize].committed
@@ -1361,7 +1407,9 @@ private:
     bool
     Settle() {
       auto ended = End();
+      queue->SubmitPhase("gate");
       queue->gate_->closed.wait(true);
+      queue->SubmitPhase("settle");
       if (ended.status() < WMTCommandBufferStatusCommitted)
         return false;
       ended.waitUntilCompleted();
@@ -1371,6 +1419,7 @@ private:
     ~CommittingScope() {
       if (inflight)
         End();
+      queue->SubmitPhase("idle");
     }
   };
 
@@ -1447,6 +1496,10 @@ public:
     inflight_cmdbuf_seq_.fetch_add(1);
     inflight_cmdbuf_seq_.notify_one();
     inflight_cmdbuf_wait_thread_.join();
+    if (fence_thread_.joinable()) {
+      monitor_->Stop();
+      fence_thread_.join();
+    }
     {
       std::lock_guard<mullion::mutex> watch(watch_mutex_);
       watch_stop_ = true;
@@ -1491,6 +1544,13 @@ public:
     if constexpr (!Metal4)
       queue_.addResidencySet(device_->GetGlobalResidencySet());
     gate_->device = device_;
+    const auto &settings = LateFenceSettings();
+    if (settings.completion_ms) {
+      if (settings.pending_ms)
+        gate_->progress = progress_ = std::make_shared<late_fence::Progress>();
+      monitor_ = std::make_unique<late_fence::Monitor>(settings.pending_ms, progress_.get());
+      fence_thread_ = mullion::thread([this] { WatchFences(); });
+    }
 
     fence_ = metal_device.newFence();
     for (auto &fence : group_fences_)
@@ -2772,12 +2832,15 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   Signal(ID3D12Fence *pFence, UINT64 Value) {
-    const unsigned threshold_ms = LateFenceMs();
+    const unsigned threshold_ms = LateFenceSettings().completion_ms;
     const uint64_t signal_ns = threshold_ms ? hitch::SteadyNs() : 0;
+    const auto id = progress_ ? monitor_->Begin(signal_ns, Value) : 0;
     const auto compile_at_signal = threshold_ms ? late_fence::compiling.Snapshot() : late_fence::CompileSnapshot{};
     // from the CPU, once the work before has completed and what it left for the CPU is done
     auto work = [this, fence = Com<MTLD3D12Fence, false>(static_cast<MTLD3D12Fence *>(pFence)), Value, threshold_ms,
-                 signal_ns, compile_at_signal] {
+                 signal_ns, compile_at_signal, id] {
+      if (id)
+        monitor_->Mark(id, "commit-lock");
       // after a submission another thread is in the middle of
       std::lock_guard<mullion::mutex> lock(mutex_commit_);
       if (ends_since_signal_)
@@ -2789,15 +2852,21 @@ public:
                        : 0;
       // a GPU wait for a buffer behind a closed gate could outlast Metal's patience: the Signal is followed once the
       // buffer is committed
+      if (id)
+        monitor_->Mark(id, Metal4 ? "gate" : "expect", seq);
       if constexpr (Metal4)
         gate_->After([queue = this, device = device_, event = completion_event_, fence, Value,
                       seq] { Follow(queue, device, event, fence.ptr(), Value, seq); });
-      retired_.Expect(seq, [this, fence, Value, threshold_ms, signal_ns, seq, pending_at_expect, compile_at_signal] {
+      if (Metal4 && id)
+        monitor_->Mark(id, "expect");
+      retired_.Expect(seq, [this, fence, Value, threshold_ms, signal_ns, seq, pending_at_expect, compile_at_signal, id] {
+        if (id)
+          monitor_->Mark(id, "signaling");
         Trace("fence ", fence.ptr(), " reaches ", Value);
         FLIGHT_HEAVY(Sync, "fence %p reaches %llu", fence.ptr(), Value);
         fence->Signaled(Value);
         if (threshold_ms)
-          CheckLateFence(threshold_ms, signal_ns, seq, pending_at_expect, compile_at_signal);
+          CheckLateFence(id, signal_ns, seq, pending_at_expect, compile_at_signal);
       });
     };
     Trace("Signal of fence ", pFence, " to ", Value);
@@ -2811,6 +2880,7 @@ public:
   Wait(ID3D12Fence *pFence, UINT64 Value) {
     auto gate = std::make_shared<Gate>();
     gate->device = device_;
+    gate->progress = progress_;
     gate->closed = true;
     // a value a Signal of this device's has given, after work it has committed, is waited for on the GPU: what the
     // queue commits from here on waits for the Signal's command buffer, which can only take as long as its work. a

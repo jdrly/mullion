@@ -2754,10 +2754,15 @@ public:
   // committing the set is a kernel call: creating or releasing a resource only changes it, and the queues commit
   // the changes before the next command buffer, the first GPU work that can use them
   void
-  CommitResidency() final {
+  CommitResidency(late_fence::Phase *phase) final {
+    if (phase)
+      phase->store("residency-lock", std::memory_order_relaxed);
     std::unique_lock<mullion::mutex> lock(residency_lock_);
-    if (std::exchange(residency_dirty_, false))
+    if (std::exchange(residency_dirty_, false)) {
+      if (phase)
+        phase->store("residency-dirty", std::memory_order_relaxed);
       residency_set_.commit();
+    }
   }
 
   WMT::ResidencySet

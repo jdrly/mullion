@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <limits>
 #include <map>
+#include <thread>
 
 using namespace mullion;
 
@@ -171,6 +172,113 @@ main() {
       late_fence::CompilingScope second(counter);
     }
     check(counter.Overlapped(s0) == 2, "two compiles during wait counted");
+  }
+
+  {
+    using namespace late_fence;
+    for (auto raw : {"", "invalid", "60001"}) {
+      Settings settings(raw);
+      check(settings.completion_ms == 150 && !settings.pending_ms, "fallback keeps only completion logging");
+    }
+    Settings off("0"), armed("150");
+    check(!off.completion_ms && !off.pending_ms, "zero disables both paths");
+    check(armed.completion_ms == 150 && armed.pending_ms == 150, "explicit threshold arms both paths");
+    Monitor dormant(off.pending_ms, nullptr);
+    check(!dormant.Begin(1, 2), "disabled tracker reserves no entry");
+    dormant.Stop();
+    dormant.Run(
+        [] {
+          check(false, "disarmed clock read");
+          return 0;
+        },
+        [](auto) { check(false, "unexpected completion"); }, [](auto) { check(false, "unexpected pending"); }
+    );
+  }
+
+  {
+    using namespace late_fence;
+    Progress progress;
+    Monitor monitor(150, &progress);
+    auto stuck = monitor.Begin(0, 9);
+    auto fast = monitor.Begin(1, 3);
+    monitor.Complete(fast);
+    monitor.Mark(stuck, "commit-lock");
+    progress.submit = "slot";
+    progress.gate_wait = true;
+    progress.commit = "residency-dirty";
+    unsigned reads = 0, lines = 0;
+    monitor.Run(
+        [&] { return reads++ ? 151'000'000 : 150'999'999; },
+        [](auto) { check(false, "no completion expected"); },
+        [&](const Snapshot &snapshot) {
+          if (++lines == 1) {
+            equal(PendingLine(snapshot, {1, 2, 3, 4}, "compute", 4, 2, 5),
+                  "MULLION-LATE-FENCE-PENDING: at=01:02:03.004 wait=151ms queue=compute metal=4 ordinal=2 "
+                  "signal=1 value=9 seq=- phase=commit-lock gate=1 submit=slot commit=residency-dirty dropped=0 "
+                  "[5 earlier lines suppressed]");
+            auto next = monitor.Begin(0, 9);
+            monitor.Mark(next, "expect", 0);
+          } else {
+            check(snapshot.signal.id != stuck && snapshot.signal.seq == 0,
+                  "no duplicate for an unresolved signal, zero target is known");
+            monitor.Stop();
+          }
+        }
+    );
+    check(lines == 2, "one snapshot per unresolved signal");
+  }
+
+  {
+    using namespace late_fence;
+    Progress progress;
+    Monitor monitor(1, &progress);
+    uint64_t ids[Monitor::kCapacity];
+    for (auto &id : ids)
+      id = monitor.Begin(0, 1);
+    check(!monitor.Begin(0, 2), "full ring drops new entry");
+    monitor.Complete(ids[3]);
+    auto reused = monitor.Begin(0, 3);
+    check(reused && reused != ids[3], "reuse the only free slot with a fresh id");
+    for (auto id : ids)
+      monitor.Complete(id);
+    monitor.Run(
+        [] { return 2'000'000; }, [](auto) { check(false, "unexpected completion"); },
+        [&](const Snapshot &snapshot) {
+          check(snapshot.signal.id == reused && snapshot.dropped == 1, "stale completion cannot erase a reused slot");
+          monitor.Stop();
+        }
+    );
+  }
+
+  {
+    using namespace late_fence;
+    for (unsigned round = 0; round < 32; ++round) {
+      Progress progress;
+      Monitor monitor(1, &progress);
+      std::atomic<bool> writing{false}, release{false};
+      unsigned drained = 0;
+      std::thread worker([&] {
+        monitor.Run(
+            [] { return 2'000'000; }, [&](auto) { ++drained; },
+            [&](auto) {
+              writing = true;
+              while (!release)
+                std::this_thread::yield();
+            }
+        );
+      });
+      auto id = monitor.Begin(0, 1);
+      while (!writing)
+        std::this_thread::yield();
+      monitor.Complete(id);
+      Event event;
+      monitor.Enqueue(event);
+      monitor.Begin(0, 2);
+      monitor.Stop();
+      release = true;
+      worker.join();
+      check(drained == 1, "stop drains completions while cancelling outstanding signals");
+    }
   }
 
   if (failures)
