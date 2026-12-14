@@ -11,7 +11,7 @@ constexpr int E_INVALIDARG = -1, S_OK = 0;
 #define ERR(...) ((void)0)
 
 static int
-parse(std::initializer_list<uint32_t> types, uint32_t D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MAX_VALID = 25) {
+parse(std::initializer_list<uint32_t> types, uint32_t D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MAX_VALID = 26) {
   auto stream_start = reinterpret_cast<const char *>(types.begin());
   auto stream_end = reinterpret_cast<const char *>(types.end());
 #include "mask.inc"

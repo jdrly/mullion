@@ -8,4 +8,4 @@
 -    desc_graphics.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
    }
 
-   uint32_t defined_type = 0;
+   uint64_t defined_type = 0;

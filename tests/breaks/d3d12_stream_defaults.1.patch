@@ -8,7 +8,7 @@
 -    desc_graphics.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
    }
 
-   uint32_t defined_type = 0;
+   uint64_t defined_type = 0;
 @@ -2098,6 +2097,8 @@
      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: {
        GET_STREAM_DATA(D3D12_STREAM_OUTPUT_DESC);
