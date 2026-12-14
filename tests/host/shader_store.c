@@ -9,10 +9,16 @@
 // the keys and sizes differ per entry and every byte of a value follows from its key, so a lookup that returns
 // another entry's bytes, or part of its own, is told from a right one.
 #import <Foundation/Foundation.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <sqlite3.h>
+#include <stdarg.h>
 #include <stdatomic.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #define WINEMETAL_API
 #include "winemetal_thunks.h"
 
@@ -26,6 +32,19 @@ extern char **environ;
 enum { kThreads = 12, kEach = 200, kQueued = 1000 };
 static obj_handle_t reader, writer;
 static atomic_int wrong;
+static atomic_bool open_failed, lookup_failed;
+
+void
+NSLog(NSString *format, ...) {
+  if ([format hasPrefix:@"[CacheWriter] Failed to open DB"])
+    open_failed = true;
+  if ([format hasPrefix:@"[CacheReader] Lookup failed"])
+    lookup_failed = true;
+  va_list args;
+  va_start(args, format);
+  NSLogv(format, args);
+  va_end(args);
+}
 
 static void
 put(uint64_t key, dispatch_data_t value) {
@@ -122,6 +141,25 @@ main(int argc, char **argv) {
   NSString *path = [NSString stringWithFormat:@"%s/shaders_test.db", directory];
   bool other = argc > 1 && !strcmp(argv[1], "other");
   struct unixcall_cache_alloc_init params = {{(void *)path.UTF8String}, other ? 2 : 1, 0};
+  NSString *database = [NSString stringWithFormat:@"%s/shaders_test.v1.db", directory];
+  if (argc == 1) {
+    if (mkdir(database.fileSystemRepresentation, 0700))
+      return printf("failed: blocking the database path\n"), 1;
+    _CacheWriter_alloc_init(&params);
+    if (params.ret_cache || !open_failed || rmdir(database.fileSystemRepresentation))
+      return printf("wrong: an unwritable database was not reported\n"), 1;
+
+    sqlite3 *locked = NULL;
+    if (sqlite3_open(database.fileSystemRepresentation, &locked) != SQLITE_OK ||
+        sqlite3_exec(locked, "PRAGMA journal_mode=DELETE; CREATE TABLE cache_0000000000000001"
+                             "(key BLOB PRIMARY KEY, value BLOB NOT NULL);"
+                             "BEGIN; SELECT * FROM cache_0000000000000001;", NULL, NULL, NULL) != SQLITE_OK)
+      return printf("failed: setting up a reader in rollback mode: %s\n", sqlite3_errmsg(locked)), 1;
+    _CacheWriter_alloc_init(&params);
+    sqlite3_close(locked);
+    if (params.ret_cache)
+      return printf("wrong: a writer opened while another reader prevented WAL mode\n"), 1;
+  }
   _CacheWriter_alloc_init(&params);
   writer = params.ret_cache;
   params.ret_cache = 0;
@@ -137,8 +175,13 @@ main(int argc, char **argv) {
   const uint64_t queued = (uint64_t)1 << 40;
   // the process that only queues, and ends
   if (argc > 1 && !strcmp(argv[1], "queue")) {
+    int lock = open([database stringByAppendingString:@"-lock"].fileSystemRepresentation, O_RDWR);
+    if (lock < 0 || flock(lock, LOCK_EX))
+      return printf("failed: holding the queued writes\n"), 1;
     for (uint64_t i = 0; i < kQueued; i++)
       store(queued | i, 3);
+    [(id)writer release];
+    close(lock);
     return 0;
   }
 
@@ -181,6 +224,17 @@ main(int argc, char **argv) {
     printf("wrong: %u of %d entries a process queued before it ended are not stored\n", missing, kQueued);
     wrong++;
   }
+  lookup_failed = false;
+  if (get(1) || lookup_failed)
+    return printf("wrong: a missing key was not a clean miss\n"), 1;
+  sqlite3 *db = NULL;
+  if (sqlite3_open(database.fileSystemRepresentation, &db) != SQLITE_OK ||
+      sqlite3_exec(db, "DROP TABLE cache_0000000000000001;", NULL, NULL, NULL) != SQLITE_OK)
+    return printf("failed: dropping the cache table: %s\n", sqlite3_errmsg(db)), 1;
+  if (get(1) || !lookup_failed)
+    return printf("wrong: a failed lookup was not reported\n"), 1;
+  sqlite3_close(db);
+
   // files as an earlier store left them, and two that are not the store's
   NSFileManager *files = [NSFileManager defaultManager];
   NSString *folder = [NSString stringWithUTF8String:directory];
