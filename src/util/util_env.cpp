@@ -27,14 +27,20 @@ namespace mullion::env {
 
 std::string getEnvVar(const char *name) {
 #ifdef _WIN32
-  std::vector<WCHAR> result;
-  result.resize(MAX_PATH + 1);
-
-  DWORD len = ::GetEnvironmentVariableW(str::tows(name).c_str(), result.data(),
-                                        MAX_PATH);
-  result.resize(len);
-
-  std::string value = str::fromws(result.data());
+  std::string value;
+  const auto wideName = str::tows(name);
+  DWORD size = ::GetEnvironmentVariableW(wideName.c_str(), nullptr, 0);
+  while (size) {
+    std::vector<WCHAR> result(size);
+    DWORD len = ::GetEnvironmentVariableW(wideName.c_str(), result.data(), size);
+    if (!len)
+      break; // jdrly/mullion: keep the DXMT fallback for empty or removed values
+    if (len < size) {
+      value = str::fromws(result.data());
+      break;
+    }
+    size = len;
+  }
 #else
   const char *result = std::getenv(name);
   std::string value = result ? result : "";
@@ -82,13 +88,15 @@ std::string getExeBaseName() {
 
 std::string getExePath() {
 #if defined(_WIN32)
-  std::vector<WCHAR> exePath;
-  exePath.resize(MAX_PATH + 1);
-
-  DWORD len = ::GetModuleFileNameW(NULL, exePath.data(), MAX_PATH);
-  exePath.resize(len);
-
-  return str::fromws(exePath.data());
+  std::vector<WCHAR> exePath(MAX_PATH + 1);
+  for (;;) {
+    DWORD len = ::GetModuleFileNameW(NULL, exePath.data(), DWORD(exePath.size()));
+    if (!len)
+      return "";
+    if (len < exePath.size())
+      return str::fromws(exePath.data());
+    exePath.resize(exePath.size() * 2); // jdrly/mullion: truncation returns capacity
+  }
 #elif defined(__linux__)
   std::array<char, PATH_MAX> exePath = {};
 
