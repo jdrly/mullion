@@ -4,6 +4,7 @@
 #include "Metal.hpp"
 #include "mullion_format.hpp"
 #include "mullion_presenter.hpp"
+#include "mullion_transfer_stats.hpp"
 #include "mullion_diag.hpp"
 #include "util_likely.hpp"
 #include "util_math.hpp"
@@ -21,12 +22,16 @@ static sw::Switch<bool> kLayerWait{"MULLION_LAYER_WAIT", true, sw::notZero};
 // the window's Space) holds up no command buffer and no fence. 0: on the queue's commit thread, as before
 static sw::Switch<bool> kPresentThread{"MULLION_PRESENT_THREAD", true, sw::notZero};
 
-Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count, HWND window) :
+Presenter::Presenter(
+    WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count,
+    HWND window, bool count_transfers
+) :
     device_(device),
     layer_(layer),
     lib_(lib),
     layer_wait_(kLayerWait()),
     thread_on_(kPresentThread()),
+    count_transfers_(count_transfers),
     sample_count_(sample_count),
     window_(window) {
   // MULLION_LAYER_WAIT=0 is new behaviour: the log says so, once per process
@@ -48,6 +53,7 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
   // reads it unchanged; the thread starts at the first present
   if (threaded()) {
     shared_ = std::make_shared<Shared>();
+    shared_->count_transfers = count_transfers_;
     shared_->layer = layer_;
     shared_->statistics = statistics_;
   }
@@ -324,6 +330,11 @@ Presenter::encodeCommands(
   }
   encoder.setViewport({0, 0, width, height, 0, 1});
   encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
+  if (count_transfers_) {
+    transfer::Add(transfer::Draw);
+    if (!deferring && layer_)
+      transfer::Add(drawable ? transfer::Shown : transfer::Dropped);
+  }
   update_fences(encoder);
   encoder.endEncoding();
 
@@ -412,7 +423,14 @@ Presenter::presentLoop(std::shared_ptr<Shared> shared) {
       }
     }
     auto now = std::chrono::steady_clock::now();
-    if (uint64_t lost = shared->mailbox.Release(taken->index, shown)) {
+    auto lost = shared->mailbox.Release(taken->index, shown);
+    if (shared->count_transfers) {
+      if (shown)
+        transfer::Add(transfer::Shown);
+      if (lost)
+        transfer::Add(transfer::Dropped, lost);
+    }
+    if (lost) {
       if (!dropped)
         first_drop = began;
       dropped += lost;

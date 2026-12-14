@@ -844,7 +844,7 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::startComputePass() {
     ctx.OrderDispatches();
     return;
   }
-  ctx.InvalidateCurrentPass();
+  ctx.InvalidateCurrentPass(ctx.helper_reason_);
   auto compute = ctx.AllocatePass<ComputeEncoderData>();
   compute->type = EncoderType::Compute;
   compute->cmd_head.type = WMTComputeCommandNop;
@@ -859,7 +859,7 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::endPass() {
     ctx.OrderDispatches();
     return;
   }
-  ctx.InvalidateCurrentPass();
+  ctx.InvalidateCurrentPass(ctx.helper_reason_);
 }
 
 template <>
@@ -981,7 +981,7 @@ MTLD3D12CommandAllocatorImpl::CopyD24(
 template <>
 void
 SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::startRenderPass() {
-  ctx.InvalidateCurrentPass();
+  ctx.InvalidateCurrentPass(ctx.helper_reason_);
   auto render = ctx.AllocatePass<RenderEncoderData>();
   render->type = EncoderType::Render;
   render->render_target_count = 0;

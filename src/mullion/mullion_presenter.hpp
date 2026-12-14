@@ -62,7 +62,7 @@ public:
   // without a layer (a Wine whose winemac.drv hides the Metal view exports), frames reach `window` through GDI
   Presenter(
       WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count,
-      HWND window
+      HWND window, bool count_transfers = false
   );
 
   // asks the presenter's thread (MULLION_PRESENT_THREAD) to stop, and doesn't wait for it: the thread keeps what it
@@ -170,6 +170,7 @@ private:
   bool layer_wait_;
   // MULLION_PRESENT_THREAD, read once: whether a present takes its drawable on the presenter's thread
   bool thread_on_;
+  bool count_transfers_;
   double native_contents_scale_ = 1.0;
   uint32_t sample_count_;
   WMTColorSpace colorspace_ = WMTColorSpaceSRGB;
@@ -222,6 +223,7 @@ private:
     WMT::Reference<WMT::CommandQueue> queue;
     // the thread's time in nextDrawable since the last present encoded, for HITCH's drawableMs
     std::atomic<uint64_t> drawable_wait_ns{0};
+    bool count_transfers;
   };
   static void presentLoop(std::shared_ptr<Shared> shared);
   // made with the presenter when threaded(), never changed after

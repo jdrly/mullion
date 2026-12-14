@@ -101,6 +101,7 @@ removed with `DXGI_ERROR_DEVICE_HUNG`. A release build doesn't have it.
 | `mullion: nextDrawable blocked <ms> ms got=<0\|1> visibility=0x<flags>\|unknown at=<HH:MM:SS.mmm> [[n earlier lines suppressed]]` | Always, each time the Mac's `-[CAMetalLayer nextDrawable]` takes 50 ms or more, Direct3D 11's and 12's presents alike ([§ The nextDrawable line](#the-nextdrawable-line)). At most 30 lines in 10 s, a limit of its own | The process's stderr (`wine.log` in the app): the bridge writes it from the thread that took the drawable, as the call returns | Me: a frame or a fence late because the Mac held the drawable, as at a switch to another Space |
 | `STATS t= fps= ms=avg/p99/max slow33= slow50= \| cb= rp= cp= draws= \| sh= pso= wait=n/ms cache=hits/misses \| allocMiB= \| mainWaitMaxMs= \| at=` | With `MULLION_STATS=1`, at the Present that ends each second of presenting; none for a second without a Present | `d3d12.log` (`wine.log`), at `warn` | The app's session report, which reads d9mt's line of that name; me |
 | `<NAME> k=v …` | Right after `STATS`, one line for each registered section that has something to say | The same | The tickets that register one |
+| `TRANSFER presents= …` | After `STATS` with `MULLION_STATS=1` when the window has copies, discards, render pass endings or presenter activity ([fields below](#transfer)) | The same | Me, to weigh avoiding a copy or preserving less of a render target |
 | `CACHE rejected=` | The `STATS` section of a window in which Metal refused stored shaders, each then deleted from the cache and converted again | The same | Me: a damaged cache, or one a macOS update made stale |
 | `RESETINFLIGHT resets= lists=` | The `STATS` section of a window in which a command allocator was `Reset` with lists recorded from it still queued or on the GPU: those `Reset`s, and the lists they handed to the queues ([ADR 0002](adr/0002-gpu-objects-live-until-the-gpu-is-done.md)) | The same | Me: how often the game resets an allocator in flight |
 | `ARCHIVEDRAW made= missed= ms=` | The `STATS` section of a window in which pipelines the program's pipeline archive was recorded to hold were made at their first draw, on the thread that records it (upstream's `055ab02`, batch 4): `made` those pipelines, `missed` those of them the archive didn't have after all (an unreadable shard, a pipeline Metal didn't add), which Metal then compiled there, `ms` the time the draws waited for them. Before `055ab02` they were compiled ahead on the compile threads (private ticket 58) | The same | Me: what making archived pipelines at their first draw costs a session |
@@ -285,6 +286,32 @@ Frame times measured with the line on describe a session with it on: compare lik
   intervals once, reads Metal's allocated size with one bridge call and writes the lines with one log call.
 - Only the first swap chain to present is counted, until it is released; then the next one to present takes over, and
   `t` goes on.
+
+### TRANSFER
+
+`TRANSFER presents=60 copies=60 native=60 bytes=497664000 backExact=60 barrier=120 draw=60 shown=59 drop=1`
+
+Counts in the window, zero fields omitted. Divide by `presents` for rates per Present. As with `draws`, a list counts
+each time it is submitted. The queue counts predicated copies when it knows the outcome. The presenter can finish
+a frame in a later window. Counters are sampled independently, so related counts can straddle a window boundary.
+
+- `copies` counts valid `CopyResource` calls that ran. `buf` counts buffer copies, `native` whole-texture blits and
+  `texels` copies through `CopyTexels` or `CopyTextureRegion`, once per resource. `bytes` estimates source payload,
+  including mips, slices, samples and planes, excluding padding. A texture plane beyond the allocation estimator's
+  32-bit limit contributes zero. `backExact` counts swap chain destinations with matching DXGI format, dimensions,
+  mip and sample counts, `backOther` the rest. `pred` counts predicated copies including `skip`, which contribute
+  nothing to `copies` or `bytes`. `hoist` counts successful `PreCopy` hoists including region copies.
+- `discard` counts `DiscardResource` hints. `full` means no region, or all subresources and either no rectangles or
+  a rectangle covering the whole surface. `partial` counts the rest. `rt`, `ds` and `other` split them by resource flags.
+- `barrier`, `rebind`, `clear`, `copy`, `resolve`, `compute`, `query`, `close` and `misc` count what ended an open
+  render encoder while recording, before Metal merges passes. Ordering points that leave it open count nothing.
+  `rebind` includes clearing the bound state. `misc` includes pipeline changes and encoder capacity limits.
+- `presentCopy` counts previous-frame rectangles copied in Commit, once per rectangle across both eyes. `draw` counts
+  presenter draws, including GDI. `shown` and `drop` count frames sent to a drawable or lost, excluding GDI. With the
+  present thread on these come from mailbox release, including overwritten and superseded frames.
+
+Recording uses fixed counters on the allocator and closed list. Only the queue and presenter publish relaxed atomic
+counts. Off, each counting site tests the flag. Ordinary draws do no extra work.
 
 ### The HITCH and COMPILE lines
 

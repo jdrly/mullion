@@ -1294,7 +1294,9 @@ class MTLD3D12BackBuffer : public MTLD3D12Texture {
 
 public:
   MTLD3D12BackBuffer(MTLD3D12Device *pDevice, D3D12SwapChainBufferRefs &buffers) :
-      MTLD3D12Texture(pDevice), buffers_(buffers) {}
+      MTLD3D12Texture(pDevice), buffers_(buffers) {
+    back_buffer = true;
+  }
 
   ULONG STDMETHODCALLTYPE
   AddRef() override {
