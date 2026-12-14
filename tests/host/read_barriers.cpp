@@ -60,19 +60,20 @@ struct Barrier {
   } Transition;
 };
 
-enum Result { Skip, Pixels, Vertices };
+enum Result { Skip, SkipWithVertexWait, Pixels, Vertices };
 
 static Result
 order(std::initializer_list<Barrier> batch) {
   auto barriers = batch.begin();
   auto Count = batch.size();
+  bool vertex_order_ = false;
   Result result = Skip;
   auto OrderingPoint = [&](bool vertices) {
     assert(result == Skip);
     result = vertices ? Vertices : Pixels;
   };
 #include "order.inc"
-  return result;
+  return vertex_order_ ? SkipWithVertexWait : result;
 }
 
 int
@@ -86,20 +87,21 @@ main(int argc, char **) {
   auto read = transition(pixel, other);
   auto begin = transition(D3D12_RESOURCE_STATE_DEPTH_READ, pixel, D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY);
   assert(order({}) == Pixels);
-  assert(order({read}) == (enabled ? Skip : Vertices));
+  assert(order({read}) == (enabled ? SkipWithVertexWait : Vertices));
   assert(order({begin}) == (enabled ? Skip : Pixels));
-  assert(order({read, begin}) == (enabled ? Skip : Vertices));
+  assert(order({read, begin}) == (enabled ? SkipWithVertexWait : Vertices));
   assert(order({read, transition(D3D12_RESOURCE_STATE_COPY_DEST, other, D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)}) ==
          Vertices);
-  assert(order({transition(pixel | other, pixel), read}) == (enabled ? Skip : Vertices));
-  assert(order({read, transition(D3D12_RESOURCE_STATE_COPY_DEST, pixel)}) == (enabled ? Pixels : Vertices));
+  assert(order({transition(pixel | other, pixel), read}) == (enabled ? SkipWithVertexWait : Vertices));
+  assert(order({read, transition(D3D12_RESOURCE_STATE_COPY_DEST, pixel)}) == Vertices);
   for (int write : {D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_STREAM_OUT,
                     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RESOLVE_DEST,
                     D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_STATE_VIDEO_DECODE_WRITE,
                     D3D12_RESOURCE_STATE_VIDEO_PROCESS_WRITE, D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE}) {
     assert(order({transition(write, pixel)}) == Pixels);
-    assert(order({transition(pixel, write)}) != Skip);
+    auto result = order({transition(pixel, write)});
+    assert(result == Pixels || result == Vertices);
     assert(order({transition(write | pixel, other)}) == Vertices);
     assert(order({transition(pixel, write | other)}) == Vertices);
   }

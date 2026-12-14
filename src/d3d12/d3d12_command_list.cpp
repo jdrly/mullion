@@ -3471,24 +3471,23 @@ public:
                            D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ;
     constexpr auto pixels = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
                             D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    bool order = !Count, vertices = false;
+    bool order = !skip_reads || !Count, vertices = false;
     for (auto &barrier : std::span(barriers, Count)) {
       if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
         order = vertices = true;
         break;
       }
       auto before = barrier.Transition.StateBefore, after = barrier.Transition.StateAfter;
-      if (skip_reads && !(barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) &&
-          before != D3D12_RESOURCE_STATE_COMMON && after != D3D12_RESOURCE_STATE_COMMON && !((before | after) & ~reads))
-        continue;
-      order = true;
-      if (!after || (after & ~pixels)) {
-        vertices = true;
+      order = order || (barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) || before == D3D12_RESOURCE_STATE_COMMON ||
+                      after == D3D12_RESOURCE_STATE_COMMON || ((before | after) & ~reads);
+      vertices |= !after || (after & ~pixels);
+      if (order && vertices)
         break;
-      }
     }
     if (order)
       OrderingPoint(vertices);
+    else
+      vertex_order_ |= vertices;
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, draw_writes = uav | D3D12_RESOURCE_STATE_RENDER_TARGET |
                        D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT;
     // Metal orders passes that reach one memory through a reserved buffer and through another resource only with
