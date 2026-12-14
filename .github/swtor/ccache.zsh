@@ -127,7 +127,9 @@ local_setup() {
   local cc d cand link tmp_link
   local -a clean_path
   for d in $path; do
-    [[ -n $d && $d != "$links" ]] && clean_path+=("$d")
+    if [[ -n $d && $d != "$links" ]]; then
+      clean_path+=("$d")
+    fi
   done
 
   for cc in $unique_compilers; do

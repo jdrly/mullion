@@ -24,10 +24,14 @@ typeset -ga temp_paths=()
 cleanup() {
   local p
   for p in "${temp_paths[@]}"; do
-    [[ -n $p ]] && rm -rf "$p"
+    if [[ -n $p ]]; then
+      rm -rf "$p"
+    fi
   done
   for p in "${held_locks[@]}"; do
-    [[ -n $p ]] && rm -rf "$p"
+    if [[ -n $p ]]; then
+      rm -rf "$p"
+    fi
   done
   temp_paths=()
   held_locks=()
@@ -349,7 +353,9 @@ submodules() {
   fi
   local line key sub_name sub_path sub_url mirror_dir recorded_sha current_sha
   local -a mirror_args ref_args
-  (( no_fetch )) && mirror_args=(--no-fetch)
+  if (( no_fetch )); then
+    mirror_args=(--no-fetch)
+  fi
   for line in ${(f)"$(git config --file .gitmodules --get-regexp '^submodule\..*\.path$')"}; do
     key=${line%% *}
     sub_path=${line#* }
@@ -361,7 +367,9 @@ submodules() {
     recorded_sha=$(git ls-tree HEAD -- "$sub_path" | awk '$2 == "commit" { print $3 }')
     if [[ ! -e "$sub_path/.git" ]]; then
       ref_args=()
-      [[ -d "$mirror_dir/objects" ]] && ref_args=(--reference "$mirror_dir")
+      if [[ -d "$mirror_dir/objects" ]]; then
+        ref_args=(--reference "$mirror_dir")
+      fi
       git submodule update --init "${ref_args[@]}" -- "$sub_path"
     elif [[ -n $recorded_sha ]]; then
       if ! git -C "$sub_path" diff --quiet HEAD || ! git -C "$sub_path" diff --cached --quiet HEAD; then

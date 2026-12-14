@@ -191,7 +191,9 @@ collect_changed_files() {
     git ls-files --others --exclude-standard
   } | awk 'NF && !seen[$0]++' | LC_ALL=C sort >"$list_file"
   while IFS= read -r f; do
-    [ -n "$f" ] && CHANGED_FILES+=("$f")
+    if [ -n "$f" ]; then
+      CHANGED_FILES+=("$f")
+    fi
   done <"$list_file"
   return 0
 }
@@ -437,14 +439,22 @@ PY
   if [ "$AREA_AIRCONV" -eq 1 ]; then
     local found=0 t
     for t in ${SELECTED_CPP[@]+"${SELECTED_CPP[@]}"}; do
-      [ "$t" = "host_denorm" ] && found=1
+      if [ "$t" = "host_denorm" ]; then
+        found=1
+      fi
     done
-    [ "$found" -eq 0 ] && SELECTED_CPP+=("host_denorm")
+    if [ "$found" -eq 0 ]; then
+      SELECTED_CPP+=("host_denorm")
+    fi
     found=0
     for t in ${SELECTED_PY[@]+"${SELECTED_PY[@]}"}; do
-      [ "$t" = "host_codegen_id" ] && found=1
+      if [ "$t" = "host_codegen_id" ]; then
+        found=1
+      fi
     done
-    [ "$found" -eq 0 ] && SELECTED_PY+=("host_codegen_id")
+    if [ "$found" -eq 0 ]; then
+      SELECTED_PY+=("host_codegen_id")
+    fi
   fi
 }
 
@@ -452,12 +462,12 @@ select_tests
 
 active_areas() {
   local out=""
-  [ "$AREA_DOCS" -eq 1 ] && out="${out:+$out,}docs"
-  [ "$AREA_CI" -eq 1 ] && out="${out:+$out,}ci"
-  [ "$AREA_AIRCONV" -eq 1 ] && out="${out:+$out,}airconv"
-  [ "$AREA_D3D12" -eq 1 ] && out="${out:+$out,}d3d12"
-  [ "$AREA_TESTS" -eq 1 ] && out="${out:+$out,}tests"
-  [ "$AREA_FULL" -eq 1 ] && out="full"
+  if [ "$AREA_DOCS" -eq 1 ]; then out="${out:+$out,}docs"; fi
+  if [ "$AREA_CI" -eq 1 ]; then out="${out:+$out,}ci"; fi
+  if [ "$AREA_AIRCONV" -eq 1 ]; then out="${out:+$out,}airconv"; fi
+  if [ "$AREA_D3D12" -eq 1 ]; then out="${out:+$out,}d3d12"; fi
+  if [ "$AREA_TESTS" -eq 1 ]; then out="${out:+$out,}tests"; fi
+  if [ "$AREA_FULL" -eq 1 ]; then out="full"; fi
   printf '%s\n' "${out:-none}"
 }
 
@@ -559,7 +569,9 @@ run_ci_checks() {
   local py_files=(.github/swtor/check-build.py)
   local pyf
   for pyf in tools/*.py; do
-    [ -e "$pyf" ] && py_files+=("$pyf")
+    if [ -e "$pyf" ]; then
+      py_files+=("$pyf")
+    fi
   done
   python3 -I - "$TMP_DIR/pycache" "${py_files[@]}" <<'PY'
 import os, py_compile, sys
@@ -771,7 +783,9 @@ run_cpp_tests() {
   local runnable=() skipped=() t
   local has_sqlite=0
   local has_dx_sub=0
-  [ -f include/native/directx/d3d12.h ] && has_dx_sub=1
+  if [ -f include/native/directx/d3d12.h ]; then
+    has_dx_sub=1
+  fi
   if has_sqlite3_header; then
     has_sqlite=1
   fi
@@ -924,7 +938,9 @@ if [ "$AREA_DOCS" -eq 1 ] && [ "$AREA_CI" -eq 0 ] && [ "$AREA_AIRCONV" -eq 0 ] &
   exit 0
 fi
 
-[ "$AREA_CI" -eq 1 ] && run_ci_checks
+if [ "$AREA_CI" -eq 1 ]; then
+  run_ci_checks
+fi
 run_py_tests
 run_cpp_tests
 run_meson_tests
