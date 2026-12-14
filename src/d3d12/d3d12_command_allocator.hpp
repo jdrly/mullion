@@ -179,7 +179,7 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
 
   D3D12_COMMAND_LIST_TYPE type_;
   GPURecording *records_ = nullptr;
-  transfer::Recording transfers_;
+  transfer::Recording transfers_{};
   transfer::Event helper_reason_ = transfer::Misc;
 
   // where in an arena the lists record next, in the runs the allocator holds of it: the first `taken` are those the

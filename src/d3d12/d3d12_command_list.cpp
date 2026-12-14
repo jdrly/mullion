@@ -700,11 +700,12 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   struct PredicatedPasses {
     MTLD3D12CommandAllocatorImpl *allocator;
     PredicateEncoderData *predicate = nullptr;
+    transfer::Event previous;
 
     PredicatedPasses(MTLD3D12GraphicsCommandListImpl *list, transfer::Event reason) :
         allocator(list->allocator_.ptr()) {
-      if ((reason == transfer::Clear || reason == transfer::Resolve) && stats::on)
-        allocator->helper_reason_ = reason;
+      if (stats::on)
+        previous = std::exchange(allocator->helper_reason_, reason);
       if (!list->predication_region_)
         return;
       allocator->InvalidateCurrentPass(reason);
@@ -716,6 +717,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     }
 
     ~PredicatedPasses() {
+      if (stats::on)
+        allocator->helper_reason_ = previous;
       if (!predicate)
         return;
       allocator->InvalidateCurrentPass();

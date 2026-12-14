@@ -153,7 +153,7 @@ public:
   size_t encoder_count;
   // its draw calls since it was reset (MULLION_STATS counts them each time it runs)
   uint32_t draw_calls = 0;
-  transfer::Recording transfers;
+  transfer::Recording transfers{};
   // the allocator the closed list recorded into, which a queue keeps until the list has run
   MTLD3D12CommandAllocator *recorded_on = nullptr;
   // whether a command on an acceleration structure that is not there is left for the queue (LaterEncoderData),

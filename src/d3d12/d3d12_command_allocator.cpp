@@ -859,7 +859,7 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::endPass() {
     ctx.OrderDispatches();
     return;
   }
-  ctx.InvalidateCurrentPass();
+  ctx.InvalidateCurrentPass(ctx.helper_reason_);
 }
 
 template <>

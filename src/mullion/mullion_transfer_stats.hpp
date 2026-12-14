@@ -46,14 +46,12 @@ struct Copy {
   decide(bool skip) const {
     if (path == Copies)
       return;
-    Add(Predicated);
-    if (skip)
-      Add(Skipped);
-    else {
-      Recording counts{};
+    Recording counts{};
+    counts[Predicated] = 1;
+    counts[Skipped] = skip;
+    if (!skip)
       record(counts);
-      Submit(counts, true);
-    }
+    Submit(counts, true);
   }
 };
 
@@ -88,9 +86,7 @@ Section(double, uint64_t presents) {
     if (auto delta = totals[i].exchange(0, std::memory_order_relaxed)) {
       if (text.empty())
         text = "presents=" + std::to_string(presents);
-      text += " ";
-      text += names[i];
-      text += "=" + std::to_string(delta);
+      text.append(" ").append(names[i]).append("=").append(std::to_string(delta));
     }
   return text;
 }
