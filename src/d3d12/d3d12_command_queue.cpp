@@ -910,7 +910,7 @@ private:
     WMT::Reference<WMT::Buffer> sparse_mappings{};
     std::shared_ptr<Gate> gate{};
     std::shared_ptr<GPURecordChecks> records{};
-    HANDLE semaphore{};
+    std::shared_ptr<FrameLatency::Credit> credit{};
     std::function<void()> completed{};
     std::vector<std::tuple<WMT::Reference<WMT::Buffer>, std::span<const uint32_t>, bool>> omitted{};
     // the timestamp queries the command buffer samples: the device's counter sample buffer it holds until it
@@ -1050,8 +1050,6 @@ private:
         for (auto &allocator : inflight.allocators)
           if (allocator)
             allocator->pending--;
-        if (inflight.semaphore)
-          ReleaseSemaphore(inflight.semaphore, 1, nullptr);
         inflight = {};
         retired_.Reach(internal_seq);
         if (stats::on)
@@ -1230,12 +1228,6 @@ private:
           allocator->pending--;
       if (inflight.completed)
         inflight.completed();
-      if (inflight.semaphore) {
-        if (diag::profile)
-          diag::LatencyReleased(inflight.semaphore);
-        ReleaseSemaphore(inflight.semaphore, 1, nullptr);
-      }
-
       inflight = {};
       // what feedback has come of the command buffers before, without waiting for more: this one's completion is not
       // held behind it. what is still to come is read at the next one, or by GetDeviceRemovedReason, which waits for
@@ -2927,8 +2919,8 @@ public:
   HRESULT
   Present(
       IUnknown *swapchain, Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey view,
-      HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
-      std::vector<PresentCopy> copies, SpatialScaler *scaler, WMT::Texture upscaled
+      const std::shared_ptr<FrameLatency::Credit> &credit, double after, uint64_t id, uint64_t number,
+      ID3D12Resource *previous, std::vector<PresentCopy> copies, SpatialScaler *scaler, WMT::Texture upscaled
   ) override {
     presents.fetch_add(1, std::memory_order_relaxed);
     // a pipeline made after it is late (MULLION-PIPELINE): one load a Present once it is set
@@ -2937,17 +2929,17 @@ public:
       device_->first_present.compare_exchange_strong(unset, std::chrono::steady_clock::now());
     auto state = presenter->synchronizeLayerProperties();
     if (Holding() &&
-        Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, hLantecyWaitable, after,
+        Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, credit, after,
               id, number, state, previous = Com(previous), copies, scaler = Rc(scaler),
               upscaled = WMT::Reference<WMT::Texture>(upscaled)] {
           Commit(
-              presenter, backbuffer.ptr(), view, state, hLantecyWaitable, after, id, number, previous.ptr(), copies,
+              presenter, backbuffer.ptr(), view, state, credit, after, id, number, previous.ptr(), copies,
               scaler.ptr(), upscaled
           );
         }))
       return S_OK;
     return Commit(
-        presenter, backbuffer, view, state, hLantecyWaitable, after, id, number, previous, copies, scaler, upscaled
+        presenter, backbuffer, view, state, credit, after, id, number, previous, copies, scaler, upscaled
     );
   }
 
@@ -3034,16 +3026,18 @@ public:
   HRESULT
   Commit(
       Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey shown, const Presenter::PresentState &state,
-      HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
-      const std::vector<PresentCopy> &copies, SpatialScaler *scaler, WMT::Texture upscaled
+      const std::shared_ptr<FrameLatency::Credit> &credit, double after, uint64_t id, uint64_t number,
+      ID3D12Resource *previous, const std::vector<PresentCopy> &copies, SpatialScaler *scaler, WMT::Texture upscaled
   ) {
     Trace("Present");
     FLIGHT_HEAVY(Present, "queue %p: Present %llu", this, number);
     auto scope = StartCommitting();
     auto &cmdbuf = scope.inflight->cmdbuf;
-    if constexpr (Metal4)
-      if (!cmdbuf)
-        return device_->RemovedReason();
+    if (!cmdbuf) {
+      if constexpr (!Metal4)
+        device_->LoseDevice(RemovalCause::NoCommandBuffer);
+      return device_->RemovedReason();
+    }
     if (profile_)
       diag::Frame(device_->GetMTLDevice(), profile_->id, inflight_cmdbuf_seq_.load());
 
@@ -3125,7 +3119,7 @@ public:
       DumpFrame(backbuffer, *scope.inflight, id, number);
       scope.inflight->settles = true;
     }
-    scope.inflight->semaphore = hLantecyWaitable;
+    scope.inflight->credit = credit;
     scope.inflight->presents = true;
     // the work after this present is frame number + 1
     capture_.frame(device_->GetMTLDevice(), number + 1);

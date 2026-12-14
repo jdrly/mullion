@@ -31,7 +31,6 @@
 #include "log/log.hpp"
 #include "log/trace.hpp"
 #include "wsi_window.hpp"
-#include "util_cpu_fence.hpp"
 #include "util_hotpatch.h"
 #include "config/config.hpp"
 #include "util_env.hpp"
@@ -209,8 +208,8 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IMTLDXGISwapChain, MTLD3
   SwapChainSettings settings_;
   D3D12_RESOURCE_DESC backbuffer_desc_;
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
-  HANDLE present_semaphore_;
-  std::unique_ptr<CpuFence> frame_latency_fence_;
+  HANDLE present_semaphore_ = nullptr;
+  std::shared_ptr<FrameLatency> latency_;
   WMT::Object native_view_;
   WindowFollower follower_;
   WMT::MetalLayer layer_weak_;
@@ -310,12 +309,6 @@ public:
         Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count, hWnd));
 
     frame_latency = kSwapchainLatency;
-    present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
-
-    if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
-      frame_latency_fence_ = std::make_unique<CpuFence>();
-    }
-
     if (desc_.Width == 0 || desc_.Height == 0) {
       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
     }
@@ -373,14 +366,38 @@ public:
       backbuffer_desc_.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
   }
 
+  HRESULT
+  InitializeLatency() {
+    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
+      return S_OK;
+    present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
+    if (!present_semaphore_)
+      return HRESULT_FROM_WIN32(GetLastError());
+    std::shared_ptr<void> semaphore(present_semaphore_, [](HANDLE handle) {
+      if (diag::profile)
+        diag::LatencyClosed(handle);
+      CloseHandle(handle);
+    });
+    latency_ = std::make_shared<FrameLatency>([semaphore] {
+      if (diag::profile)
+        diag::LatencyReleased(semaphore.get());
+      ReleaseSemaphore(semaphore.get(), 1, nullptr);
+    });
+    std::lock_guard lock(device_->fences.mutex);
+    device_->fences.latencies.insert(latency_);
+    return S_OK;
+  }
+
   ~MTLD3D12SwapChain() {
     if (!fullscreen_desc_.Windowed)
       static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
-    if (diag::profile)
-      diag::LatencyClosed(present_semaphore_);
-    CloseHandle(present_semaphore_);
+    if (latency_) {
+      latency_->Stop();
+      std::lock_guard lock(device_->fences.mutex);
+      device_->fences.latencies.erase(latency_);
+    }
     if (stats::on) {
       const void *self = this;
       stats_owner.compare_exchange_strong(self, nullptr);
@@ -1102,7 +1119,9 @@ public:
     follower_.follow(hWnd, native_view_);
     if (desc_.Width == 0 || desc_.Height == 0)
       hr = DXGI_STATUS_OCCLUDED;
-    if (PresentFlags & DXGI_PRESENT_TEST)
+    const bool test = PresentFlags & DXGI_PRESENT_TEST;
+    auto credit = FrameLatency::Begin(latency_, test);
+    if (test)
       return hr;
     // MULLION_STATS: the call's time, to the end of its frame, in the frame's HITCH line
     hitch::Scope presenting(hitch::Present);
@@ -1138,7 +1157,7 @@ public:
     WaitForDeadline(plan.period_ns);
     if (present_queues_.empty()) {
       hr = queue_->Present(
-          this, this->presenter.ptr(), backbuffer.ptr(), eye, present_semaphore_, vsync_duration, dump_id_,
+          this, this->presenter.ptr(), backbuffer.ptr(), eye, credit, vsync_duration, dump_id_,
           presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_
       );
     } else {
@@ -1149,7 +1168,7 @@ public:
           FAILED(hr = presentation_queue_->Wait(present.ready.ptr(), sequence)) ||
           FAILED(
               hr = presentation_queue_->Present(
-                  this, presenter.ptr(), backbuffer.ptr(), eye, present_semaphore_, vsync_duration, dump_id_,
+                  this, presenter.ptr(), backbuffer.ptr(), eye, credit, vsync_duration, dump_id_,
                   presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_
               )
           ) ||
@@ -1160,6 +1179,8 @@ public:
     if (FAILED(hr))
       return hr;
 
+    if (credit)
+      credit->Accept();
     presentation_count_ += 1;
     current_buffer_ = (current_buffer_ + 1) % backbuffers_.size();
     presenting.End();
@@ -1342,7 +1363,10 @@ CreateSwapChain(
   if (pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD)
     return FAIL(DXGI_ERROR_INVALID_CALL);
   auto swapchain = Com<MTLD3D12SwapChain>::transfer(new MTLD3D12SwapChain(pFactory, pDevice, pQueue, hWnd, pDesc, pFullscreenDesc));
-  HRESULT hr = swapchain->ResizeBuffers(0, pDesc->Width, pDesc->Height, DXGI_FORMAT_UNKNOWN, pDesc->Flags);
+  HRESULT hr = swapchain->InitializeLatency();
+  if (FAILED(hr))
+    return hr;
+  hr = swapchain->ResizeBuffers(0, pDesc->Width, pDesc->Height, DXGI_FORMAT_UNKNOWN, pDesc->Flags);
   if (FAILED(hr))
     return hr;
   if (pFullscreenDesc && !pFullscreenDesc->Windowed) {

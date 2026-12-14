@@ -1958,13 +1958,17 @@ public:
   void
   LoseDevice(RemovalCause cause, HRESULT Reason) {
     decltype(fences.values) pending;
+    decltype(fences.latencies) latencies;
     {
       std::lock_guard lock(fences.mutex);
       HRESULT present = S_OK;
       if (!removed_.compare_exchange_strong(present, Reason))
         return;
       pending.swap(fences.values);
+      latencies.swap(fences.latencies);
     }
+    for (auto &latency : latencies)
+      latency->Stop();
     FLIGHT_IN(Gpu, "device %p is removed: %#llx", this, uint64_t(uint32_t(Reason)));
     char file[MAX_PATH] = "";
     WMTFlightDumpFile("a removed device", file, sizeof(file));

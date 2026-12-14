@@ -6,6 +6,7 @@
 // waiting for it while the thread waits for a drawable (its last release can come on the queue's completion thread),
 // and the thread ends after that wait; and the dropped line's format
 #include "../../src/mullion/mullion_present_frames.hpp"
+#include "../../src/mullion/mullion_frame_latency.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -24,8 +25,117 @@ check(bool ok, const std::string &what) {
     failures++, std::printf("failed: %s\n", what.c_str());
 }
 
+using mullion::FrameLatency;
+using Credit = std::shared_ptr<FrameLatency::Credit>;
+
+template <typename Finish>
+static void
+withWaiter(const std::string &name, Finish finish, unsigned expected = 1) {
+  std::mutex mutex;
+  std::condition_variable changed;
+  unsigned releases = 0;
+  bool waiting = false, woke = false;
+  auto handle = std::make_shared<int>();
+  std::weak_ptr<int> open = handle;
+  auto latency = std::make_shared<FrameLatency>([&, handle] {
+    std::lock_guard lock(mutex);
+    releases++;
+    changed.notify_all();
+  });
+  handle.reset();
+  std::thread waiter([&] {
+    std::unique_lock lock(mutex);
+    waiting = true;
+    changed.notify_all();
+    woke = changed.wait_for(lock, std::chrono::seconds(2), [&] { return releases > 0; });
+  });
+  {
+    std::unique_lock lock(mutex);
+    changed.wait(lock, [&] { return waiting; });
+  }
+  check(!FrameLatency::Begin(latency, true), "DXGI_PRESENT_TEST has no credit");
+  auto rejected = FrameLatency::Begin(latency, false);
+  rejected.reset();
+  check(releases == 0, "a rejected Present gives no credit");
+  Credit slot;
+  finish(latency, slot, releases);
+  waiter.join();
+  check(woke, name);
+  slot.reset();
+  if (latency)
+    latency->Stop();
+  latency.reset();
+  check(releases == expected, name + " returns each credit once");
+  check(open.expired(), name + " closes the handle");
+}
+
+static void
+latencyCredits() {
+  for (bool run : {false, true}) {
+    withWaiter(run ? "accepted held Present, failed Commit" : "held work discarded",
+               [run](auto &latency, Credit &slot, const unsigned &releases) {
+      auto credit = FrameLatency::Begin(latency, false);
+      std::function<void(bool)> held = [&, credit](bool buffer) {
+        if (buffer)
+          slot = credit;
+      };
+      credit->Accept();
+      credit.reset();
+      check(!releases, "a closed gate holds the credit");
+      if (run)
+        held(false);
+      held = {};
+    });
+  }
+  withWaiter("completion before acceptance", [](auto &latency, Credit &slot, const unsigned &releases) {
+    auto credit = FrameLatency::Begin(latency, false);
+    slot = credit;
+    slot.reset();
+    check(!releases, "early retirement waits for acceptance");
+    credit->Accept();
+  });
+  withWaiter("cancelled slot", [](auto &latency, Credit &slot, const unsigned &releases) {
+    slot = FrameLatency::Begin(latency, false);
+    slot->Accept();
+    auto duplicate = slot;
+    duplicate->Accept();
+    duplicate.reset();
+    check(!releases, "a slot waits for retirement");
+    slot.reset();
+  });
+  withWaiter("resize keeps the old frame pending", [](auto &latency, Credit &slot, const unsigned &releases) {
+    slot = FrameLatency::Begin(latency, false);
+    slot->Accept();
+    auto next = FrameLatency::Begin(latency, false);
+    next->Accept();
+    check(!releases, "a new back buffer does not release the old frame");
+    next.reset();
+    check(releases == 1, "the resized chain completes its new frame independently");
+    slot.reset();
+  }, 2);
+  withWaiter("device loss before acceptance", [](auto &latency, Credit &slot, unsigned) {
+    slot = FrameLatency::Begin(latency, false);
+    latency->Stop();
+    slot->Accept();
+  });
+  withWaiter("teardown before delayed callback", [](auto &latency, Credit &slot, unsigned) {
+    slot = FrameLatency::Begin(latency, false);
+    slot->Accept();
+    latency->Stop();
+    latency.reset();
+  });
+  withWaiter("device loss races completion", [](auto &latency, Credit &slot, unsigned) {
+    slot = FrameLatency::Begin(latency, false);
+    slot->Accept();
+    std::thread completion([&] { slot.reset(); });
+    latency->Stop();
+    completion.join();
+  });
+}
+
 int
 main() {
+  latencyCredits();
   // a steady stream: one texture drawn, completed, shown and given back each frame
   {
     Book book;
