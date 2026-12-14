@@ -3161,8 +3161,6 @@ public:
 
     unsigned present_encoders = 0;
     uint64_t drawable_ns = 0;
-    // MULLION_PRESENT_THREAD: the frame goes to the presenter's thread, which takes its drawable, once this buffer
-    // completes; nothing here waits for a drawable
     Presenter::Deferred deferred;
     const bool threaded = presenter->threaded();
     auto drawable = presenter->encodeCommands(
@@ -3189,10 +3187,12 @@ public:
       };
     else if (!drawable)
       scope.inflight->completed = [presenter = Rc(presenter), after] { presenter->drawToWindow(after); };
-    else if (after > 0)
-      cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
-    else
-      cmdbuf.presentDrawable(drawable);
+    if (drawable) {
+      if (after > 0)
+        cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
+      else
+        cmdbuf.presentDrawable(drawable);
+    }
     if (!dump_frames.empty()) {
       DumpFrame(backbuffer, *scope.inflight, id, number);
       scope.inflight->settles = true;

@@ -773,6 +773,7 @@ public:
     mullion::mutex mutex;
     std::unordered_set<std::shared_ptr<Reached>> values;
     std::unordered_set<std::shared_ptr<FrameLatency>> latencies;
+    std::unordered_map<Presenter *, Rc<Presenter>> direct_presenters;
   } fences;
 
   // what the device's samplers have needed of kSamplerEmulations: a border color Metal lacks (PopulateWMTSamplerInfo),
