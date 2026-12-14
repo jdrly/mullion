@@ -1192,7 +1192,15 @@ public:
       // MULLION_D3D12_RAYTRACING=0: none, for an application whose ray tracing is its own choice (DXR spec,
       // "Ray tracing is a feature an application checks for"); its pipelines link every shader and compile longest.
       // the device then reaches 12_1: 12_2 has ray tracing tier 1.1, so an application that asks for 12_2 is refused
-      static const bool rays = env::getEnvVar("MULLION_D3D12_RAYTRACING") != "0";
+      static const bool rays = [] {
+        auto value = env::getEnvVar("MULLION_D3D12_RAYTRACING");
+        if (!value.empty())
+          return value != "0";
+        bool enabled = Config::getInstance().getOption<bool>("d3d12.raytracing", true);
+        if (!enabled)
+          Logger::info("Mullion: d3d12.raytracing=False");
+        return enabled;
+      }();
       out->RaytracingTier = rays ? D3D12_RAYTRACING_TIER_1_1 : D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
       return S_OK;
     }
