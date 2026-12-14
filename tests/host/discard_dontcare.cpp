@@ -112,7 +112,7 @@ struct List {
   Allocator state, *allocator_ = &state;
   List *device_ = this;
   int GetMTLDevice() { return 0; }
-  bool Bundled() { return false; }
+  void DROP_IF_BUNDLED() {}
   MTLD3D12Resource resource;
   TextureView view{resource.texture.current()};
   MTL_RENDER_TARGET_DESC rtvs[1]{{&resource.texture}}, dsv{&resource.texture};
