@@ -314,8 +314,10 @@ public:
     }
 
     const bool guard = !pHeap && !pTexture && !Reserved && device_->LimitAllocations();
-    if (guard && (!desc_.Width || desc_.Width > UINT32_MAX || !desc_.Height || !desc_.DepthOrArraySize ||
-                  !desc_.SampleDesc.Count || desc_.SampleDesc.Count > UINT8_MAX))
+    if (guard && (!desc_.Width || !desc_.DepthOrArraySize ||
+                  (desc_.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D && !desc_.Height)))
+      return FAIL(E_INVALIDARG);
+    if (guard && desc_.Width > UINT32_MAX)
       return device_->RefuseAllocation();
 
     WMTTextureInfo texture_info{};
@@ -396,14 +398,22 @@ public:
         if (flags.test(TextureAllocationFlag::CpuInvisible))
           info.options |= WMTResourceStorageModePrivate;
         auto pixel = WMTPixelFormat(ORIGINAL_FORMAT(info.pixel_format));
-        auto element = pixel == WMTPixelFormatDepth32Float_Stencil8 ? 8u : MTLGetTexelSize(pixel);
+        auto element = pixel == WMTPixelFormatDepth32Float_Stencil8 ? 5u : MTLGetTexelSize(pixel);
         auto payload = allocation::TextureBytes(
             info.width, info.height, info.depth, info.array_length, info.sample_count, info.mipmap_level_count,
             element, IsBlockCompressionFormat(pixel) ? 4 : 1
         );
         if (!payload)
           return device_->RefuseAllocation();
-        auto layout = device_->GetMTLDevice().heapTextureSizeAndAlign(info);
+        auto metal = device_->GetMTLDevice();
+        if (info.array_length > 1) {
+          auto slice = info;
+          slice.array_length = 1;
+          auto size = metal.heapTextureSizeAndAlign(slice).size;
+          if (!size || size > UINT32_MAX / info.array_length)
+            return device_->RefuseAllocation();
+        }
+        auto layout = metal.heapTextureSizeAndAlign(info);
         auto bytes = allocation::Aligned(layout.size, std::max<uint64_t>(layout.align, desc_.Alignment));
         if (!std::has_single_bit(layout.align) || layout.size < payload || !device_->Reserve(reservation, bytes))
           return device_->RefuseAllocation();

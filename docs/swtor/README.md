@@ -428,8 +428,9 @@ On 8 GB Macs a large allocation can exhaust wired memory even with a small proce
 The opt-in guard follows upstream’s pre-macOS 27 rule on every memory size. It reserves bytes per D3D12 device
 until creation returns, including each texture plane while Metal makes it. A concurrent request can briefly count
 an allocation in both Metal and the pending total. Placing a resource in a Metal heap costs no second reservation.
-Format views are part of the original texture descriptor here. A plane whose payload exceeds the bridge’s 32-bit
-size field is refused. CPU timestamp vectors have a separate 256 MiB limit per heap and use no GPU reservation.
+Format views are part of the original texture descriptor here. The guard refuses a plane when its payload or
+the sum of its individually sized array slices exceeds the bridge’s 32-bit size field. CPU timestamp vectors
+have a separate 256 MiB limit per heap and use no GPU reservation.
 A refusal returns `E_OUTOFMEMORY`. DXGI’s reported budget stays the same.
 
 ### The memory lines
