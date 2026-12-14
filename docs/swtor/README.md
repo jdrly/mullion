@@ -45,6 +45,7 @@ are set.
 | `MULLION_STATS` | off (`1` turns it on) | Writes a `STATS` line (below) each second of presenting, and counts what it reports. Read once, when `d3d12core.dll` loads. SWTOR on Mac's DX12 dev build turns it on | No line, and nothing counted: each place that counts tests one flag (below). The bridge still keeps `mainWaitMaxMs`' longest wait, one compare-and-swap for each layer change the main thread applies, which nothing reads |
 | `MULLION_HITCH_MS` | `50` | With `MULLION_STATS=1`, a frame (Present to Present) this many ms long or longer gets a `HITCH` line, and its `COMPILE` line is at `warn`. Whole ms, 1 to 60000; anything else is 50. Read once, at the first Present counted | Nothing to restore: it only moves a threshold, and `MULLION_STATS` off writes no `HITCH` |
 | `MULLION_LATE_FENCE_MS` | `150` | On Metal 3 and 4, report a queue `Signal` that takes more than this many whole ms to complete. Set `1` to `60000` explicitly to also sample [pending signals](#pending-fence-signals) at that threshold. Unset or invalid keeps completion reporting alone at `150`. Read once when the first queue initializes | `0` disables both lines, the fence worker and tracking, including timestamp reads in `Signal` |
+| `MULLION_D3D12_DISCARDS` | off (`1` turns it on) | Read once. A whole-texture discard can end an active render pass, skip its store (keeping an MSAA resolve) and skip the next load if nothing intervenes. Render-pass DISCARD and resolves that release their source require a full view and discard of every plane. | `DiscardResource` only counts hints with stats on. Render passes preserve discarded contents and resolved samples. |
 | `MULLION_D3D12_QUEUE_RESIDENCY` | off (`1` turns it on) | Read once per Direct3D 12 device. Resource creation queues retained allocations without waiting for a residency commit. Each queue adds pending allocations and commits the set before GPU use. Releasing a pending allocation cancels the addition. Both modes prepare the spare tile before the first mapping that needs it | Add allocations directly under the same lock as the commit |
 | `MULLION_D3D12_ASYNC_ARCHIVE` | off (`1` turns it on) | After device initialization a compile thread opens the shader store and pipeline shards. With `MULLION_D3D12_DEFER_PIPELINES=draw` there are no compile threads and the first use still opens them. The writer groups additions until 32 pipelines or an idle interval of at least 500 ms and as long as the previous write. During serialization, lookups can use every other shard. Read once per device | Open on demand and hold the lookup lock through each write, with the previous write time as the idle interval |
 | `MULLION_D3D12_LIMIT_ALLOCATIONS` | off (`1` turns it on) | Before macOS 27, refuse committed buffers and textures, Metal heaps and GPU query buffers that would take Metal’s current allocation plus pending requests past 95% of its recommended working set. Read once at first use. See [Allocation limits](#allocation-limits) | Leave sizing and refusal to Metal and the host allocator |
@@ -72,6 +73,7 @@ removed with `DXGI_ERROR_DEVICE_HUNG`. A release build doesn't have it.
 | Line | When | Where it lands | Who reads it |
 |---|---|---|---|
 | `Mullion: session <version> (jdrly/mullion swtor-on-mac) d3d12 fl= metal4= shaderMetal= airconv= codegen=` | With `MULLION_SESSION_HEADER=1`, once per process, at the first `D3D12CreateDevice` on a Mullion adapter, a probe included, before its feature level is checked | `d3d12.log` (Wine's output, `wine.log` in the app), at `info` | The app's session report; me, first in every log |
+| `Mullion: discards=1` | Once at the first `DiscardResource` or `BeginRenderPass` with `MULLION_D3D12_DISCARDS=1` | `d3d12.log` at `info` | Me, to confirm discard handling is enabled |
 | `Mullion: d3d12.raytracing=False` | Once when the profile or user configuration disables ray tracing. An explicit feature variable bypasses this line. The earlier `Found built-in config:` lists profile defaults before overrides. | `d3d12.log` at `info` | Me, to check which capability report the game got |
 | `Mullion: mac macOS= build= gpu="" family= masked= ram= workingSet= arch= supportsPlacementSparse=` | With the session line | The same | The same |
 | `Mullion: switches <NAME=value …>` or `none` | With the session line | The same | The same |
@@ -302,10 +304,12 @@ a frame in a later window. Counters are sampled independently, so related counts
   mip and sample counts, `backOther` the rest. `pred` counts predicated copies including `skip`, which contribute
   nothing to `copies` or `bytes`. `hoist` counts successful `PreCopy` hoists including region copies.
 - `discard` counts `DiscardResource` hints. `full` means no region, or all subresources and either no rectangles or
-  a rectangle covering the whole surface. `partial` counts the rest. `rt`, `ds` and `other` split them by resource flags.
+  a rectangle covering the whole surface. The optimization ignores all rectangles, even those counted as `full`.
+  `partial` counts the rest. `rt`, `ds` and `other` split them by resource flags.
 - `barrier`, `rebind`, `clear`, `copy`, `resolve`, `compute`, `query`, `close` and `misc` count what ended an open
   render encoder while recording, before Metal merges passes. Ordering points that leave it open count nothing.
-  `rebind` includes clearing the bound state. `misc` includes pipeline changes and encoder capacity limits.
+  `rebind` includes clearing the bound state. `misc` includes pipeline changes, encoder capacity limits and passes
+  ended by an enabled discard.
 - `presentCopy` counts previous-frame rectangles copied in Commit, once per rectangle across both eyes. `draw` counts
   presenter draws, including GDI. `shown` and `drop` count frames sent to a drawable or lost, excluding GDI. With the
   present thread on these come from mailbox release, including overwritten and superseded frames.

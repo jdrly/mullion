@@ -181,6 +181,19 @@ static sw::Switch<bool> kCheckRanges{"MULLION_D3D12_CHECK_RANGES", false, sw::ex
 static const bool kRangesOn = kCheckRanges();
 const bool ranges::on = kRangesOn;
 
+static sw::Switch<bool> kDiscards{"MULLION_D3D12_DISCARDS", false, sw::exactlyOne};
+
+static bool
+DiscardsTextures() {
+  static const bool enabled = [] {
+    if (!kDiscards())
+      return false;
+    Logger::info("Mullion: discards=1");
+    return true;
+  }();
+  return enabled;
+}
+
 // RANGE after STATS: the calls the checks dropped in the window, and the checks shaders counted themselves, which their
 // devices' words say (ranges::ShaderChecks)
 static stats::SectionRegistrar kRangeSection{"RANGE", [](double, uint64_t) {
@@ -223,6 +236,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // the resolves the render pass runs when it ends
   std::vector<std::pair<D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_PARAMETERS, D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS>>
       pass_resolves_;
+  std::vector<Texture *> pass_discards_;
 
   std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertex_buffers_;
 
@@ -384,6 +398,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // wrote, unless they wrote through UAVs or stream output (PassWrote)
   const EncoderData *targets_pass_ = nullptr;
   std::array<const Texture *, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> targets_{};
+  std::vector<const TextureAllocation *> discarded_;
+  const EncoderData *discard_last_ = nullptr, *discard_current_ = nullptr;
   // what orders the passes (EncoderData::overlap): events that order work without a pass of their own (barriers,
   // queries, predication, stream output) so far; the last pass a draw or dispatch began, and how many such events
   // there had been then; and what render passes drew to since the last ordering point
@@ -956,6 +972,8 @@ public:
     ResetState(pInitialPipelineState);
     bundle_.clear();
     clears_.clear();
+    discarded_.clear();
+    pass_discards_.clear();
     markers_.clear();
     plain_pass_ = nullptr;
     order_serial_ = 0;
@@ -1307,6 +1325,11 @@ public:
          (pass->rasterless && !pso_graphics_->rasterless)))
       allocator_->InvalidateCurrentPass();
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Render) {
+      bool discards = !discarded_.empty() && discard_last_ == allocator_->encoder_last &&
+                      discard_current_ == allocator_->encoder_current;
+      auto discarded = [&](const TextureViewRef &view) {
+        return discards && view && std::ranges::find(discarded_, view->allocation) != discarded_.end();
+      };
 
       allocator_->InvalidateCurrentPass();
       auto render = allocator_->AllocatePass<RenderEncoderData>();
@@ -1335,7 +1358,7 @@ public:
         auto &rt = render->colors[i];
         rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
         rt.depth_plane = AttachmentDesc.DepthPlane;
-        rt.load_action = WMTLoadActionLoad;
+        rt.load_action = discarded(rt.attachment) ? WMTLoadActionDontCare : WMTLoadActionLoad;
         rt.store_action = WMTStoreActionStore;
         render_target_width = std::min(render_target_width, AttachmentDesc.Width);
         render_target_height = std::min(render_target_height, AttachmentDesc.Height);
@@ -1355,14 +1378,14 @@ public:
           auto &rt = render->depth;
           rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
           rt.depth_plane = 0; // DSV cannot be 3D
-          rt.load_action = WMTLoadActionLoad;
+          rt.load_action = discarded(rt.attachment) ? WMTLoadActionDontCare : WMTLoadActionLoad;
           rt.store_action = WMTStoreActionStore;
         }
         if (dsv_planar_flags & 2) {
           auto &rt = render->stencil;
           rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
           rt.depth_plane = 0; // DSV cannot be 3D
-          rt.load_action = WMTLoadActionLoad;
+          rt.load_action = discarded(rt.attachment) ? WMTLoadActionDontCare : WMTLoadActionLoad;
           rt.store_action = WMTStoreActionStore;
         }
         render->dsv_planar_flags = dsv_planar_flags;
@@ -2507,6 +2530,7 @@ public:
 
   bool
   PreBlit(transfer::Event reason = transfer::CopyPass) {
+    discarded_.clear();
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Blit) {
       allocator_->InvalidateCurrentPass(reason);
       auto render = allocator_->AllocatePass<BlitEncoderData>();
@@ -4024,6 +4048,7 @@ public:
   // cost of one. nothing between the two orders them, but an aliasing barrier, which ends the chance
   RenderEncoderData *
   JoinableClear(const MTL_RENDER_TARGET_DESC &Desc) {
+    discarded_.clear();
     auto last = allocator_->encoder_last;
     if (!clear_joinable_ || allocator_->encoder_current || !last || last->type != EncoderType::Clear || last->stamps)
       return nullptr;
@@ -4262,23 +4287,72 @@ public:
   };
 
   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) {
-    if (!stats::on || !pResource)
+    if (!pResource || (!stats::on && !DiscardsTextures()))
       return;
     auto desc = pResource->GetDesc();
     UINT subresources = 1;
+    bool known = true;
     if (pRegion && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
       MTL_DXGI_FORMAT_DESC format{};
       UINT slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize;
       subresources = slices * desc.MipLevels;
       if (SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc.Format, format)))
         subresources *= format.PlanarCount;
+      else
+        known = false;
     }
-    auto &counts = allocator_->transfers_;
-    ++counts[transfer::Discards];
-    ++counts[transfer::Whole(pRegion, desc.Width, desc.Height, subresources) ? transfer::Full : transfer::Partial];
-    ++counts[desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET ? transfer::RT
-             : desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL ? transfer::DS : transfer::Other];
+    if (stats::on) {
+      auto &counts = allocator_->transfers_;
+      ++counts[transfer::Discards];
+      ++counts[transfer::Whole(pRegion, desc.Width, desc.Height, subresources) ? transfer::Full : transfer::Partial];
+      ++counts[desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET ? transfer::RT
+               : desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL ? transfer::DS : transfer::Other];
+    }
+    if (!DiscardsTextures() || Bundled() || !known || !subresources ||
+        (pRegion && (pRegion->NumRects || pRegion->FirstSubresource || pRegion->NumSubresources != subresources)))
+      return;
+    auto resource = static_cast<MTLD3D12Resource *>(pResource);
+    if (resource->texture)
+      DiscardTexture(resource->texture.ptr());
   };
+
+  void
+  DiscardTexture(Texture *texture) {
+    const TextureAllocation *allocation = texture->current();
+    auto uses = [&](const EncoderData *encoder) {
+      if (!encoder || encoder->type != EncoderType::Render)
+        return false;
+      auto pass = static_cast<const RenderEncoderData *>(encoder);
+      auto of = [&](const TextureViewRef &view) { return view && view->allocation == allocation; };
+      return std::ranges::any_of(pass->colors, [&](auto &color) { return of(color.attachment); }) ||
+             of(pass->depth.attachment) || of(pass->stencil.attachment);
+    };
+    if (uses(allocator_->encoder_current))
+      allocator_->InvalidateCurrentPass();
+    if (!allocator_->encoder_current && uses(allocator_->encoder_last)) {
+      auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_last);
+      for (auto &color : pass->colors)
+        if (color.attachment && color.attachment->allocation == allocation) {
+          if (color.store_action == WMTStoreActionStore)
+            color.store_action = WMTStoreActionDontCare;
+          else if (color.store_action == WMTStoreActionStoreAndMultisampleResolve)
+            color.store_action = WMTStoreActionMultisampleResolve;
+        }
+      if (pass->depth.attachment && pass->depth.attachment->allocation == allocation &&
+          pass->depth.store_action == WMTStoreActionStore)
+        pass->depth.store_action = WMTStoreActionDontCare;
+      if (pass->stencil.attachment && pass->stencil.attachment->allocation == allocation &&
+          pass->stencil.store_action == WMTStoreActionStore)
+        pass->stencil.store_action = WMTStoreActionDontCare;
+    }
+    if (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Compute)
+      return;
+    if (discard_last_ != allocator_->encoder_last || discard_current_ != allocator_->encoder_current)
+      discarded_.clear();
+    discarded_.push_back(allocation);
+    discard_last_ = allocator_->encoder_last;
+    discard_current_ = allocator_->encoder_current;
+  }
 
   void STDMETHODCALLTYPE
   BeginQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
@@ -5187,6 +5261,7 @@ public:
             continue;
           color.store_action = WMTStoreActionStoreAndMultisampleResolve;
           color.resolve_attachment = destination;
+          discarded_.clear();
           return;
         }
       }
@@ -5310,6 +5385,7 @@ public:
   ) {
     D3D12_CPU_DESCRIPTOR_HANDLE targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
     UINT target_count = 0;
+    pass_discards_.clear();
     pass_resolves_.clear();
     auto resolve = [&](const D3D12_RENDER_PASS_ENDING_ACCESS &end) {
       if (end.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE)
@@ -5343,18 +5419,59 @@ public:
         ClearRenderTargetView(
             pRenderTargets[i].cpuDescriptor, pRenderTargets[i].BeginningAccess.Clear.ClearValue.Color, 0, nullptr
         );
-    if (!pDepthStencil)
+    if (pDepthStencil) {
+      auto &depth = pDepthStencil->DepthBeginningAccess, &stencil = pDepthStencil->StencilBeginningAccess;
+      auto flags = (depth.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR ? D3D12_CLEAR_FLAG_DEPTH : 0) |
+                   (stencil.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR ? D3D12_CLEAR_FLAG_STENCIL : 0);
+      if (clears && flags)
+        ClearDepthStencilView(
+            pDepthStencil->cpuDescriptor, (D3D12_CLEAR_FLAGS)flags, depth.Clear.ClearValue.DepthStencil.Depth,
+            stencil.Clear.ClearValue.DepthStencil.Stencil, 0, nullptr
+        );
+      resolve(pDepthStencil->DepthEndingAccess);
+      resolve(pDepthStencil->StencilEndingAccess);
+    }
+    if (!DiscardsTextures() || (Flags & (D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS | D3D12_RENDER_PASS_FLAG_RESUMING_PASS)))
       return;
-    auto &depth = pDepthStencil->DepthBeginningAccess, &stencil = pDepthStencil->StencilBeginningAccess;
-    auto flags = (depth.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR ? D3D12_CLEAR_FLAG_DEPTH : 0) |
-                 (stencil.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR ? D3D12_CLEAR_FLAG_STENCIL : 0);
-    if (clears && flags)
-      ClearDepthStencilView(
-          pDepthStencil->cpuDescriptor, (D3D12_CLEAR_FLAGS)flags, depth.Clear.ClearValue.DepthStencil.Depth,
-          stencil.Clear.ClearValue.DepthStencil.Stencil, 0, nullptr
-      );
-    resolve(pDepthStencil->DepthEndingAccess);
-    resolve(pDepthStencil->StencilEndingAccess);
+    auto discarding_begin = [](auto &b) { return b.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD; };
+    auto discarding_end = [](auto &e) {
+      return e.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD ||
+             (e.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE && !e.Resolve.PreserveResolveSource);
+    };
+    auto discards = [&](const MTL_RENDER_TARGET_DESC &target, const D3D12_RENDER_PASS_BEGINNING_ACCESS &begin,
+                        const D3D12_RENDER_PASS_ENDING_ACCESS &end) {
+      auto texture = target.Texture;
+      if (!texture)
+        return;
+      auto view = target.View, all = texture->fullView;
+      if (view.mip_start != all.mip_start || view.mip_end != all.mip_end || view.array_start != all.array_start ||
+          view.array_end != all.array_end || target.DepthPlane ||
+          (texture->depth() > 1 && target.RenderTargetArrayLength != texture->depth()))
+        return;
+      if (discarding_begin(begin))
+        DiscardTexture(texture);
+      if (discarding_end(end))
+        pass_discards_.push_back(texture);
+    };
+    UINT slot = 0;
+    for (UINT i = 0; i < NumRenderTargets; i++) {
+      auto &target = pRenderTargets[i];
+      if (bound(target.BeginningAccess, false))
+        discards(rtvs[slot++], target.BeginningAccess, target.EndingAccess);
+    }
+    if (depth_stencil && dsv.Texture) {
+      auto planes = DepthStencilPlanarFlags(dsv.Texture->pixelFormat());
+      auto &db = pDepthStencil->DepthBeginningAccess, &sb = pDepthStencil->StencilBeginningAccess;
+      auto &de = pDepthStencil->DepthEndingAccess, &se = pDepthStencil->StencilEndingAccess;
+      bool depth = planes & 1, stencil = planes & 2;
+      D3D12_RENDER_PASS_BEGINNING_ACCESS begin{D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE};
+      D3D12_RENDER_PASS_ENDING_ACCESS end{D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE};
+      if ((!depth || discarding_begin(db)) && (!stencil || discarding_begin(sb)) && planes)
+        begin.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD;
+      if ((!depth || discarding_end(de)) && (!stencil || discarding_end(se)) && planes)
+        end.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD;
+      discards(dsv, begin, end);
+    }
   }
 
   void STDMETHODCALLTYPE
@@ -5365,6 +5482,9 @@ public:
           const_cast<D3D12_RECT *>(&sub.SrcRect), r.Format, r.ResolveMode
       );
     pass_resolves_.clear();
+    for (auto texture : pass_discards_)
+      DiscardTexture(texture);
+    pass_discards_.clear();
     // the pass's targets "are not propagated out to the Command List": a draw after it has none
     OMSetRenderTargets(0, nullptr, FALSE, nullptr);
   }
