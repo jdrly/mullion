@@ -306,7 +306,7 @@ public:
     }
 
     presenter =
-        Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count, hWnd));
+        Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count, hWnd, stats::on));
 
     frame_latency = kSwapchainLatency;
     if (desc_.Width == 0 || desc_.Height == 0) {

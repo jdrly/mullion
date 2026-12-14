@@ -19,6 +19,7 @@
 #pragma once
 
 #include "mullion_texture.hpp"
+#include "mullion_transfer_stats.hpp"
 #include "mullion_scaler.hpp"
 #include "mullion_command_constants.hpp"
 #include <algorithm>
@@ -244,6 +245,10 @@ struct ResolveEncoderData : EncoderData {
 struct PredicateEncoderData : EncoderData {
   const uint32_t *skips;
   EncoderData *end;
+};
+
+struct CountedPredicate : PredicateEncoderData {
+  transfer::Copy copy;
 };
 
 // MetalFX temporal upscaling (`temporal`), or temporal denoised upscaling (`denoised`, its inputs in `denoise`)

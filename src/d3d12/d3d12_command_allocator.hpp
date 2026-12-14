@@ -179,6 +179,8 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
 
   D3D12_COMMAND_LIST_TYPE type_;
   GPURecording *records_ = nullptr;
+  transfer::Recording transfers_;
+  transfer::Event helper_reason_ = transfer::Misc;
 
   // where in an arena the lists record next, in the runs the allocator holds of it: the first `taken` are those the
   // lists recorded into since the last Reset, the last of them the one they record in, and the rest are kept from
@@ -365,11 +367,15 @@ public:
   );
 
   void
-  InvalidateCurrentPass() {
+  InvalidateCurrentPass(transfer::Event reason = transfer::Misc) {
     if (!encoder_current)
       return;
-    if (encoder_current->type == EncoderType::Render && static_cast<RenderEncoderData *>(encoder_current)->tessellation)
-      FinishTessellation(static_cast<RenderEncoderData *>(encoder_current));
+    if (encoder_current->type == EncoderType::Render) {
+      if (stats::on)
+        ++transfers_[reason];
+      if (static_cast<RenderEncoderData *>(encoder_current)->tessellation)
+        FinishTessellation(static_cast<RenderEncoderData *>(encoder_current));
+    }
     encoder_last->next = encoder_current;
     encoder_last = encoder_current;
 
@@ -381,6 +387,8 @@ public:
   StartRecord(EncoderData **pStartEncoder) {
     if (encoder_last)
       return FAIL(E_INVALIDARG);
+    if (stats::on)
+      transfers_ = {};
     *pStartEncoder = encoder_last = &encoder_lists_.emplace_back(EncoderType::Null, nullptr);
     // a list's start orders nothing: the lists of one ExecuteCommandLists may overlap, each call's work follows all of
     // the call before (MTLD3D12CommandQueue's Commit), and a list ends with what orders the next where it must (Close)
@@ -395,7 +403,7 @@ public:
     if (!encoder_last)
       return FAIL(E_FAIL);
     if (encoder_current)
-      InvalidateCurrentPass();
+      InvalidateCurrentPass(transfer::CloseList);
     encoder_last = nullptr;
     *pEncoderCount = encoder_count_;
     encoder_count_ = 0;

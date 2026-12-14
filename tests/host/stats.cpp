@@ -4,11 +4,14 @@
 // it answered, n/a when it didn't; a second with no Present prints nothing; sections print after STATS, the empty ones not at all; no line reaches 900 bytes; and the sixty STATS lines
 // of tests/swtor/fixtures/session.log are what the window writes for their session
 #include "../../src/mullion/mullion_stats.hpp"
+#include "../../src/mullion/mullion_transfer_stats.hpp"
 #include <cstdio>
 #include <fstream>
 #include <limits>
 
 using namespace mullion;
+
+const bool mullion::stats::on = false;
 
 static unsigned failures = 0;
 
@@ -167,6 +170,53 @@ main(int argc, char **argv) {
     equal(stats::CacheSection(3, last), "rejected=3");
     check(stats::CacheSection(3, last).empty(), "none in the next window: nothing");
     equal(stats::CacheSection(5, last), "rejected=2");
+  }
+
+  {
+    using namespace transfer;
+    stats::Sections sections;
+    stats::SectionRegistrar transfers{"TRANSFER", Section, sections};
+    Recording list{};
+    Copy{Native, 4096, true, true}.record(list);
+    list[Barrier] = 3;
+    Submit(list);
+    check(sections.lines(1, 2).empty(), "stats off ignores a submitted list");
+    Submit(list, true);
+    Submit(list, true);
+    Copy{Buffer, 128}.decide(true);
+    Copy{Texels, 32, true, false}.decide(false);
+    Add(Dropped, 2);
+    auto lines = sections.lines(1, 2);
+    check(lines.size() == 1, "one transfer section");
+    if (!lines.empty())
+      equal(lines.front(), "TRANSFER presents=2 copies=3 native=2 texels=1 bytes=8224 backExact=2 backOther=1"
+                           " pred=2 skip=1 barrier=6 drop=2");
+    check(sections.lines(1, 1).empty(), "no transfers in the next window");
+    Add(Shown);
+    equal(Section(1, 4), "presents=4 shown=1");
+    for (auto &total : transfer::totals)
+      total.store(UINT64_MAX, std::memory_order_relaxed);
+    auto longest = "TRANSFER " + Section(1, UINT64_MAX);
+    check(longest.size() < stats::kLineLimit, "whole transfer section fits: " + std::to_string(longest.size()));
+  }
+
+  {
+    struct Rect {
+      int left, top, right, bottom;
+    } rect{0, 0, 64, 32};
+    struct Region {
+      unsigned NumRects;
+      Rect *pRects;
+      unsigned FirstSubresource, NumSubresources;
+    } region{1, &rect, 0, 2};
+    check(transfer::Whole<Region>(nullptr, 64, 32, 2), "null discards everything");
+    check(transfer::Whole(&region, 64, 32, 2), "full rectangle and all subresources");
+    check(!transfer::Whole(&region, 64, 32, 4), "only some subresources");
+    check(!transfer::Whole(&region, 64, 64, 2), "only some rows");
+    region.NumRects = 0;
+    check(transfer::Whole(&region, 64, 64, 2), "all subresources without rectangles");
+    region.FirstSubresource = 1;
+    check(!transfer::Whole(&region, 64, 64, 2), "first subresource missing");
   }
 
   // no line reaches 900 bytes, whatever the numbers

@@ -48,6 +48,8 @@
 
 namespace mullion {
 
+static stats::SectionRegistrar kTransfers{"TRANSFER", transfer::Section};
+
 constexpr auto kCommandQueueSize = 32u;
 const std::string dump_frames = env::getEnvVar("MULLION_D3D12_DUMP_FRAMES"); // as d3d12_device.hpp declares it
 
@@ -1772,6 +1774,7 @@ public:
       if ((allocators[i] = list->recorded_on))
         allocators[i]->pending++;
       draws += list->draw_calls;
+      transfer::Submit(list->transfers);
     }
     // MULLION_STATS: the lists' draws, each time they run
     if (stats::on)
@@ -2110,6 +2113,8 @@ public:
           auto data = static_cast<PredicateEncoderData *>(current);
           if (std::exchange(decided, data->skips) != data->skips)
             settle();
+          if (stats::on)
+            static_cast<CountedPredicate *>(data)->copy.decide(*data->skips);
           if (*data->skips)
             current = data->end;
           break;
@@ -3114,6 +3119,8 @@ public:
     auto g = reinterpret_cast<MTLD3D12Resource *>(backbuffer);
     auto &view = g->texture->view(g->texture->fullView);
     if (!copies.empty()) {
+      if (stats::on)
+        transfer::Add(transfer::PresentCopy, copies.size());
       auto p = reinterpret_cast<MTLD3D12Resource *>(previous);
       auto blit = cmdbuf.blitCommandEncoder();
       DetailLabel(blit, "present copy");

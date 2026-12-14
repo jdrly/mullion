@@ -41,6 +41,7 @@
 #include "mullion_shader_lines.hpp"
 #include "mullion_sampler.hpp"
 #include "mullion_texture.hpp"
+#include "mullion_transfer_stats.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
@@ -152,6 +153,7 @@ public:
   size_t encoder_count;
   // its draw calls since it was reset (MULLION_STATS counts them each time it runs)
   uint32_t draw_calls = 0;
+  transfer::Recording transfers;
   // the allocator the closed list recorded into, which a queue keeps until the list has run
   MTLD3D12CommandAllocator *recorded_on = nullptr;
   // whether a command on an acceleration structure that is not there is left for the queue (LaterEncoderData),
@@ -215,6 +217,7 @@ public:
   // a reserved texture whose Metal texture is not sparse, as Metal would keep nothing in some mips of the sparse one's
   // tail (MTLD3D12Device::SparseTailHolds): it holds all of its memory, and mapping its tiles changes nothing in Metal
   bool dense_tiles = false;
+  bool back_buffer = false;
   // a sampler feedback map's description as its application gave it: `texture` has one R32_UINT texel per mip region
   // (TranscodeFeedback in mullion_command_feedback.hpp)
   std::optional<D3D12_RESOURCE_DESC1> feedback;

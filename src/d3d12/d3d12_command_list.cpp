@@ -646,7 +646,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     auto [window, address, offset] = allocator_->VisibilitySlot();
     // a pass counts in one window: when that is full the pass ends, and the next pass counts in the next window
     if (render->visibility_buffer && render->visibility_buffer != window.handle)
-      return allocator_->InvalidateCurrentPass();
+      return allocator_->InvalidateCurrentPass(transfer::Query);
     visibility_slots_.push_back(address);
     render->visibility_buffer = window;
     cmd.mode = WMTVisibilityResultModeCounting;
@@ -701,11 +701,15 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     MTLD3D12CommandAllocatorImpl *allocator;
     PredicateEncoderData *predicate = nullptr;
 
-    PredicatedPasses(MTLD3D12GraphicsCommandListImpl *list) : allocator(list->allocator_.ptr()) {
+    PredicatedPasses(MTLD3D12GraphicsCommandListImpl *list, transfer::Event reason) :
+        allocator(list->allocator_.ptr()) {
+      if ((reason == transfer::Clear || reason == transfer::Resolve) && stats::on)
+        allocator->helper_reason_ = reason;
       if (!list->predication_region_)
         return;
-      allocator->InvalidateCurrentPass();
-      predicate = allocator->AllocatePass<PredicateEncoderData>();
+      allocator->InvalidateCurrentPass(reason);
+      predicate = stats::on ? allocator->AllocatePass<CountedPredicate>()
+                            : allocator->AllocatePass<PredicateEncoderData>();
       predicate->type = EncoderType::Predicate;
       predicate->skips = &list->predication_region_->skips;
       allocator->InvalidateCurrentPass();
@@ -758,7 +762,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   SumOcclusion() {
     if (occlusion_sums_.empty())
       return;
-    StartComputePass();
+    StartComputePass(false, transfer::Query);
     auto upload = [&](const void *data, size_t length, const char *kind) {
       auto [mapped, offset] = allocator_->AllocateGPUHeap(length, 16);
       if (allocator_->records_)
@@ -809,7 +813,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   SumStatistics() {
     if (statistics_sums_.empty())
       return;
-    StartComputePass();
+    StartComputePass(false, transfer::Query);
     // an empty list still gets a buffer to bind
     auto upload = [&](const void *data, size_t length, const char *kind) {
       auto [mapped, offset] = allocator_->AllocateGPUHeap(std::max<size_t>(length, 16), 16);
@@ -1027,7 +1031,7 @@ public:
     // encodes nothing orders it after all before
     auto last = allocator_->encoder_current ? allocator_->encoder_current : allocator_->encoder_last;
     if (!plain_pass_ || last != plain_pass_ || order_serial_ != plain_serial_) {
-      allocator_->InvalidateCurrentPass();
+      allocator_->InvalidateCurrentPass(transfer::CloseList);
       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Null;
     }
     HRESULT hr = allocator_->EndRecord(&encoder_count);
@@ -1038,6 +1042,8 @@ public:
     // the error code is returned here", ID3D12GraphicsCommandList::Close)
     if (FAILED(recording_error_))
       allocator_->Discard(entry);
+    if (stats::on)
+      transfers = FAILED(recording_error_) ? transfer::Recording{} : allocator_->transfers_;
     return recording_error_;
   };
 
@@ -1052,7 +1058,7 @@ public:
   ClearState(ID3D12PipelineState *pPipelineState) {
     // predication is state too
     EndPredication();
-    allocator_->InvalidateCurrentPass();
+    allocator_->InvalidateCurrentPass(transfer::Rebind);
     ResetState(pPipelineState);
   };
 
@@ -2367,8 +2373,8 @@ public:
 
   // a new compute pass, where the next dispatch binds its state again
   ComputeEncoderData *
-  StartComputePass(bool Parts = false) {
-    allocator_->InvalidateCurrentPass();
+  StartComputePass(bool Parts = false, transfer::Event reason = transfer::Compute) {
+    allocator_->InvalidateCurrentPass(reason);
     ComputeEncoderData *compute = Parts ? allocator_->AllocatePass<ComputePartsEncoderData>()
                                        : allocator_->AllocatePass<ComputeEncoderData>();
     compute->type = EncoderType::Compute;
@@ -2449,7 +2455,7 @@ public:
     if (Bundled() && Record([=](auto *l) { l->Dispatch(X, Y, Z); }))
       return;
     if (pso_compute_ && pso_compute_->groups_work_together) {
-      PredicatedPasses predicated(this);
+      PredicatedPasses predicated(this, transfer::Compute);
       auto parts = static_cast<ComputePartsEncoderData *>(StartComputePass(true));
       if (!PreDispatch())
         return;
@@ -2497,9 +2503,9 @@ public:
   }
 
   bool
-  PreBlit() {
+  PreBlit(transfer::Event reason = transfer::CopyPass) {
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Blit) {
-      allocator_->InvalidateCurrentPass();
+      allocator_->InvalidateCurrentPass(reason);
       auto render = allocator_->AllocatePass<BlitEncoderData>();
       render->type = EncoderType::Blit;
       render->cmd_head.type = WMTBlitCommandNop;
@@ -2553,6 +2559,8 @@ public:
       allocator_->InvalidateCurrentPass();
       hoisted_for_ = render;
     }
+    if (stats::on)
+      ++allocator_->transfers_[transfer::Hoisted];
     hoisted.list = this;
     hoisted.render = render;
     allocator_->encoder_current = hoisted_;
@@ -2676,7 +2684,7 @@ public:
   CopyBufferRegion(
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
   ) {
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, transfer::CopyPass);
     if (!pDstBuffer || !pSrcBuffer)
       return;
     if (kRangesOn && !BufferCopyInRange(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, ByteCount))
@@ -2776,7 +2784,7 @@ public:
       const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT DstX, UINT DstY, UINT DstZ, const D3D12_TEXTURE_COPY_LOCATION *pSrc,
       const D3D12_BOX *pSrcBox
   ) {
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, transfer::CopyPass);
     if (!pDst || !pSrc)
       return;
     if (kRangesOn && !TextureCopyInRange(pDst, DstX, DstY, DstZ, pSrc, pSrcBox))
@@ -3045,7 +3053,7 @@ public:
 
   void STDMETHODCALLTYPE
   CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource) {
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, transfer::CopyPass);
     auto *pDst = static_cast<MTLD3D12Resource *>(pDstResource);
     auto *pSrc = static_cast<MTLD3D12Resource *>(pSrcResource);
     if (!pDst || !pSrc || (pDst == pSrc))
@@ -3066,7 +3074,31 @@ public:
     } else if (!PreBlit())
       return;
 
+    auto count = [&](transfer::Event path) {
+      if (!stats::on)
+        return;
+      transfer::Copy copy{path, path == transfer::Buffer ? SrcDesc.Width : 0};
+      for (auto plane = pSrc->texture.ptr(); plane; plane = plane->chroma.ptr()) {
+        auto &info = plane->info();
+        auto pixel = WMTPixelFormat(ORIGINAL_FORMAT(info.pixel_format));
+        copy.bytes += allocation::TextureBytes(
+            info.width, info.height, info.depth, info.array_length, info.sample_count, info.mipmap_level_count,
+            pixel == WMTPixelFormatDepth32Float_Stencil8 ? 5u : MTLGetTexelSize(pixel),
+            IsBlockCompressionFormat(pixel) ? 4 : 1
+        );
+      }
+      copy.back = pDst->back_buffer;
+      copy.exact = SrcDesc.Format == DstDesc.Format && SrcDesc.Width == DstDesc.Width &&
+                   SrcDesc.Height == DstDesc.Height && SrcDesc.DepthOrArraySize == DstDesc.DepthOrArraySize &&
+                   SrcDesc.MipLevels == DstDesc.MipLevels && SrcDesc.SampleDesc.Count == DstDesc.SampleDesc.Count;
+      if (predicated.predicate)
+        static_cast<CountedPredicate *>(predicated.predicate)->copy = copy;
+      else
+        copy.record(allocator_->transfers_);
+    };
+
     if (DstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+      count(transfer::Buffer);
       auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
       cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
       cmd_cp.copy_length = SrcDesc.Width;
@@ -3078,6 +3110,7 @@ public:
     }
 
     if (pSrc->texture->chroma || pDst->texture->chroma) {
+      count(transfer::Texels);
       MTL_DXGI_FORMAT_DESC format;
       MTLQueryDXGIFormat(device_->GetMTLDevice(), SrcDesc.Format, format);
       UINT subresources = SrcDesc.MipLevels * SrcDesc.DepthOrArraySize * format.PlanarCount;
@@ -3095,6 +3128,7 @@ public:
     if (pDst->texture->pixelFormat() != pSrc->texture->pixelFormat() &&
         SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), SrcDesc.Format, src_format)) &&
         SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), DstDesc.Format, dst_format))) {
+      count(transfer::Texels);
       UINT slices = SrcDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : SrcDesc.DepthOrArraySize;
       for (UINT slice = 0; slice < slices; slice++)
         for (UINT level = 0; level < SrcDesc.MipLevels; level++) {
@@ -3107,6 +3141,7 @@ public:
       return;
     }
 
+    count(transfer::Native);
     auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_texture>();
     cmd_cp.type = WMTBlitCommandCopyTexture;
     cmd_cp.src = pSrc->texture->current()->texture();
@@ -3118,7 +3153,7 @@ public:
       const D3D12_TILE_REGION_SIZE *tile_region_size, ID3D12Resource *buffer, UINT64 buffer_offset,
       D3D12_TILE_COPY_FLAGS flags
   ) {
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, transfer::CopyPass);
     if (!PreBlit())
       return;
     // the buffer holds each tile as 64KB of rows a full tile wide, in the region's order; packed tiles are undefined
@@ -3364,7 +3399,7 @@ public:
   Order(bool drew, bool dispatched) {
     auto type = allocator_->encoder_current ? allocator_->encoder_current->type : EncoderType::Null;
     if (type == EncoderType::Render && drew)
-      allocator_->InvalidateCurrentPass();
+      allocator_->InvalidateCurrentPass(transfer::Barrier);
     else if (type == EncoderType::Compute && dispatched)
       allocator_->OrderDispatches();
     else
@@ -3390,7 +3425,7 @@ public:
       va_found_ = nullptr;
       clears_.clear();
       named_.clear();
-      allocator_->InvalidateCurrentPass();
+      allocator_->InvalidateCurrentPass(transfer::Barrier);
       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Settle;
       allocator_->InvalidateCurrentPass();
       return;
@@ -3828,7 +3863,7 @@ public:
       bind(rtvs[i], SingleDescriptor ? D3D12_CPU_DESCRIPTOR_HANDLE{RTVs[0].ptr + i * step} : RTVs[i]);
     bind(dsv, DSV ? *DSV : D3D12_CPU_DESCRIPTOR_HANDLE{});
     if (changed)
-      allocator_->InvalidateCurrentPass();
+      allocator_->InvalidateCurrentPass(transfer::Rebind);
   };
 
   void STDMETHODCALLTYPE
@@ -3836,7 +3871,7 @@ public:
       D3D12_CPU_DESCRIPTOR_HANDLE DSV, D3D12_CLEAR_FLAGS Flags, FLOAT Depth, UINT8 Stencil, UINT RectCount,
       const D3D12_RECT *Rects
   ) {
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, transfer::Clear);
     auto [Heap, Index] = GetRenderTargetHeap(device_, DSV);
     auto AttachmentDesc = Heap->GetRenderTarget(Index);
     if (!AttachmentDesc.Texture)
@@ -3902,7 +3937,7 @@ public:
   ClearRenderTargetView(
       D3D12_CPU_DESCRIPTOR_HANDLE RTV, const FLOAT Color[4], UINT RectCount, const D3D12_RECT *Rects
   ) {
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, transfer::Clear);
     auto [Heap, Index] = GetRenderTargetHeap(device_, RTV);
     auto AttachmentDesc = Heap->GetRenderTarget(Index);
     if (!AttachmentDesc.Texture)
@@ -3958,7 +3993,7 @@ public:
   // a pass of its own for a full clear of a view, which a draw to the view takes as its load action
   RenderEncoderData *
   StartClearPass(const MTL_RENDER_TARGET_DESC &Desc) {
-    allocator_->InvalidateCurrentPass();
+    allocator_->InvalidateCurrentPass(transfer::Clear);
     auto clear = allocator_->AllocatePass<RenderEncoderData>();
     clear->type = EncoderType::Clear;
     clear->previous = allocator_->encoder_last;
@@ -4011,7 +4046,7 @@ public:
       int64_t left = std::max<int64_t>(rect.left, 0), right = std::min<int64_t>(rect.right, words / element_stride);
       if (right <= left || rect.bottom <= std::max<LONG>(rect.top, 0) || rect.top >= 1)
         continue;
-      PreBlit();
+      PreBlit(transfer::Clear);
       auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
       fill.type = WMTBlitCommandFillBuffer;
       fill.buffer = View.buffer->current()->buffer();
@@ -4061,7 +4096,7 @@ public:
       if (allocator_->records_)
         allocator_->RecordGPUHeap(mapped, wide * rows * sizeof(texel), "NaN clear texels");
       std::fill_n(static_cast<uint32_t *>(mapped), wide * rows, texel);
-      PreBlit();
+      PreBlit(transfer::Clear);
       for (uint32_t slice = first; slice < first + count; slice++)
         for (int64_t y = top; y < bottom; y += rows) {
           auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
@@ -4148,7 +4183,7 @@ public:
       D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
       const UINT Values[4], UINT RectCount, const D3D12_RECT *pRects
   ) {
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, transfer::Clear);
     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, CpuHandle);
     auto &Descriptor = Heap->GetDescriptor(Index);
     auto color = std::array<uint32_t, 4>({Values[0], Values[1], Values[2], Values[3]});
@@ -4192,7 +4227,7 @@ public:
       D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
       const float Values[4], UINT RectCount, const D3D12_RECT *pRects
   ) {
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, transfer::Clear);
     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, CpuHandle);
     auto &Descriptor = Heap->GetDescriptor(Index);
     auto color = std::array<float, 4>({Values[0], Values[1], Values[2], Values[3]});
@@ -4224,7 +4259,22 @@ public:
   };
 
   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) {
-    // do nothing for now
+    if (!stats::on || !pResource)
+      return;
+    auto desc = pResource->GetDesc();
+    UINT subresources = 1;
+    if (pRegion && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+      MTL_DXGI_FORMAT_DESC format{};
+      UINT slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize;
+      subresources = slices * desc.MipLevels;
+      if (SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc.Format, format)))
+        subresources *= format.PlanarCount;
+    }
+    auto &counts = allocator_->transfers_;
+    ++counts[transfer::Discards];
+    ++counts[transfer::Whole(pRegion, desc.Width, desc.Height, subresources) ? transfer::Full : transfer::Partial];
+    ++counts[desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET ? transfer::RT
+             : desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL ? transfer::DS : transfer::Other];
   };
 
   void STDMETHODCALLTYPE
@@ -4246,7 +4296,7 @@ public:
     // stream output statistics start at zero, and the stream's draws add to them
     if (Type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && Type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3) {
       auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
-      PreBlit();
+      PreBlit(transfer::Query);
       auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
       fill.type = WMTBlitCommandFillBuffer;
       fill.buffer = heap->results;
@@ -4404,7 +4454,7 @@ public:
       // no query sampled: the destination keeps what it holds, and every interval read from it is zero
       if (!device_->timestamp_queries)
         return;
-      allocator_->InvalidateCurrentPass();
+      allocator_->InvalidateCurrentPass(transfer::Query);
       auto resolve = allocator_->AllocatePass<ResolveTimestampsData>();
       resolve->type = EncoderType::ResolveTimestamps;
       resolve->heap = heap;
@@ -4427,7 +4477,7 @@ public:
     // "Binary occlusion queries write 64-bits per query. The least significant bit is either 0 ... or 1 ... The rest
     // of the bits are 0" (ID3D12GraphicsCommandList::ResolveQueryData), also of a query that counted its samples
     if (Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
-      StartComputePass();
+      StartComputePass(false, transfer::Query);
       auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
       cmd_setpso.type = WMTComputeCommandSetPSO;
       cmd_setpso.pso = device_->binary_occlusion_resolve;
@@ -4449,7 +4499,7 @@ public:
       allocator_->InvalidateCurrentPass();
       return;
     }
-    PreBlit();
+    PreBlit(transfer::Query);
     auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
     cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
     cmd.src = heap->results;
@@ -5062,7 +5112,7 @@ public:
         return;
       }
     }
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, transfer::Resolve);
     if (ResolveMode == D3D12_RESOLVE_MODE_ENCODE_SAMPLER_FEEDBACK ||
         ResolveMode == D3D12_RESOLVE_MODE_DECODE_SAMPLER_FEEDBACK) {
       bool encode = ResolveMode == D3D12_RESOLVE_MODE_ENCODE_SAMPLER_FEEDBACK;
@@ -5123,7 +5173,7 @@ public:
         any_bit_set(device_->GetMTLPixelFormatCapability(format.PixelFormat) & FormatCapability::Resolve) && !DstX && !DstY &&
         !memcmp(&rect, &whole, sizeof(rect)) && dst->texture->width(dst_view) == (UINT)whole.right &&
         dst->texture->height(dst_view) == (UINT)whole.bottom) {
-      allocator_->InvalidateCurrentPass();
+      allocator_->InvalidateCurrentPass(transfer::Resolve);
       auto &source = src->texture->view(src_view), &destination = dst->texture->view(dst_view);
       // the view the render pass just before drew to is resolved as that pass stores it, as D3D11's are
       // (ArgumentEncodingContext::isResolveSignatureMatched): nothing came between to write it
@@ -6058,7 +6108,7 @@ public:
     if (activates && device_->HasSparseBuffers()) {
       clears_.clear();
       named_.clear();
-      allocator_->InvalidateCurrentPass();
+      allocator_->InvalidateCurrentPass(transfer::Barrier);
       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Settle;
       allocator_->InvalidateCurrentPass();
       return;
