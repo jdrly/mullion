@@ -5525,11 +5525,17 @@ public:
   void STDMETHODCALLTYPE
   EndRenderPass() {
     DROP_IF_BUNDLED();
-    for (auto &[r, sub] : pass_resolves_)
+    for (auto &[r, sub] : pass_resolves_) {
+      // jdrly/mullion: an all-zero render pass SrcRect selects the whole subresource (73a4688a).
+      D3D12_RECT *src_rect =
+          (sub.SrcRect.left || sub.SrcRect.top || sub.SrcRect.right || sub.SrcRect.bottom)
+              ? const_cast<D3D12_RECT *>(&sub.SrcRect)
+              : nullptr;
       ResolveSubresourceRegion(
           r.pDstResource, sub.DstSubresource, sub.DstX, sub.DstY, r.pSrcResource, sub.SrcSubresource,
-          const_cast<D3D12_RECT *>(&sub.SrcRect), r.Format, r.ResolveMode
+          src_rect, r.Format, r.ResolveMode
       );
+    }
     pass_resolves_.clear();
     for (auto texture : pass_discards_)
       DiscardTexture(texture);
