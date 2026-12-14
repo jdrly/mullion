@@ -14,13 +14,18 @@
 //
 // Pure C++ (no Windows, no Metal): tests/host/late_fence.cpp builds it natively.
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <utility>
 
 namespace mullion::late_fence {
 
@@ -187,5 +192,185 @@ Line(const Event &event) {
     return line;
   return std::string(line) + " [" + std::to_string(event.suppressed) + " earlier lines suppressed]";
 }
+
+struct Settings {
+  unsigned completion_ms;
+  unsigned pending_ms;
+
+  explicit Settings(const std::string &raw)
+      : completion_ms(ThresholdMs(raw, kDefaultMs)), pending_ms(ThresholdMs(raw, 0)) {}
+};
+
+using Phase = std::atomic<const char *>;
+
+struct Progress {
+  Phase submit{"idle"};
+  Phase commit{"idle"};
+  std::atomic<bool> gate_wait{false};
+};
+
+struct Pending {
+  uint64_t id = 0, start_ns = 0, value = 0;
+  std::optional<uint64_t> seq = {};
+  const char *phase = "hold";
+  bool reported = false;
+};
+
+struct Snapshot {
+  Pending signal;
+  uint64_t wait_ms = 0, dropped = 0;
+  const char *submit = "idle", *commit = "idle";
+  bool gate_wait = false;
+};
+
+inline std::string
+PendingLine(const Snapshot &snapshot, Time at, const char *queue, unsigned metal, uint64_t ordinal, uint64_t suppressed) {
+  const auto &s = snapshot.signal;
+  char line[512];
+  std::snprintf(
+      line, sizeof(line),
+      "MULLION-LATE-FENCE-PENDING: at=%02u:%02u:%02u.%03u wait=%llums queue=%s metal=%u ordinal=%llu "
+      "signal=%llu value=%llu seq=%s phase=%s gate=%u submit=%s commit=%s dropped=%llu",
+      at.hour, at.minute, at.second, at.millisecond, (unsigned long long)snapshot.wait_ms, queue, metal,
+      (unsigned long long)ordinal, (unsigned long long)s.id, (unsigned long long)s.value,
+      s.seq ? std::to_string(*s.seq).c_str() : "-", s.phase, unsigned(snapshot.gate_wait), snapshot.submit,
+      snapshot.commit, (unsigned long long)snapshot.dropped
+  );
+  if (!suppressed)
+    return line;
+  return std::string(line) + " [" + std::to_string(suppressed) + " earlier lines suppressed]";
+}
+
+class Monitor {
+public:
+  static constexpr unsigned kCapacity = 64;
+
+  Monitor(unsigned pending_ms, const Progress *progress) : threshold_(pending_ms), progress_(progress) {}
+
+  uint64_t
+  Begin(uint64_t start_ns, uint64_t value) {
+    if (!threshold_)
+      return 0;
+    std::lock_guard lock(mutex_);
+    for (unsigned i = 0; i < kCapacity; ++i) {
+      auto id = ++next_;
+      auto &slot = signals_[id % kCapacity];
+      if (!slot.id) {
+        slot = {id, start_ns, value};
+        ++waiting_;
+        if (idle_)
+          changed_.notify_one();
+        return id;
+      }
+    }
+    ++dropped_;
+    return 0;
+  }
+
+  void
+  Mark(uint64_t id, const char *phase, std::optional<uint64_t> seq = {}) {
+    std::lock_guard lock(mutex_);
+    auto &s = signals_[id % kCapacity];
+    if (id && s.id == id) {
+      s.phase = phase;
+      if (seq)
+        s.seq = seq;
+    }
+  }
+
+  void
+  Complete(uint64_t id) {
+    std::lock_guard lock(mutex_);
+    auto &s = signals_[id % kCapacity];
+    if (id && s.id == id) {
+      if (!s.reported)
+        --waiting_;
+      s = {};
+    }
+  }
+
+  void
+  Enqueue(const Event &event) {
+    std::lock_guard lock(mutex_);
+    if (count_ == kCapacity) {
+      lost_ += event.suppressed + 1;
+      return;
+    }
+    auto &out = completed_[(first_ + count_++) % kCapacity];
+    out = event;
+    out.suppressed += std::exchange(lost_, 0);
+    changed_.notify_one();
+  }
+
+  void
+  Stop() {
+    std::lock_guard lock(mutex_);
+    stopped_ = true;
+    changed_.notify_one();
+  }
+
+  template <typename Now, typename Warn, typename Report>
+  void
+  Run(Now now, Warn warn, Report report) {
+    std::unique_lock lock(mutex_);
+    for (;;) {
+      if (count_) {
+        auto event = completed_[first_];
+        first_ = (first_ + 1) % kCapacity;
+        --count_;
+        lock.unlock();
+        warn(event);
+        lock.lock();
+        continue;
+      }
+      if (stopped_)
+        return;
+      if (!waiting_) {
+        idle_ = true;
+        changed_.wait(lock);
+        idle_ = false;
+        continue;
+      }
+      Snapshot snapshot;
+      auto delay = Next(now(), snapshot);
+      if (delay) {
+        changed_.wait_for(lock, std::chrono::milliseconds(delay));
+        continue;
+      }
+      lock.unlock();
+      report(snapshot);
+      lock.lock();
+    }
+  }
+
+private:
+  unsigned
+  Next(uint64_t now_ns, Snapshot &snapshot) {
+    unsigned delay = threshold_ + 1;
+    for (auto &s : signals_) {
+      if (!s.id || s.reported)
+        continue;
+      auto wait = WaitMs(s.start_ns, now_ns);
+      if (IsLate(wait, threshold_)) {
+        s.reported = true;
+        --waiting_;
+        snapshot = {s, wait, dropped_, progress_->submit.load(), progress_->commit.load(), progress_->gate_wait.load()};
+        return 0;
+      }
+      delay = std::min(delay, threshold_ + 1 - unsigned(wait));
+    }
+    return delay;
+  }
+
+  const unsigned threshold_;
+  const Progress *progress_;
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  bool stopped_ = false, idle_ = false;
+  Pending signals_[kCapacity];
+  uint64_t next_ = 0, dropped_ = 0, lost_ = 0;
+  unsigned waiting_ = 0, first_ = 0, count_ = 0;
+  Event completed_[kCapacity];
+};
 
 } // namespace mullion::late_fence
