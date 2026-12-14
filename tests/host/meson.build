@@ -211,3 +211,14 @@ test('host_admission', find_program('python3', native : true),
      args : files('admission.py') + [meson.project_source_root() / 'tests/run.py'], suite : 'host')
 test('host_frames', find_program('python3', native : true),
      args : files('frames.py') + [meson.project_source_root() / 'tools/frames.py'], suite : 'host')
+
+profile_queries = custom_target('profile_queries', input : '../../src/d3d12/d3d12_device.cpp',
+                                output : 'profile_queries.inc', capture : true,
+                                command : [find_program('sed', native : true), '-n', '-e',
+                                           '/case D3D12_FEATURE_D3D12_OPTIONS5:/,/^    }/p',
+                                           '-e', '/case D3D12_FEATURE_FEATURE_LEVELS:/,/^    }/p', '@INPUT@'])
+profile_probe = executable('profile_probe', ['swtor_profile.cpp', profile_queries, '../../src/util/config/config.cpp'],
+                           include_directories : mullion_native_include_path, cpp_args : ['-D__cdecl='],
+                           override_options : ['cpp_std=c++20'], native : true)
+test('host_swtor_profile', find_program('python3', native : true),
+     args : [files('swtor_profile.py'), profile_probe], suite : 'host')

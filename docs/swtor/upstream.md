@@ -1,13 +1,17 @@
 # Taking upstream's changes
 
-How `swtor-on-mac` takes `dttdrv/mullion`'s `main`: in batches I choose, each read before it is merged, each merged
-with a merge commit. Nothing goes the other way. No agent opens, comments on or offers anything in `dttdrv/mullion`,
-`3Shain/dxmt` or athei's repositories, not even a finding; a finding upstream should hear about goes to me, and I
-decide ([AGENTS.md](../../AGENTS.md)).
+[ADR 0007](adr/0007-game-first.md) puts SWTOR first. Choose a change for what it fixes for the game and prefer a
+narrow port through a fork pull request. Preserve the generic path and the [profile's override order](README.md#switches).
+A new upstream release alone is no reason to update.
 
-Why batches: upstream's `main` moves fast, its maintainer merges his own work without review, no GPU test runs in its
-CI, and a converter change there doesn't always raise `AIRCONV_VERSION`. Tracking `main` would bring every regression
-the day it lands. Never updating would lose real fixes.
+The rest of this procedure applies when I explicitly choose a whole batch from upstream's `main`. Each batch is
+read before it is merged and gets a merge commit. Nothing goes the other way. No agent opens, comments on or offers
+anything in `dttdrv/mullion`, `3Shain/dxmt` or athei's repositories. A finding upstream should hear about goes to me,
+and I decide ([AGENTS.md](../../AGENTS.md)).
+
+Upstream's `main` moves fast. Its maintainer merges his own work without review, no GPU test runs in its CI, and
+a converter change there doesn't always raise `AIRCONV_VERSION`. Tracking `main` would bring every regression the day
+it lands. Never updating would lose real fixes.
 
 ## 1. Where upstream's commits come from
 
@@ -191,8 +195,8 @@ no issue, pull request, comment or finding in `dttdrv/mullion` (my decision of 2
 plainly wrong: a read Metal's validation calls invalid, once its control has run
 ([ADR 0006](adr/0006-a-validation-finding-needs-a-control.md)), undefined behaviour, code that contradicts its own
 comment and callers. Such a fix needs no switch ([ADR 0001](adr/0001-switches.md)), edits upstream's files as narrowly as it
-can, and is marked in the code (`jdrly/mullion:`) so a batch's reader sees whose line it is. Batches stay as above:
-merge commits, each read before it is merged; a conflict on a fixed line follows § 4.
+can, and is marked in the code (`jdrly/mullion:`) so a batch's reader sees whose line it is. For a batch, a conflict on a fixed
+line follows § 4.
 
 ## How the fork keeps batches cheap
 
