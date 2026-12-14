@@ -4,6 +4,13 @@
 
 namespace mullion {
 
+template <typename T, typename U>
+inline void
+wait_while(const std::atomic<T> &value, U old, std::memory_order order = std::memory_order_seq_cst) {
+  if (value.load(order) == T(old))
+    value.wait(T(old), order);
+}
+
 class CpuFence {
 public:
   void wait(uint64_t value) {

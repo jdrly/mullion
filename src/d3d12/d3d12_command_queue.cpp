@@ -28,6 +28,7 @@
 #include "d3d12_pageable.hpp"
 #include "dxgi_interfaces.h"
 #include "log/log.hpp"
+#include "util_cpu_fence.hpp"
 #include "util_env.hpp"
 #include "mullion_capture.hpp"
 #include "mullion_diag.hpp"
@@ -1079,7 +1080,7 @@ private:
 
     uint64_t internal_seq = 1;
     for (;;) {
-      inflight_cmdbuf_seq_.wait(internal_seq, std::memory_order_acquire);
+      wait_while(inflight_cmdbuf_seq_, internal_seq, std::memory_order_acquire);
       if (inflight_cmdbuf_stop_.load() == internal_seq)
         break;
       auto &inflight = inflight_cmdbuf_pool_[internal_seq % kCommandQueueSize];
@@ -1087,7 +1088,7 @@ private:
       const bool gated = progress_ && inflight.gate->closed;
       if (gated)
         progress_->gate_wait.store(true, std::memory_order_relaxed);
-      inflight.gate->closed.wait(true);
+      wait_while(inflight.gate->closed, true);
       if (gated)
         progress_->gate_wait.store(false, std::memory_order_relaxed);
       // a cancelled gate's: it never runs, and nothing of the queue's follows it
@@ -1310,7 +1311,7 @@ private:
     void
     Start(WMT::Reference<MetalCommandBuffer> encoded = {}) {
       queue->SubmitPhase("slot");
-      queue->inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
+      wait_while(queue->inflight_cmdbuf_count_, kCommandQueueSize, std::memory_order_acquire);
       queue->SubmitPhase("encode");
       queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
       auto seq = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
@@ -1410,7 +1411,7 @@ private:
     Settle() {
       auto ended = End();
       queue->SubmitPhase("gate");
-      queue->gate_->closed.wait(true);
+      wait_while(queue->gate_->closed, true);
       queue->SubmitPhase("settle");
       if (ended.status() < WMTCommandBufferStatusCommitted)
         return false;
@@ -1811,7 +1812,7 @@ public:
     auto mappings = device_->SparseBufferMappings();
     // another queue's mappings change the table, and a Wait may be for them: it is read past the Wait's fence
     if (!mappings.empty() && gate_->closed) {
-      gate_->closed.wait(true);
+      wait_while(gate_->closed, true);
       mappings = device_->SparseBufferMappings();
     }
     if (!mappings.empty()) {
@@ -2010,7 +2011,7 @@ public:
           break;
         case EncoderType::AccelerationStructure: {
           // which structures are built is the device's, and another queue's builds change it
-          gate_->closed.wait(true);
+          wait_while(gate_->closed, true);
           auto data = static_cast<AccelerationStructureEncoderData *>(current);
           for (auto filled = data->filled; filled; filled = filled->next) {
             auto &structure = *filled->structure;
@@ -2915,7 +2916,7 @@ public:
     if (gate->closed)
       static_cast<MTLD3D12Fence *>(pFence)->completion->Expect(Value, [gate] { gate->Open(); });
     auto work = [this, gate] {
-      gate_->closed.wait(true);
+      wait_while(gate_->closed, true);
       {
         // after a submission another thread is in the middle of
         std::scoped_lock lock(mutex_commit_, held_mutex_);
