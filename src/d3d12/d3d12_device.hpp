@@ -32,6 +32,7 @@
 #include "mullion_diag.hpp"
 #include "mullion_fence.hpp"
 #include "mullion_format.hpp"
+#include "mullion_frame_latency.hpp"
 #include "mullion_info.hpp"
 #include "mullion_presenter.hpp"
 #include "mullion_reset_in_flight.hpp"
@@ -176,8 +177,9 @@ public:
   // (MetalFX) where they are given
   virtual HRESULT Present(
       IUnknown *swapchain, Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey view,
-      HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous = nullptr,
-      std::vector<PresentCopy> copies = {}, SpatialScaler *scaler = nullptr, WMT::Texture upscaled = {}
+      const std::shared_ptr<FrameLatency::Credit> &credit, double after, uint64_t id, uint64_t number,
+      ID3D12Resource *previous = nullptr, std::vector<PresentCopy> copies = {}, SpatialScaler *scaler = nullptr,
+      WMT::Texture upscaled = {}
   ) = 0;
 };
 
@@ -761,6 +763,7 @@ public:
   struct {
     mullion::mutex mutex;
     std::unordered_set<std::shared_ptr<Reached>> values;
+    std::unordered_set<std::shared_ptr<FrameLatency>> latencies;
   } fences;
 
   // what the device's samplers have needed of kSamplerEmulations: a border color Metal lacks (PopulateWMTSamplerInfo),
