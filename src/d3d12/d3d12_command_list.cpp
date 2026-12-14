@@ -182,6 +182,8 @@ static sw::Switch<bool> kCheckRanges{"MULLION_D3D12_CHECK_RANGES", false, sw::ex
 static const bool kRangesOn = kCheckRanges();
 const bool ranges::on = kRangesOn;
 
+static sw::Switch<bool> kSkipReadBarriers{"MULLION_D3D12_SKIP_READ_BARRIERS", false, sw::exactlyOne};
+
 static sw::Switch<bool> kDiscards{"MULLION_D3D12_DISCARDS", false, sw::exactlyOne};
 
 static bool
@@ -3457,12 +3459,36 @@ public:
   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
     DROP_IF_BUNDLED();
     WriteMarkers();
+    static const bool skip_reads = [] {
+      if (!kSkipReadBarriers())
+        return false;
+      Logger::info("Mullion: skipReadBarriers=1");
+      return true;
+    }();
+    constexpr auto reads = D3D12_RESOURCE_STATE_GENERIC_READ | D3D12_RESOURCE_STATE_DEPTH_READ |
+                           D3D12_RESOURCE_STATE_RESOLVE_SOURCE | D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE |
+                           D3D12_RESOURCE_STATE_VIDEO_DECODE_READ | D3D12_RESOURCE_STATE_VIDEO_PROCESS_READ |
+                           D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ;
     constexpr auto pixels = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
                             D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    OrderingPoint(std::ranges::any_of(std::span(barriers, Count), [&](auto &barrier) {
-      auto after = barrier.Transition.StateAfter;
-      return barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !after || (after & ~pixels);
-    }));
+    bool order = !Count, vertices = false;
+    for (auto &barrier : std::span(barriers, Count)) {
+      if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+        order = vertices = true;
+        break;
+      }
+      auto before = barrier.Transition.StateBefore, after = barrier.Transition.StateAfter;
+      if (skip_reads && !(barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) &&
+          before != D3D12_RESOURCE_STATE_COMMON && after != D3D12_RESOURCE_STATE_COMMON && !((before | after) & ~reads))
+        continue;
+      order = true;
+      if (!after || (after & ~pixels)) {
+        vertices = true;
+        break;
+      }
+    }
+    if (order)
+      OrderingPoint(vertices);
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, draw_writes = uav | D3D12_RESOURCE_STATE_RENDER_TARGET |
                        D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT;
     // Metal orders passes that reach one memory through a reserved buffer and through another resource only with
