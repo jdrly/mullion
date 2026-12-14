@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <atomic>
 #include <bit>
 #include <functional>
 #include "d3d12_command_allocator.hpp"
@@ -310,6 +311,17 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   Bundled() const {
     return type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE;
   }
+
+// jdrly/mullion: a forbidden bundle call must stop before even the first allocator or state access.
+#define DROP_IF_BUNDLED()                                                                                              \
+  do {                                                                                                                 \
+    if (Bundled()) {                                                                                                   \
+      static std::atomic_flag warned{};                                                                                \
+      if (!warned.test_and_set(std::memory_order_relaxed))                                                             \
+        WARN("MULLION-BUNDLE-DROPPED call=", __func__, " frame=", PresentsSoFar());                                    \
+      return;                                                                                                          \
+    }                                                                                                                  \
+  } while (false)
 
   template <typename Call>
   bool
@@ -1077,6 +1089,7 @@ public:
 
   void STDMETHODCALLTYPE
   ClearState(ID3D12PipelineState *pPipelineState) {
+    DROP_IF_BUNDLED();
     // predication is state too
     EndPredication();
     allocator_->InvalidateCurrentPass(transfer::Rebind);
@@ -2711,6 +2724,7 @@ public:
   CopyBufferRegion(
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
   ) {
+    DROP_IF_BUNDLED();
     PredicatedPasses predicated(this, transfer::CopyPass);
     if (!pDstBuffer || !pSrcBuffer)
       return;
@@ -2811,6 +2825,7 @@ public:
       const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT DstX, UINT DstY, UINT DstZ, const D3D12_TEXTURE_COPY_LOCATION *pSrc,
       const D3D12_BOX *pSrcBox
   ) {
+    DROP_IF_BUNDLED();
     PredicatedPasses predicated(this, transfer::CopyPass);
     if (!pDst || !pSrc)
       return;
@@ -3080,6 +3095,7 @@ public:
 
   void STDMETHODCALLTYPE
   CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource) {
+    DROP_IF_BUNDLED();
     PredicatedPasses predicated(this, transfer::CopyPass);
     auto *pDst = static_cast<MTLD3D12Resource *>(pDstResource);
     auto *pSrc = static_cast<MTLD3D12Resource *>(pSrcResource);
@@ -3180,6 +3196,7 @@ public:
       const D3D12_TILE_REGION_SIZE *tile_region_size, ID3D12Resource *buffer, UINT64 buffer_offset,
       D3D12_TILE_COPY_FLAGS flags
   ) {
+    DROP_IF_BUNDLED();
     PredicatedPasses predicated(this, transfer::CopyPass);
     if (!PreBlit())
       return;
@@ -3254,6 +3271,7 @@ public:
       ID3D12Resource *pDstResource, UINT DstSubresource, ID3D12Resource *pSrcResource, UINT SrcSubresource,
       DXGI_FORMAT Format
   ) {
+    DROP_IF_BUNDLED();
     ResolveSubresourceRegion(
         pDstResource, DstSubresource, 0, 0, pSrcResource, SrcSubresource, nullptr, Format, D3D12_RESOLVE_MODE_AVERAGE
     );
@@ -3279,6 +3297,7 @@ public:
 
   void STDMETHODCALLTYPE
   RSSetViewports(UINT NumViewports, const D3D12_VIEWPORT *pViewports) {
+    DROP_IF_BUNDLED();
     if (NumViewports > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
       return;
     num_viewports = NumViewports;
@@ -3291,6 +3310,7 @@ public:
 
   void STDMETHODCALLTYPE
   RSSetScissorRects(UINT NumRects, const D3D12_RECT *rects) {
+    DROP_IF_BUNDLED();
     if (NumRects > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
       return;
     num_scissors = NumRects;
@@ -3435,6 +3455,7 @@ public:
   }
 
   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+    DROP_IF_BUNDLED();
     WriteMarkers();
     constexpr auto pixels = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
                             D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -3491,6 +3512,7 @@ public:
 
   void STDMETHODCALLTYPE
   ExecuteBundle(ID3D12GraphicsCommandList *CommandList) {
+    DROP_IF_BUNDLED();
     for (auto &call : static_cast<MTLD3D12GraphicsCommandListImpl *>(CommandList)->bundle_)
       call(this);
   };
@@ -3864,6 +3886,7 @@ public:
   };
 
   void STDMETHODCALLTYPE SOSetTargets(UINT StartSlot, UINT Count, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *Views) {
+    DROP_IF_BUNDLED();
     for (UINT i = 0; i < Count && StartSlot + i < std::size(so_views_); i++)
       so_views_[StartSlot + i] = Views ? Views[i] : D3D12_STREAM_OUTPUT_BUFFER_VIEW{};
   };
@@ -3873,6 +3896,7 @@ public:
       UINT NumRTV, const D3D12_CPU_DESCRIPTOR_HANDLE *RTVs, WINBOOL SingleDescriptor,
       const D3D12_CPU_DESCRIPTOR_HANDLE *DSV
   ) {
+    DROP_IF_BUNDLED();
     bool changed = num_rtvs != NumRTV;
     // the views as they are now: a descriptor written over after this call is not the bound one
     auto bind = [&](MTL_RENDER_TARGET_DESC &bound, D3D12_CPU_DESCRIPTOR_HANDLE handle) {
@@ -3898,6 +3922,7 @@ public:
       D3D12_CPU_DESCRIPTOR_HANDLE DSV, D3D12_CLEAR_FLAGS Flags, FLOAT Depth, UINT8 Stencil, UINT RectCount,
       const D3D12_RECT *Rects
   ) {
+    DROP_IF_BUNDLED();
     PredicatedPasses predicated(this, transfer::Clear);
     auto [Heap, Index] = GetRenderTargetHeap(device_, DSV);
     auto AttachmentDesc = Heap->GetRenderTarget(Index);
@@ -3964,6 +3989,7 @@ public:
   ClearRenderTargetView(
       D3D12_CPU_DESCRIPTOR_HANDLE RTV, const FLOAT Color[4], UINT RectCount, const D3D12_RECT *Rects
   ) {
+    DROP_IF_BUNDLED();
     PredicatedPasses predicated(this, transfer::Clear);
     auto [Heap, Index] = GetRenderTargetHeap(device_, RTV);
     auto AttachmentDesc = Heap->GetRenderTarget(Index);
@@ -4219,6 +4245,7 @@ public:
       D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
       const UINT Values[4], UINT RectCount, const D3D12_RECT *pRects
   ) {
+    DROP_IF_BUNDLED();
     PredicatedPasses predicated(this, transfer::Clear);
     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, CpuHandle);
     auto &Descriptor = Heap->GetDescriptor(Index);
@@ -4263,6 +4290,7 @@ public:
       D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
       const float Values[4], UINT RectCount, const D3D12_RECT *pRects
   ) {
+    DROP_IF_BUNDLED();
     PredicatedPasses predicated(this, transfer::Clear);
     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, CpuHandle);
     auto &Descriptor = Heap->GetDescriptor(Index);
@@ -4295,6 +4323,7 @@ public:
   };
 
   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) {
+    DROP_IF_BUNDLED();
     if (!pResource || (!stats::on && !DiscardsTextures()))
       return;
     auto desc = pResource->GetDesc();
@@ -4316,7 +4345,7 @@ public:
       ++counts[desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET ? transfer::RT
                : desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL ? transfer::DS : transfer::Other];
     }
-    if (!DiscardsTextures() || Bundled() || !known || !subresources ||
+    if (!DiscardsTextures() || !known || !subresources ||
         (pRegion && (pRegion->NumRects || pRegion->FirstSubresource || pRegion->NumSubresources != subresources)))
       return;
     auto resource = static_cast<MTLD3D12Resource *>(pResource);
@@ -4364,6 +4393,7 @@ public:
 
   void STDMETHODCALLTYPE
   BeginQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
+    DROP_IF_BUNDLED();
     OrderingPoint();
     // pipeline statistics count the draws and dispatches captured from here
     if (Type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS || Type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1) {
@@ -4405,6 +4435,7 @@ public:
 
   void STDMETHODCALLTYPE
   EndQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
+    DROP_IF_BUNDLED();
     OrderingPoint();
     auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
     if (Type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && Type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3) {
@@ -4485,6 +4516,7 @@ public:
       ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT QueryCount, ID3D12Resource *pDstBuffer,
       UINT64 AlignedDstBufferOffset
   ) {
+    DROP_IF_BUNDLED();
     OrderingPoint();
     auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
     auto resource = static_cast<MTLD3D12Resource *>(pDstBuffer);
@@ -4596,6 +4628,7 @@ public:
 
   // the region's work follows the predicate as it is when the region starts
   void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Op) {
+    DROP_IF_BUNDLED();
     OrderingPoint();
     EndPredication();
     if (!pBuffer)
@@ -5060,6 +5093,7 @@ public:
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies,
       ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges
   ) {
+    DROP_IF_BUNDLED();
     // the element is copied whole, after the list's work before it, which is where its dependents were written
     CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, sizeof(UINT));
   }
@@ -5069,6 +5103,7 @@ public:
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies,
       ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges
   ) {
+    DROP_IF_BUNDLED();
     CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, sizeof(UINT64));
   }
 
@@ -5085,6 +5120,7 @@ public:
 
   void STDMETHODCALLTYPE
   SetSamplePositions(UINT NumSamplesPerPixel, UINT NumPixels, D3D12_SAMPLE_POSITION *pSamplePositions) {
+    DROP_IF_BUNDLED();
     // one pattern for every pixel (tier 1), or none to take the standard one back; other calls are dropped
     bool reset = !NumSamplesPerPixel && !NumPixels;
     if (!reset && (NumPixels != 1 || !std::has_single_bit(NumSamplesPerPixel) ||
@@ -5181,6 +5217,7 @@ public:
       ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
       UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode
   ) {
+    DROP_IF_BUNDLED();
     // a source with one sample has nothing to resolve: its texels are the result, so it is a copy of the rectangle
     // (Metal resolves only multisampled attachments). CopyTextureRegion opens the predication of its own
     if (ResolveMode != D3D12_RESOLVE_MODE_ENCODE_SAMPLER_FEEDBACK &&
@@ -5383,7 +5420,9 @@ public:
 
   // protected sessions are never created (the device reports none), so the only session is none
   void STDMETHODCALLTYPE
-  SetProtectedResourceSession(ID3D12ProtectedResourceSession *pSession) {}
+  SetProtectedResourceSession(ID3D12ProtectedResourceSession *pSession) {
+    DROP_IF_BUNDLED();
+  }
 
   // a render pass is its targets and their clears; EndRenderPass runs its resolves
   void STDMETHODCALLTYPE
@@ -5391,6 +5430,7 @@ public:
       UINT NumRenderTargets, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *pRenderTargets,
       const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *pDepthStencil, D3D12_RENDER_PASS_FLAGS Flags
   ) {
+    DROP_IF_BUNDLED();
     D3D12_CPU_DESCRIPTOR_HANDLE targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
     UINT target_count = 0;
     pass_discards_.clear();
@@ -5484,6 +5524,7 @@ public:
 
   void STDMETHODCALLTYPE
   EndRenderPass() {
+    DROP_IF_BUNDLED();
     for (auto &[r, sub] : pass_resolves_)
       ResolveSubresourceRegion(
           r.pDstResource, sub.DstSubresource, sub.DstX, sub.DstY, r.pSrcResource, sub.SrcSubresource,
@@ -5501,11 +5542,13 @@ public:
   // records these
   void STDMETHODCALLTYPE
   InitializeMetaCommand(ID3D12MetaCommand *, const void *, SIZE_T) {
+    DROP_IF_BUNDLED();
     ERR("InitializeMetaCommand: meta commands are not supported");
   }
 
   void STDMETHODCALLTYPE
   ExecuteMetaCommand(ID3D12MetaCommand *, const void *, SIZE_T) {
+    DROP_IF_BUNDLED();
     ERR("ExecuteMetaCommand: meta commands are not supported");
   }
 
@@ -5698,6 +5741,7 @@ public:
       const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *pDesc, UINT NumPostbuildInfoDescs,
       const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pPostbuildInfoDescs
   ) {
+    DROP_IF_BUNDLED();
     auto &inputs = pDesc->Inputs;
     bool top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
     // an update refits its source, into itself or into a structure of its size
@@ -5864,6 +5908,7 @@ public:
       const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pDesc, UINT NumSourceAccelerationStructures,
       const D3D12_GPU_VIRTUAL_ADDRESS *pSourceAccelerationStructureData
   ) {
+    DROP_IF_BUNDLED();
     std::vector<std::shared_ptr<AccelerationStructure>> structures;
     for (auto address : std::span(pSourceAccelerationStructureData, NumSourceAccelerationStructures))
       structures.push_back(device_->LookupAccelerationStructure(address));
@@ -6010,6 +6055,7 @@ public:
       D3D12_GPU_VIRTUAL_ADDRESS DestAccelerationStructureData, D3D12_GPU_VIRTUAL_ADDRESS SourceAccelerationStructureData,
       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE Mode
   ) {
+    DROP_IF_BUNDLED();
     // a serialized structure is not one yet; the queue builds it, which is not this copy
     bool deserialize = Mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE;
     bool compact = Mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT;
@@ -6205,6 +6251,7 @@ public:
   // enhanced barriers order work as ResourceBarrier does
   void STDMETHODCALLTYPE
   Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
+    DROP_IF_BUNDLED();
     WriteMarkers();
     barrier_serial_++;
     constexpr auto pixels =
@@ -6269,6 +6316,8 @@ public:
           ordered = Order(any(before, draw_writes) && PassWrote(resource), any(before, uav) || any(after, uav));
       }
   }
+
+#undef DROP_IF_BUNDLED
 
   // MetalFX (IMTLD3D12CommandListExt): a feature's scaler, and the inputs it was made for
   struct UpscalerCache final : IMTLD3D12Upscaler {
