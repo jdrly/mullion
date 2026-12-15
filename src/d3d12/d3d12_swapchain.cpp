@@ -154,6 +154,7 @@ static sw::Switch<unsigned> kFpsCap{"MULLION_FPS_CAP", 0, present_pacing::CapGra
 // (MULLION_PRESENT_THREAD=1), so that a present waiting for the display holds up no command buffer; ignored, with a
 // line, elsewhere. Read once per swap chain
 static sw::Switch<bool> kDisplaySync{"MULLION_DISPLAY_SYNC", false, sw::exactlyOne};
+static sw::Switch<bool> kDirectPresent{"MULLION_D3D12_DIRECT_PRESENT", false, sw::exactlyOne};
 
 // the system's sleep for `ns` (NtDelayExecution, in 100 ns), as d9mt's frame cap sleeps
 static void
@@ -308,6 +309,14 @@ public:
     presenter =
         Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count, hWnd, stats::on));
 
+    if (presenter->threaded() && kDirectPresent()) {
+      std::lock_guard lock(device_->fences.mutex);
+      if (SUCCEEDED(device_->RemovedReason())) {
+        presenter->enableDirect();
+        device_->fences.direct_presenters.emplace(presenter.ptr(), presenter);
+      }
+    }
+
     frame_latency = kSwapchainLatency;
     if (desc_.Width == 0 || desc_.Height == 0) {
       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
@@ -391,6 +400,11 @@ public:
   ~MTLD3D12SwapChain() {
     if (!fullscreen_desc_.Windowed)
       static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
+    if (presenter->direct()) {
+      presenter->disableDirect();
+      std::lock_guard lock(device_->fences.mutex);
+      device_->fences.direct_presenters.erase(presenter.ptr());
+    }
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
     if (latency_) {
@@ -1119,6 +1133,8 @@ public:
     follower_.follow(hWnd, native_view_);
     if (desc_.Width == 0 || desc_.Height == 0)
       hr = DXGI_STATUS_OCCLUDED;
+    if (presenter->direct())
+      presenter->observeWindow(hr == DXGI_STATUS_OCCLUDED);
     const bool test = PresentFlags & DXGI_PRESENT_TEST;
     auto credit = FrameLatency::Begin(latency_, test);
     if (test)

@@ -79,6 +79,11 @@ public:
 
   void changeGammaRamp(const MullionGammaRamp *gamma_ramp);
 
+  void enableDirect();
+  void observeWindow(bool occluded);
+  void disableDirect();
+  bool direct() const { return direct_; }
+
   class PresentState {
   public:
     MullionPresentMetadata metadata;
@@ -86,6 +91,7 @@ public:
     WMTColorSpace colorspace;
     WMT::Reference<WMT::Texture> gamma_lut;
     WMT::Reference<WMT::RenderPipelineState> blit, scale;
+    uint64_t generation;
   };
 
   PresentState synchronizeLayerProperties();
@@ -108,6 +114,7 @@ public:
     uint64_t frame = 0;
     // kept until the command buffer that draws into it completes (ADR 0002)
     WMT::Reference<WMT::Texture> texture;
+    WMT::Reference<WMT::MetalDrawable> drawable;
   };
 
   // whether the queue should pass `deferred`: the switch is on and the window has a layer
@@ -118,8 +125,6 @@ public:
 
   // on a Metal 3 or a Metal 4 command buffer. `drawable_ns`, unless null: the time the bridge's nextDrawable took, 0
   // without a call (HITCH's drawableMs); with `deferred`, the presenter's thread's time in it since the last present.
-  // `deferred`, when threaded(): no drawable is taken here, nothing is to be presented on `cmdbuf`, and the frame is to
-  // go to Show once `cmdbuf` completes
   template <
       typename CommandBuffer,
       typename Encoder =
@@ -171,6 +176,10 @@ private:
   // MULLION_PRESENT_THREAD, read once: whether a present takes its drawable on the presenter's thread
   bool thread_on_;
   bool count_transfers_;
+  bool direct_ = false;
+  HMONITOR monitor_ = nullptr;
+  uint64_t generation_ = 0;
+  void invalidateDrawable();
   double native_contents_scale_ = 1.0;
   uint32_t sample_count_;
   WMTColorSpace colorspace_ = WMTColorSpaceSRGB;
@@ -213,7 +222,8 @@ private:
       WMT::Reference<WMT::Texture> texture;
       double after = 0;
     };
-    present_frames::Mailbox<mullion::mutex, mullion::condition_variable, Payload> mailbox;
+    present_frames::Mailbox<mullion::mutex, mullion::condition_variable, Payload, WMT::Reference<WMT::MetalDrawable>>
+        mailbox;
     // retained: the bridge releases a view's layer on the main thread as the swap chain goes, maybe while the thread
     // waits for a drawable of it
     WMT::Reference<WMT::MetalLayer> layer;

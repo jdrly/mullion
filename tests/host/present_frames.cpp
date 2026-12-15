@@ -133,8 +133,119 @@ latencyCredits() {
   });
 }
 
+static void
+directPresent() {
+  using Token = std::shared_ptr<int>;
+  using Box = Mailbox<std::mutex, std::condition_variable, int, Token>;
+  using Clock = std::chrono::steady_clock;
+  using namespace std::chrono_literals;
+  DrawableKey key{1, 800, 600, 80};
+  Box box;
+  auto publish = [&](Clock::time_point began = Clock::now()) {
+    auto token = std::make_shared<int>();
+    box.Publish(key, token, began);
+    return std::weak_ptr<int>(token);
+  };
+  auto prepare = [](int &) {};
+  check(publish().expired() && !box.TryTakeReadyDrawable(1, key), "off retains nothing");
+  box.EnableDirect();
+  check(publish(Clock::now() - 1s).expired(), "a slow acquisition is discarded");
+  for (DrawableKey other : {DrawableKey{2, 800, 600, 80}, {1, 799, 600, 80}, {1, 800, 599, 80}, {1, 800, 600, 81}}) {
+    auto token = publish();
+    check(!token.expired() && !box.TryTakeReadyDrawable(1, other) && token.expired(), "discard a mismatched token");
+  }
+  auto token = publish();
+  check(publish().expired(), "only one ready drawable");
+  auto held = box.TryTakeReadyDrawable(4, key);
+  check(held && held == token.lock() && !box.TryTakeReadyDrawable(5, key), "idle claim transfers ownership once");
+  check(!box.Throttle(1, 0ms) && publish().expired(), "direct work counts until completion");
+  box.DirectDone();
+  held.reset();
+  check(token.expired() && box.Throttle(1, 0ms), "completion releases the drawable and throttle");
+  auto stale = box.Draw(3, prepare, key);
+  box.Done(stale, 3, [](int &) { check(false, "stale mailbox frame became ready after direct"); });
+  auto next = box.Draw(5, prepare, key);
+  check(publish().expired() && !box.TryTakeReadyDrawable(6, key), "no claim while drawing");
+  box.Done(next, 5, prepare);
+  check(publish().expired() && !box.TryTakeReadyDrawable(6, key), "no claim while ready");
+  auto taken = box.Wait();
+  check(taken && taken->frame == 5 && publish().expired() && !box.TryTakeReadyDrawable(6, key), "no claim while held");
+  check(box.Release(next, true) == 1, "the stale frame was counted once");
+  token = publish();
+  check(!box.TryTakeReadyDrawable(5, key) && token.expired(), "direct frames must advance the sequence");
+  token = publish();
+  auto generation = box.Invalidate();
+  check(token.expired() && publish().expired(), "resize drops ready and rejects late publication");
+  key.generation = generation;
+  token = publish();
+  check(!token.expired(), "new generation can publish");
+  box.Invalidate(true);
+  check(token.expired() && !box.Invalidate() && publish().expired(), "device loss permanently disables prefetch");
+
+  Box idle;
+  idle.EnableDirect();
+  key.generation = 1;
+  auto one = idle.Draw(1, prepare, key);
+  idle.Done(one, 1, prepare);
+  idle.Wait();
+  idle.Release(one, true);
+  std::atomic<bool> acquiring{false}, resume{false};
+  std::thread presenter([&] {
+    idle.Wait([&](DrawableKey) {
+      acquiring = true;
+      while (!resume)
+        std::this_thread::yield();
+      return std::make_shared<int>();
+    });
+  });
+  while (!acquiring)
+    std::this_thread::yield();
+  check(!idle.TryTakeReadyDrawable(2, key), "claim does not wait for acquisition");
+  idle.Stop();
+  resume = true;
+  presenter.join();
+  check(!idle.TryTakeReadyDrawable(2, key), "stop rejects a late drawable");
+
+  Box busy;
+  busy.EnableDirect();
+  std::atomic<bool> locked{false}, attempted{false};
+  std::thread drawing([&] {
+    busy.Draw(1, [&](int &) {
+      locked = true;
+      while (!attempted)
+        std::this_thread::yield();
+    }, key);
+  });
+  while (!locked)
+    std::this_thread::yield();
+  check(!busy.TryTakeReadyDrawable(2, key), "claim does not wait for the mailbox lock");
+  attempted = true;
+  drawing.join();
+
+  Box expired;
+  expired.EnableDirect();
+  auto unused = std::make_shared<int>();
+  expired.Publish(key, unused, Clock::now());
+  std::thread timer([&] { expired.Wait(); });
+  auto deadline = Clock::now() + 2s;
+  while (unused.use_count() > 1 && Clock::now() < deadline)
+    std::this_thread::sleep_for(1ms);
+  check(unused.use_count() == 1, "idle timeout returns a drawable without another present");
+  expired.Stop();
+  timer.join();
+
+  Box stopped;
+  stopped.EnableDirect();
+  auto ready = std::make_shared<int>();
+  stopped.Publish(key, ready, Clock::now());
+  check(ready.use_count() == 2, "ready token is retained");
+  stopped.Stop();
+  check(ready.use_count() == 1, "stop returns the unused drawable immediately");
+}
+
 int
 main() {
+  directPresent();
   latencyCredits();
   // a steady stream: one texture drawn, completed, shown and given back each frame
   {

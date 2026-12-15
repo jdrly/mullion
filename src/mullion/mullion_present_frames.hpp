@@ -9,8 +9,10 @@
 // thread share. Pure C++: tests/host/present_frames.cpp builds it natively.
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -67,10 +69,14 @@ public:
   // the frame is still that texture's, now ready; a ready frame before it, which the thread didn't take, is dropped,
   // and so is one still drawing before it, whose buffer will never complete (a cancelled one)
   bool
-  Done(unsigned index, uint64_t frame) {
+  Done(unsigned index, uint64_t frame, uint64_t last = 0) {
     auto &texture = textures_[index];
     if (texture.state != State::Drawing || texture.frame != frame)
       return false;
+    if (last && frame <= last) {
+      Release(index, false);
+      return false;
+    }
     for (auto &other : textures_)
       if (other.state == State::Ready || (other.state == State::Drawing && other.frame < frame)) {
         other.state = State::Free;
@@ -83,11 +89,13 @@ public:
   // the frames drawn and neither shown nor dropped yet
   unsigned
   Outstanding() const {
-    unsigned outstanding = 0;
+    unsigned outstanding = direct_in_flight;
     for (auto &texture : textures_)
       outstanding += texture.state != State::Free;
     return outstanding;
   }
+
+  bool direct_in_flight = false;
 
   bool
   HasReady() const {
@@ -133,12 +141,82 @@ private:
   uint64_t dropped_ = 0;
 };
 
+struct DrawableKey {
+  uint64_t generation = 0;
+  double width = 0, height = 0;
+  uint32_t format = 0;
+
+  bool operator==(const DrawableKey &) const = default;
+};
+
 // The book under a lock, with what each texture carries (`Payload`), the presenter's thread's wait, and its stop. The
 // presenter and its thread share it (std::shared_ptr), and the thread keeps it after the presenter is gone: a
 // presenter's release only asks the thread to stop, and never waits for it, which may be waiting up to the drawable
 // timeout (a presenter's last release can come on the queue's completion thread, ahead of the fences it retires)
-template <typename Mutex, typename CondVar, typename Payload> class Mailbox {
+template <typename Mutex, typename CondVar, typename Payload, typename Drawable = std::shared_ptr<void>>
+class Mailbox {
+  using Clock = std::chrono::steady_clock;
+  struct Direct {
+    uint64_t generation = 1, last = 0;
+    DrawableKey key;
+    Drawable ready{};
+    Clock::time_point expires;
+    bool request = false;
+  };
+  std::unique_ptr<Direct> direct_;
+
 public:
+  void
+  EnableDirect() {
+    direct_ = std::make_unique<Direct>();
+  }
+
+  uint64_t
+  Invalidate(bool permanently = false) {
+    std::lock_guard<Mutex> lock(mutex_);
+    direct_->ready = nullptr;
+    direct_->request = false;
+    if (direct_->generation)
+      direct_->generation = permanently ? 0 : direct_->generation + 1;
+    return direct_->generation;
+  }
+
+  void
+  Publish(DrawableKey key, Drawable drawable, Clock::time_point began) {
+    auto expires = began + std::chrono::milliseconds(32);
+    std::lock_guard<Mutex> lock(mutex_);
+    if (!direct_ || stopping_ || !key.generation || key.generation != direct_->generation || direct_->ready ||
+        book_.Outstanding() || Clock::now() >= expires)
+      return;
+    direct_->key = key;
+    direct_->ready = std::move(drawable);
+    direct_->expires = expires;
+  }
+
+  Drawable
+  TryTakeReadyDrawable(uint64_t frame, DrawableKey key) {
+    std::unique_lock<Mutex> lock(mutex_, std::try_to_lock);
+    if (!lock || !direct_ || !direct_->ready)
+      return {};
+    auto &d = *direct_;
+    auto ready = std::exchange(d.ready, nullptr);
+    if (stopping_ || d.key != key || frame <= d.last || book_.Outstanding() || Clock::now() >= d.expires)
+      return {};
+    d.last = frame;
+    book_.direct_in_flight = true;
+    return ready;
+  }
+
+  void
+  DirectDone() {
+    {
+      std::lock_guard<Mutex> lock(mutex_);
+      book_.direct_in_flight = false;
+      direct_->request = true;
+    }
+    changed_.notify_all();
+  }
+
   struct Taken {
     unsigned index;
     uint64_t frame;
@@ -148,8 +226,12 @@ public:
   // the queue's thread: Book::Draw, then `prepare` with the texture's payload, under the lock
   template <typename Prepare>
   unsigned
-  Draw(uint64_t frame, Prepare &&prepare) {
+  Draw(uint64_t frame, Prepare &&prepare, DrawableKey key = {}) {
     std::lock_guard<Mutex> lock(mutex_);
+    if (direct_) {
+      direct_->ready = nullptr;
+      direct_->key = key;
+    }
     bool grew;
     unsigned index = book_.Draw(frame, grew);
     if (grew)
@@ -164,7 +246,7 @@ public:
   Done(unsigned index, uint64_t frame, Ready &&ready) {
     {
       std::lock_guard<Mutex> lock(mutex_);
-      if (!book_.Done(index, frame))
+      if (!book_.Done(index, frame, direct_ ? direct_->last : 0))
         return;
       ready(payloads_[index]);
     }
@@ -174,11 +256,38 @@ public:
   // the presenter's thread: the frame to show next, now held, or none once stopped
   std::optional<Taken>
   Wait() {
+    return Wait([](DrawableKey) { return Drawable{}; });
+  }
+
+  template <typename Acquire>
+  std::optional<Taken>
+  Wait(Acquire acquire) {
     std::unique_lock<Mutex> lock(mutex_);
-    changed_.wait(lock, [&] { return stopping_ || book_.HasReady(); });
+    while (!stopping_ && !book_.HasReady()) {
+      if (direct_) {
+        auto &d = *direct_;
+        if (std::exchange(d.request, false) && d.generation && d.key.generation == d.generation &&
+            !book_.Outstanding() && !d.ready) {
+          auto key = d.key;
+          lock.unlock();
+          auto began = Clock::now();
+          Publish(key, acquire(key), began);
+          lock.lock();
+          continue;
+        }
+        if (d.ready) {
+          if (changed_.wait_until(lock, d.expires) == std::cv_status::timeout)
+            d.ready = nullptr;
+          continue;
+        }
+      }
+      changed_.wait(lock);
+    }
     if (stopping_)
       return std::nullopt;
     auto taken = book_.Take();
+    if (direct_)
+      direct_->last = taken->second;
     return Taken{taken->first, taken->second, payloads_[taken->first]};
   }
 
@@ -189,6 +298,8 @@ public:
     {
       std::lock_guard<Mutex> lock(mutex_);
       book_.Release(index, shown);
+      if (direct_)
+        direct_->request = shown;
       dropped = book_.TakeDropped();
     }
     changed_.notify_all();
@@ -219,6 +330,8 @@ public:
     {
       std::lock_guard<Mutex> lock(mutex_);
       stopping_ = true;
+      if (direct_)
+        direct_->ready = nullptr;
     }
     changed_.notify_all();
   }

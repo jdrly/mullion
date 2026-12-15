@@ -2085,6 +2085,7 @@ public:
   LoseDevice(RemovalCause cause, HRESULT Reason) {
     decltype(fences.values) pending;
     decltype(fences.latencies) latencies;
+    decltype(fences.direct_presenters) presenters;
     {
       std::lock_guard lock(fences.mutex);
       HRESULT present = S_OK;
@@ -2092,7 +2093,10 @@ public:
         return;
       pending.swap(fences.values);
       latencies.swap(fences.latencies);
+      presenters.swap(fences.direct_presenters);
     }
+    for (auto &[key, presenter] : presenters)
+      presenter->disableDirect();
     for (auto &latency : latencies)
       latency->Stop();
     FLIGHT_IN(Gpu, "device %p is removed: %#llx", this, uint64_t(uint32_t(Reason)));

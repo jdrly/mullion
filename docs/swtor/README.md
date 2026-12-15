@@ -37,6 +37,7 @@ are set.
 |---|---|---|---|
 | `MULLION_LAYER_WAIT` | `1` | `1`: a present that changes its layer (size, pixel format, scale, colour space) waits for the main thread to set the change, as upstream does. `0`: it goes on, the main thread sets the change later in the order asked (`src/winemetal/unix/layer.c`), and the present draws to the size of the drawable it got. Read once per swap chain. | `1` is upstream's behaviour |
 | `MULLION_PRESENT_THREAD` | `1` | `1`: a Direct3D 12 present draws its frame into a texture of the presenter's own on the queue's command buffer, which commits without a drawable; once it completes, the presenter's thread takes the drawable, copies the frame into it and presents it ([§ The presenter's thread](#the-presenters-thread)). A `nextDrawable` that blocks then holds up no command buffer and no fence; frames the thread can't show in time are dropped, newest kept. `0`: the queue's commit thread takes the drawable and presents in the frame's own command buffer, as before. Read once per swap chain; Direct3D 11 isn't affected. Default on, unlike other behaviour changes: its off value is the defect, a ~1.2 s stall of every fence at each switch away from the window's Space, which SWTOR's DX12 client turns into a crash | The drawable on the commit thread, and the stall at a Space switch (an A/B, or a way out) |
+| `MULLION_D3D12_DIRECT_PRESENT` | off (only `1` turns it on) | Let a Direct3D 12 queue draw straight into an available drawable when the mailbox is idle ([§ The presenter's thread](#the-presenters-thread)). Read once per swap chain. Requires `MULLION_PRESENT_THREAD=1` and a Metal layer. No effect on GDI or Direct3D 11 | Off keeps the mailbox copy and takes no drawable ahead of time |
 | `MULLION_SYNC_INTERVAL` | unset | `0` to `4`: every Direct3D 12 `Present` and `Present1` of a swap chain is paced by that interval, whatever the game passes: shown for at least `interval / rate`, the rate `d3d12.preferredMaxFrameRate` when set and the display's refresh rate otherwise, as the game's interval is today ([§ Present pacing](#present-pacing)). The game's call is still checked with the interval and flags it passed, and returns what it did: a present with the tearing flag and a forced interval above 0 is paced by the forced interval. Unset or empty: the game's interval. Anything else is unset, with one `warn` line per process (`Mullion: MULLION_SYNC_INTERVAL is not 0 to 4; presents keep the game's interval`, without the value). The session header prints `unset` for those. Read once per swap chain. The layer's display sync stays off unless `MULLION_DISPLAY_SYNC=1`. With `MULLION_PACE=wait` the same time is waited for on the game's thread instead of handed to Metal. Direct3D 11 isn't affected. For SWTOR on Mac's Vsync setting on the DirectX 12 client | Unset: the game's interval, the duration `PresentFrame` computed at `8b3fb93` |
 | `MULLION_PACE` | `duration` | Where a Direct3D 12 swap chain's pacing happens ([§ Present pacing](#present-pacing)). `duration`: Metal's minimum duration, `presentDrawableAfterMinimumDuration(interval / rate)`, as before. `wait`: before each present, after the presenter's thread's two-frame wait, the game's thread waits for the frame's deadline, the same time after the one before, and the frame goes to Metal with no minimum duration, a plain `presentDrawable`. That covers the game's interval, `MULLION_SYNC_INTERVAL` and `d3d12.preferredMaxFrameRate` alike. Anything else is `duration`, with one `warn` line per process (`Mullion: MULLION_PACE is not duration or wait; presents keep Metal's minimum duration`, without the value). Read once per swap chain. Direct3D 11 isn't affected. Default `duration` until the M5 Max check of private ticket 49 shows `wait` keeps the window on Metal's direct path; the flip is a follow-up | `duration`: the code at `1505f87` |
 | `MULLION_FPS_CAP` | unset | `20` to `1000`: a frame-rate cap by timer, d9mt's `D9MT_FPS_CAP`. Before each Direct3D 12 present the game's thread waits for the frame's deadline, `1 / cap` after the one before; a frame that is late moves the deadline, and the frames after it don't catch up. On either `MULLION_PACE`. It takes over from `d3d12.preferredMaxFrameRate`, which then paces nothing, so on the `duration` path Metal's minimum duration comes from the interval alone. With `MULLION_PACE=wait` and an interval, the longer of the two waits. Unset, empty or `0`: none. Anything else is none, with one `warn` line per process (`Mullion: MULLION_FPS_CAP is not 0 or 20 to 1000; no cap`, without the value). Read once per swap chain. Direct3D 11 isn't affected. For SWTOR on Mac's Frame Rate Limit on the DirectX 12 client, which offers 40 and 45: rates a 60 Hz display's minimum duration can't give | Unset: no wait, the code at `1505f87` |
@@ -95,6 +96,7 @@ removed with `DXGI_ERROR_DEVICE_HUNG`. A release build doesn't have it.
 | `Mullion: layer wait=0` | The first swap chain made with `MULLION_LAYER_WAIT=0`, once per process | `d3d12.log` (Wine's output, `wine.log` in the app), at `info` | Me: the session's presents didn't wait for the main thread |
 | `Mullion: present thread=0` | The first swap chain made with `MULLION_PRESENT_THREAD=0`, once per process | `d3d12.log` (Wine's output, `wine.log` in the app), at `info` | Me: the session's presents took their drawables on the commit thread |
 | `Mullion: display sync=1` | The first swap chain whose layer `MULLION_DISPLAY_SYNC=1` turned display sync on, once per process | `d3d12.log` (`wine.log`), at `info` | Me: the session's presents waited for the display |
+| `Mullion: directPresent=1` | Once per process at the first eligible swap chain with direct present enabled | `d3d12.log` at `info` | Me, to identify the enabled arm. A frame can still fall back to the mailbox |
 | `Mullion: present thread=1` | The first Direct3D 12 present that takes its drawable on a presenter's thread, once per process | The same | Me: the session presented through the presenter's thread |
 | `Mullion: present dropped=<n> since=<ms> drawableMs=<ms> at=<HH:MM:SS.mmm>` | With `MULLION_PRESENT_THREAD=1`, when frames were dropped: those the presenter's thread didn't show because a newer one completed first, or that had no drawable. At most once a second: the frames dropped since `since` ms before the line (from the start of the wait the first of them was lost in), and the longest wait for a drawable among them, in whole ms ([§ The presenter's thread](#the-presenters-thread)) | `d3d12.log` (`wine.log`), at `info` | Me: what a Space switch cost in frames |
 | `Mullion: present pacing interval=<n> game=<n> forced=<n\|no> refreshHz=<x.x\|unknown> capFps=<n> afterMs=<x.x> timerFps=<n> pace=<duration\|wait> periodMs=<x.x> displaySync=<0\|1> at=<HH:MM:SS.mmm> [changes=<n>]` | Always, at a Direct3D 12 swap chain's first present and at a present whose fields differ from the one before, at most once a second per swap chain. `interval` the one in effect, `game` the one the game passed, `forced` `MULLION_SYNC_INTERVAL`'s, `refreshHz` the display's refresh rate as the swap chain read it (`unknown` when it wasn't read), which paces only without a cap, `capFps` `d3d12.preferredMaxFrameRate` (`0` for none), which paces in its place when set, `afterMs` the minimum duration handed to Metal (`0.0` with `pace=wait`), `timerFps` `MULLION_FPS_CAP` (`0` for none; while it is set, `capFps` paces nothing), `pace` `MULLION_PACE`, `periodMs` the least time the game's thread keeps between two presents' deadlines (`0.0` for no wait), `displaySync` whether the layer's display sync is on. A change within a second of the last line is held; the first present a second after that line writes it with `changes=`, the changes it stands for ([§ Present pacing](#present-pacing)) | `d3d12.log` (`wine.log`), at `info` | Me: which interval and pacing a session presented with |
@@ -316,7 +318,8 @@ a frame in a later window. Counters are sampled independently, so related counts
   ended by an enabled discard.
 - `presentCopy` counts previous-frame rectangles copied in Commit, once per rectangle across both eyes. `draw` counts
   presenter draws, including GDI. `shown` and `drop` count frames sent to a drawable or lost, excluding GDI. With the
-  present thread on these come from mailbox release, including overwritten and superseded frames.
+  present thread on, mailbox release counts overwritten and superseded frames as drops and successful copies as
+  shown. A direct frame counts once as shown when encoded. These counters do not distinguish direct hits.
 
 Recording uses fixed counters on the allocator and closed list. Only the queue and presenter publish relaxed atomic
 counts. Off, each counting site tests the flag. Ordinary draws do no extra work.
@@ -669,6 +672,24 @@ queue's completion to the thread, which shows a frame that much later. Not measu
 M1 run in its pull request. With `0`, none of it: the code at
 `0b26fda`. Direct3D 11 presents as before, whatever the switch.
 
+`MULLION_D3D12_DIRECT_PRESENT=1` lets the presenter thread ask for one more drawable after a successful copy or
+a direct frame's GPU completion, only while idle. The queue tries the mailbox lock once. It uses that drawable
+only for the same layer generation, size and pixel format, with no frame drawing, ready or held. Otherwise it
+draws into a mailbox texture as usual. The same scale, colour and gamma pass then needs no extra copy on a hit.
+The queue presents with the same minimum duration and keeps the drawable through GPU completion. That frame
+counts toward the two-frame limit. Both paths advance one sequence so a late older frame is dropped.
+
+The 32 ms lifetime starts before acquisition, so a slow call leaves no token. Resize, format, colour space and
+display setting changes invalidate the generation. At Present (including tests), a hidden, minimized, occluded or
+background window, or a monitor change, invalidates the previous window's token. Device loss and teardown disable
+prefetch. The bridge does not expose AppKit's occlusion or active Space notifications to this code. A Space switch
+invisible to Win32 can therefore leave a token usable until expiry.
+
+Needs the Mac run before changing the default. Compare `0` and `1` on Metal 3 and 4 for image and colour parity,
+pacing, `TRANSFER`, GPU time and power, p99 and 1% lows. Resize, change displays and switch Spaces in both directions.
+Check for stale frames and delayed queue retirement, especially with display sync or a minimum duration. A Metal
+capture should show direct frames without the presenter's copy.
+
 Needs the Mac: that the fences stay on time at a Space switch, that frames come back after it, and what the handoff
 costs, are checks on a Mac.
 
@@ -707,7 +728,8 @@ timers and Wine's sleep wakes late. The wait counts in the `HITCH` line's `prese
 
 `MULLION_DISPLAY_SYNC=1` turns the layer's display sync on, so Metal shows each present at a refresh: no tearing, at
 the cost of a present that waits for the display. It applies only where the presenter's thread takes the drawables,
-so that wait holds up no command buffer and no fence. Elsewhere it is ignored, with a line.
+so the default mailbox path keeps that wait off the game queue. Direct present needs the retirement check above.
+Elsewhere it is ignored, with a line.
 
 What a frame can wait behind, read in the code at `1505f87`:
 

@@ -60,6 +60,38 @@ Presenter::Presenter(
 }
 
 void
+Presenter::enableDirect() {
+  shared_->mailbox.EnableDirect();
+  direct_ = true;
+  static std::atomic_bool said;
+  if (!said.exchange(true))
+    Logger::info("Mullion: directPresent=1");
+}
+
+void
+Presenter::invalidateDrawable() {
+  if (direct_)
+    generation_ = shared_->mailbox.Invalidate();
+}
+
+void
+Presenter::observeWindow(bool occluded) {
+  auto root = GetAncestor(window_, GA_ROOT);
+  auto monitor = occluded || !IsWindowVisible(window_) || IsIconic(root) || GetForegroundWindow() != root
+                     ? nullptr
+                     : MonitorFromWindow(root, MONITOR_DEFAULTTONULL);
+  if (monitor != monitor_) {
+    monitor_ = monitor;
+    invalidateDrawable();
+  }
+}
+
+void
+Presenter::disableDirect() {
+  shared_->mailbox.Invalidate(true);
+}
+
+void
 Presenter::throttle() {
   // two frames ahead of the drawables at most, and 100 ms at most: longer than a drawable takes but at a Space switch,
   // where the game then goes on at about 10 frames a second, dropped, and no fence waits
@@ -93,6 +125,7 @@ bool
 Presenter::changeLayerProperties(
     DXGI_FORMAT format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
 ) {
+  invalidateDrawable();
   bool should_invalidated = colorspace_ != colorspace;
   should_invalidated |= source_format_ != format;
   source_format_ = format;
@@ -112,8 +145,10 @@ bool
 Presenter::changeLayerColorSpace(WMTColorSpace colorspace) {
   bool should_invalidated = colorspace_ != colorspace;
   colorspace_ = colorspace;
-  if (should_invalidated)
+  if (should_invalidated) {
+    invalidateDrawable();
     pso_valid.clear();
+  }
   return should_invalidated;
 }
 
@@ -176,6 +211,7 @@ Presenter::synchronizeLayerProperties() {
   );
 
   if (display_setting_version != display_setting_version_) {
+    invalidateDrawable();
     display_setting_version_ = display_setting_version;
     pso_valid.clear();
   }
@@ -213,7 +249,8 @@ Presenter::synchronizeLayerProperties() {
   if (final_colorspace == WMTColorSpaceHDR_scRGB)
     metadata.edr_scale *= 0.8;
 
-  return {metadata, layer_props_, final_colorspace, gamma_lut_texture_, present_blit_, present_scale_};
+  return {metadata, layer_props_, final_colorspace, gamma_lut_texture_, present_blit_, present_scale_,
+          monitor_ ? generation_ : 0};
 }
 
 template <typename CommandBuffer, typename Encoder>
@@ -232,8 +269,9 @@ Presenter::encodeCommands(
 
   if (drawable_ns)
     *drawable_ns = 0;
-  // MULLION_PRESENT_THREAD: no drawable here; the presenter's thread takes it (presentLoop)
-  const bool deferring = deferred && threaded();
+  bool deferring = deferred && threaded();
+  auto number = ++frames_;
+  present_frames::DrawableKey key{state.generation, width, height, state.layer_props.pixel_format};
   WMT::MetalDrawable drawable{};
   if (deferring) {
     if (!thread_started_) {
@@ -248,9 +286,13 @@ Presenter::encodeCommands(
     }
     if (drawable_ns)
       *drawable_ns = shared_->drawable_wait_ns.exchange(0, std::memory_order_relaxed);
+    if (direct_) {
+      deferred->drawable = shared_->mailbox.TryTakeReadyDrawable(number, key);
+      drawable = deferred->drawable;
+      deferring = !drawable;
+    }
   } else if (layer_)
     drawable = layer_.nextDrawable(drawable_ns);
-  auto number = ++frames_;
   if (drawable)
     drawable.countPresent(statistics_, number);
   if (deferring) {
@@ -275,8 +317,8 @@ Presenter::encodeCommands(
         texture = device_.newTexture(texture_info);
       }
       drawn = texture;
-    });
-    *deferred = {index, number, drawn};
+    }, key);
+    *deferred = {index, number, drawn, {}};
   } else if (!drawable && (!window_target_ || window_target_.width() != width || window_target_.height() != height)) {
     WMTTextureInfo texture_info{};
     texture_info.type = WMTTextureType2D;
@@ -377,6 +419,8 @@ template WMT::MetalDrawable Presenter::encodeCommands(
 
 void
 Presenter::show(const Deferred &deferred, double after) {
+  if (deferred.drawable)
+    return shared_->mailbox.DirectDone();
   shared_->mailbox.Done(deferred.index, deferred.frame, [&](Shared::Payload &payload) { payload.after = after; });
 }
 
@@ -387,7 +431,19 @@ Presenter::presentLoop(std::shared_ptr<Shared> shared) {
   uint64_t dropped = 0, longest_ns = 0;
   auto first_drop = std::chrono::steady_clock::now();
   auto said = first_drop - std::chrono::seconds(1);
-  while (auto taken = shared->mailbox.Wait()) {
+  auto acquire = [&](present_frames::DrawableKey key) -> WMT::Reference<WMT::MetalDrawable> {
+    auto pool = WMT::MakeAutoreleasePool();
+    uint64_t waited = 0;
+    auto drawable = shared->layer.nextDrawable(&waited);
+    shared->drawable_wait_ns.fetch_add(waited, std::memory_order_relaxed);
+    if (!drawable)
+      return {};
+    auto target = drawable.texture();
+    if (target.width() != key.width || target.height() != key.height || target.pixelFormat() != key.format)
+      return {};
+    return drawable;
+  };
+  while (auto taken = shared->mailbox.Wait(acquire)) {
     auto &texture = taken->payload.texture;
     // the frames this present drops were lost while it waited: since its start
     auto began = std::chrono::steady_clock::now();
