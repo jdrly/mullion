@@ -102,6 +102,7 @@ namespace mullion {
      * \param [in] appName Name of the application
      * \returns Default options for the application
      */
+    static bool isSwtor();
     static Config getAppConfig(const std::string& appName);
 
     /**

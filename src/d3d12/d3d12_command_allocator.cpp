@@ -997,6 +997,8 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setColorAttachment(
     uint32_t index, const Rc<Texture> &texture, uint64_t viewId, uint32_t depth_plane
 ) {
   auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
+  if (!index && ctx.device_->scene_scaling)
+    encoder->main_color_rt = ctx.device_->scene_scaling->Find(texture.ptr());
   encoder->colors[index].attachment = texture->view(viewId);
   encoder->colors[index].depth_plane = depth_plane;
   encoder->colors[index].load_action = WMTLoadActionLoad;

@@ -18,7 +18,10 @@
 
 #pragma once
 
+#include "d3d12_scene_scale.hpp"
 #include "mullion_texture.hpp"
+#include <memory>
+#include <vector>
 #include "mullion_transfer_stats.hpp"
 #include "mullion_scaler.hpp"
 #include "mullion_command_constants.hpp"
@@ -148,7 +151,18 @@ struct TessellationBatch {
   }
 };
 
+struct SceneTarget {
+  class MTLD3D12Device *device = nullptr;
+  ~SceneTarget();
+  scene::Size size;
+  Rc<SpatialScaler> scaler;
+  WMT::Reference<WMT::Texture> scaled_texture, native_texture;
+};
+
 struct RenderEncoderData : EncoderData {
+  std::shared_ptr<SceneTarget> main_color_rt, main_depth_rt;
+  uint8_t scene_scale_flags = 0;
+  std::vector<uint16_t> scene_command_sizes;
   EncoderData *previous;
   std::array<RenderEncoderColorAttachmentData, 8> colors;
   RenderEncoderDepthAttachmentData depth;
@@ -203,6 +217,7 @@ struct RenderEncoderData : EncoderData {
 };
 
 struct BlitEncoderData : EncoderData {
+  bool reads_main_color = false;
   wmtcmd_blit_nop cmd_head;
   wmtcmd_base *cmd_tail;
 };

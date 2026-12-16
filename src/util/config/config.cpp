@@ -40,8 +40,14 @@ namespace mullion {
   using ProfileList = std::vector<std::pair<const char*, Config>>;
 
 
+  static constexpr auto swtorProfile = R"((^|/|\\)swtor_RC2\.exe$)";
+
+  bool Config::isSwtor() {
+    return std::regex_search(env::getExePath(), std::regex(swtorProfile, std::regex::extended | std::regex::icase));
+  }
+
   const static ProfileList g_profiles = {{
-    { R"((^|/|\\)swtor_RC2\.exe$)", {{
+    { swtorProfile, {{
       { "d3d12.raytracing",   "False" },
     }} },
     { R"(\\SONIC_X_SHADOW_GENERATIONS\.exe$)", {{

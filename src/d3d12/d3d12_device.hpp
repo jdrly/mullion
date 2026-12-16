@@ -682,6 +682,7 @@ public:
   D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
   uint32_t slot_mask = 0;
   uint32_t rtv_mask = 0, dsv_mask = 0;
+  bool depth_enabled = false;
   // a pipeline whose DSVFormat is unknown but that tests depth or stencil tests the view bound, whatever its format
   // (dsv_mask has both planes): its variants take the format (RenderTargets)
   bool dsv_any_format = false;
@@ -763,6 +764,26 @@ struct MTLD3D12SamplerKeyHash {
 class MTLD3D12Device : public ID3D12Device15 {
 public:
   virtual WMT::Device GetMTLDevice() = 0;
+  struct SceneScaling {
+    double scale;
+    mullion::mutex mutex;
+    const void *swapchain = nullptr;
+    scene::Size size;
+    Rc<SpatialScaler> scaler;
+    struct Candidate {
+      bool depth;
+      std::shared_ptr<SceneTarget> target;
+    };
+    std::unordered_map<Texture *, Candidate> candidates;
+
+    explicit SceneScaling(double scale) : scale(scale) {}
+    void Resize(MTLD3D12Device *device, const void *owner, uint32_t width, uint32_t height);
+    void Pair(MTLD3D12Device *device, Texture *texture, Candidate &candidate);
+    void Add(MTLD3D12Device *device, Texture *texture, bool depth);
+    void Remove(MTLD3D12Device *device, Texture *texture);
+    std::shared_ptr<SceneTarget> Find(Texture *texture);
+  };
+  std::unique_ptr<SceneScaling> scene_scaling;
   allocation::WorkingSet working_set;
   static bool LimitAllocations();
   static HRESULT RefuseAllocation();

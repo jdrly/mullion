@@ -35,6 +35,7 @@ are set.
 
 | Variable | Default | What it does | Off restores |
 |---|---|---|---|
+| `MULLION_SWTOR_SCENE_SCALE` | `0` | For `swtor_RC2.exe` only, a decimal from `0.50` to `0.95` renders the 3D scene at that fraction of each dimension. MetalFX restores the swap chain resolution before UI draws or the final copy with UI hidden. | Native scene and UI, without scene textures or a scene scaler. |
 | `MULLION_LAYER_WAIT` | `1` | `1`: a present that changes its layer (size, pixel format, scale, colour space) waits for the main thread to set the change, as upstream does. `0`: it goes on, the main thread sets the change later in the order asked (`src/winemetal/unix/layer.c`), and the present draws to the size of the drawable it got. Read once per swap chain. | `1` is upstream's behaviour |
 | `MULLION_PRESENT_THREAD` | `1` | `1`: a Direct3D 12 present draws its frame into a texture of the presenter's own on the queue's command buffer, which commits without a drawable; once it completes, the presenter's thread takes the drawable, copies the frame into it and presents it ([§ The presenter's thread](#the-presenters-thread)). A `nextDrawable` that blocks then holds up no command buffer and no fence; frames the thread can't show in time are dropped, newest kept. `0`: the queue's commit thread takes the drawable and presents in the frame's own command buffer, as before. Read once per swap chain; Direct3D 11 isn't affected. Default on, unlike other behaviour changes: its off value is the defect, a ~1.2 s stall of every fence at each switch away from the window's Space, which SWTOR's DX12 client turns into a crash | The drawable on the commit thread, and the stall at a Space switch (an A/B, or a way out) |
 | `MULLION_D3D12_DIRECT_PRESENT` | off (only `1` turns it on) | Let a Direct3D 12 queue draw straight into an available drawable when the mailbox is idle ([§ The presenter's thread](#the-presenters-thread)). Read once per swap chain. Requires `MULLION_PRESENT_THREAD=1` and a Metal layer. No effect on GDI or Direct3D 11 | Off keeps the mailbox copy and takes no drawable ahead of time |
@@ -75,6 +76,10 @@ removed with `DXGI_ERROR_DEVICE_HUNG`. A release build doesn't have it.
 | Line | When | Where it lands | Who reads it |
 |---|---|---|---|
 | `Mullion: session <version> (jdrly/mullion swtor-on-mac) d3d12 fl= metal4= shaderMetal= airconv= codegen=` | With `MULLION_SESSION_HEADER=1`, once per process, at the first `D3D12CreateDevice` on a Mullion adapter, a probe included, before its feature level is checked | `d3d12.log` (Wine's output, `wine.log` in the app), at `info` | The app's session report; me, first in every log |
+| `MetalFX: scene … to … scale=… Metal …` | Scene scaler setup or resize | `d3d12.log` at `info` | Confirms dimensions and backend |
+| `MetalFX: invalid MULLION_SWTOR_SCENE_SCALE, expected 0.50 to 0.95` | Once for an invalid setting | `d3d12.log` at `warn` | Explains disabled scaling |
+| `MetalFX: no scene scaler, rendering at native resolution` | Scaler creation failed | `d3d12.log` at `warn` | Explains fallback |
+| `MetalFX: presenting directly at native resolution` | Whole-frame scaling would be redundant | `d3d12.log` at `info` | Confirms direct presentation |
 | `Mullion: discards=1` | Once at the first `DiscardResource` or `BeginRenderPass` with `MULLION_D3D12_DISCARDS=1` | `d3d12.log` at `info` | Me, to confirm discard handling is enabled |
 | `Mullion: skipReadBarriers=1` | Once at the first unbundled `ResourceBarrier` with `MULLION_D3D12_SKIP_READ_BARRIERS=1` | `d3d12.log` at `info` | Confirms the optimization is enabled |
 | `Mullion: d3d12.raytracing=False` | Once when the profile or user configuration disables ray tracing. An explicit feature variable bypasses this line. The earlier `Found built-in config:` lists profile defaults before overrides. | `d3d12.log` at `info` | Me, to check which capability report the game got |
@@ -135,6 +140,23 @@ removed with `DXGI_ERROR_DEVICE_HUNG`. A release build doesn't have it.
 | `MULLION-RANGE call= what= given= limit= action=dropped` | With `MULLION_D3D12_CHECK_RANGES=1`, the first time each check drops a call or a view, or binds a root view as the null buffer, once per process ([§ Ranges](#ranges)) | `d3d12.log` (`wine.log`), at `warn` | Me: a call the game made with numbers past its resource |
 | `MULLION-RANGE call=Shader what= given= action=checked` | With `MULLION_D3D12_GUARD_STATIC_RANGES=1` or `MULLION_D3D12_CHECK_RANGES=1`, the first time the device reads that shaders failed a check of a kind (`staticRange`, `rootView`, `descriptorIndex`): at a `STATS` line, or when the device ends. Once per kind per process ([§ Ranges](#ranges)) | `d3d12.log` (`wine.log`), at `warn` | Me: the game reached past a view where only the GPU could see it |
 | `RANGE <Call>=n …` | With `MULLION_STATS=1` and `MULLION_D3D12_CHECK_RANGES=1` or `MULLION_D3D12_GUARD_STATIC_RANGES=1`, a section after `STATS` for a window in which a check dropped a call, or shaders counted a failed check (`Shader<Kind>`): how many, by call | `d3d12.log` (`wine.log`), at `warn` | Me: how often, which the `MULLION-RANGE` line doesn't say |
+
+### MetalFX scene and swap chain scaling
+
+Keep the game at native resolution. For example, `MULLION_SWTOR_SCENE_SCALE=0.75` at 3840 × 2160 gives
+`MetalFX: scene 2880x1620 to 3840x2160 scale=0.75 Metal 4` at setup and resize (Metal 3 with
+`MULLION_D3D12_METAL4=0`). The device reads the setting once. An invalid value warns once with
+`MetalFX: invalid MULLION_SWTOR_SCENE_SCALE, expected 0.50 to 0.95` and leaves scaling off. A scaler creation
+failure reports `MetalFX: no scene scaler, rendering at native resolution`.
+
+This experiment assumes a single swap chain of at least 1280 × 720, a matching committed single-sample RGBA8
+color target and a D24S8 depth target, each with one mip. Scaled dimensions round to even pixels. A full color clear
+or depth-enabled draw marks scene work. Stencil alone and partial color clears keep UI native. Offscreen passes keep the native depth
+allocation, including when it is larger than the screen. Check maps, previews and Alt+Z after changing resolution.
+
+The independent whole-frame option `MULLION_METALFX_SPATIAL_SWAPCHAIN=1` skips the output texture and scaler
+when neither output dimension exceeds the back buffer's. It logs `MetalFX: presenting directly at native resolution`.
+At lower game resolutions that option can still upscale the UI along with the scene.
 
 ### The session header
 
