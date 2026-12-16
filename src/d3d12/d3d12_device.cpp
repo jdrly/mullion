@@ -55,6 +55,7 @@ namespace mullion {
 // its frame time is measured (docs/swtor/README.md). Read once per process; it is a compile flag, so the shader
 // cache keys on it
 static sw::Switch<bool> kGuardStaticRanges{"MULLION_D3D12_GUARD_STATIC_RANGES", false, sw::exactlyOne};
+static sw::Switch<double> kSceneScale{"MULLION_SWTOR_SCENE_SCALE", 0, scene::Parse};
 static sw::Switch<bool> kQueueResidency{"MULLION_D3D12_QUEUE_RESIDENCY", false, sw::exactlyOne};
 static sw::Switch<bool> kAsyncArchive{"MULLION_D3D12_ASYNC_ARCHIVE", false, sw::exactlyOne};
 
@@ -530,6 +531,17 @@ public:
       ERR("Failed to create MTLResidencySet: ", err.description().getUTF8String());
       return E_FAIL;
     }
+    static const double scale = [] {
+      auto raw = sw::processRegistry().requested(kSceneScale.name());
+      if (raw.empty() || raw == "0" || !Config::isSwtor())
+        return 0.0;
+      auto value = kSceneScale();
+      if (!value)
+        WARN("MetalFX: invalid MULLION_SWTOR_SCENE_SCALE, expected 0.50 to 0.95");
+      return value;
+    }();
+    if (scale && GetMTLDevice().supportsFXSpatialScaler())
+      scene_scaling = std::make_unique<SceneScaling>(scale);
     format_inspector_.Inspect(GetMTLDevice());
     keep_structure_inputs = Config::getInstance().getOption<bool>("d3d12.keepAccelerationStructureInputs", true);
     emulate_depth_bounds = Config::getInstance().getOption<bool>("d3d12.emulateDepthBounds", true);

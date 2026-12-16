@@ -397,7 +397,16 @@ public:
     return S_OK;
   }
 
+  void
+  RetireScaler() {
+    if (metalfx_scaler_)
+      EndAfterWorkInFlight(device_, [scaler = std::move(metalfx_scaler_), output = std::move(upscaled_)] {});
+  }
+
   ~MTLD3D12SwapChain() {
+    if (device_->scene_scaling)
+      device_->scene_scaling->Resize(device_, this, 0, 0);
+    RetireScaler();
     if (!fullscreen_desc_.Windowed)
       static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
     if (presenter->direct()) {
@@ -889,34 +898,38 @@ public:
       info.width = uint32_t(backbuffer_desc.Width * scale_factor);
       info.height = uint32_t(backbuffer_desc.Height * scale_factor);
       presenter->upscaleOutputSize(uint32_t(backbuffer_desc.Width), backbuffer_desc.Height, info.width, info.height);
-      info.depth = 1;
-      info.array_length = 1;
-      info.type = WMTTextureType2D;
-      info.mipmap_level_count = 1;
-      info.sample_count = 1;
-      info.usage = WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite | WMTTextureUsageRenderTarget);
-      info.options = WMTResourceOptions(WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked);
-      upscaled = device_->GetMTLDevice().newTexture(info);
-      WMTFXSpatialScalerInfo scaler_info{
-          .color_format = color->pixelFormat(),
-          .output_format = color->pixelFormat(),
-          .input_width = uint32_t(backbuffer_desc.Width),
-          .input_height = backbuffer_desc.Height,
-          .output_width = info.width,
-          .output_height = info.height,
-      };
-      if (upscaled)
-        scaler = new SpatialScaler(device_->GetMTLDevice(), scaler_info, device_->UsesMetal4());
-      if (!upscaled || !scaler->scaler()) {
-        WARN("MetalFX: no spatial scaler for ", backbuffer_desc.Width, "x", backbuffer_desc.Height, " to ", info.width,
-             "x", info.height, "; presenting without it");
-        scaler = nullptr;
-        upscaled = {};
+      if (!scene::Upscales(backbuffer_desc.Width, backbuffer_desc.Height, info.width, info.height)) {
+        Logger::info("MetalFX: presenting directly at native resolution");
       } else {
-        Logger::info(str::format(
-            "MetalFX: spatial upscaling ", backbuffer_desc.Width, "x", backbuffer_desc.Height, " to ", info.width, "x",
-            info.height, device_->UsesMetal4() ? " (Metal 4)" : ""
-        ));
+        info.depth = 1;
+        info.array_length = 1;
+        info.type = WMTTextureType2D;
+        info.mipmap_level_count = 1;
+        info.sample_count = 1;
+        info.usage = WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite | WMTTextureUsageRenderTarget);
+        info.options = WMTResourceOptions(WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked);
+        upscaled = device_->GetMTLDevice().newTexture(info);
+        WMTFXSpatialScalerInfo scaler_info{
+            .color_format = color->pixelFormat(),
+            .output_format = color->pixelFormat(),
+            .input_width = uint32_t(backbuffer_desc.Width),
+            .input_height = backbuffer_desc.Height,
+            .output_width = info.width,
+            .output_height = info.height,
+        };
+        if (upscaled)
+          scaler = new SpatialScaler(device_->GetMTLDevice(), scaler_info, device_->UsesMetal4());
+        if (!upscaled || !scaler->scaler()) {
+          WARN("MetalFX: no spatial scaler for ", backbuffer_desc.Width, "x", backbuffer_desc.Height, " to ", info.width,
+               "x", info.height, "; presenting without it");
+          scaler = nullptr;
+          upscaled = {};
+        } else {
+          Logger::info(str::format(
+              "MetalFX: spatial upscaling ", backbuffer_desc.Width, "x", backbuffer_desc.Height, " to ", info.width, "x",
+              info.height, device_->UsesMetal4() ? " (Metal 4)" : ""
+          ));
+        }
       }
     }
 
@@ -924,6 +937,9 @@ public:
     backbuffer_desc_ = backbuffer_desc;
     backbuffers_ = std::move(backbuffers);
     present_queues_ = std::move(present_queues);
+    if (device_->scene_scaling)
+      device_->scene_scaling->Resize(device_, this, desc.Width, desc.Height);
+    RetireScaler();
     metalfx_scaler_ = std::move(scaler);
     upscaled_ = std::move(upscaled);
     // the first of the new buffers is the next to be presented
@@ -993,8 +1009,8 @@ public:
         LayerSupportEDR()
     );
     // the target scaled as MetalFX scales the buffer: a window the picture keeps its size in has its own size
-    double width = settings_.target_width * (upscaled_ ? double(upscaled_.width()) / desc_.Width : scale_factor),
-           height = settings_.target_height * (upscaled_ ? double(upscaled_.height()) / desc_.Height : scale_factor);
+    double width = settings_.target_width * (upscaled_ ? double(upscaled_.width()) / desc_.Width : 1.0),
+           height = settings_.target_height * (upscaled_ ? double(upscaled_.height()) / desc_.Height : 1.0);
     if (presenter->changeLayerProperties(desc_.Format, target_color_space, width, height, desc_.SampleDesc.Count)) {
       // TODO(d3d12): flush command queue
     }

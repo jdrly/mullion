@@ -276,7 +276,92 @@ WithinSlices(UINT first, UINT count, UINT length) {
   return first < length && count <= length - first;
 }
 
+SceneTarget::~SceneTarget() {
+  if (device)
+    device->UnregisterResidency(scaled_texture);
+}
+
+void
+MTLD3D12Device::SceneScaling::Pair(MTLD3D12Device *device, Texture *texture, Candidate &candidate) {
+  if (!scaler || !size.Matches(texture->info().width, texture->info().height, candidate.depth))
+    return;
+  WMTTextureInfo info{};
+  info.type = WMTTextureType2D;
+  info.width = size.scaled_width;
+  info.height = size.scaled_height;
+  info.depth = info.array_length = info.mipmap_level_count = info.sample_count = 1;
+  info.options = WMTResourceOptions(WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked);
+  info.pixel_format = candidate.depth ? WMTPixelFormatDepth32Float_Stencil8 : WMTPixelFormatRGBA8Unorm;
+  info.usage = WMTTextureUsage(WMTTextureUsageRenderTarget |
+                               (candidate.depth ? WMTTextureUsagePixelFormatView : WMTTextureUsageShaderRead));
+  auto target = std::make_shared<SceneTarget>();
+  target->scaled_texture = device->GetMTLDevice().newTexture(info);
+  if (!target->scaled_texture || FAILED(device->RegisterResidency(target->scaled_texture)))
+    return;
+  target->device = device;
+  target->native_texture = texture->current()->texture();
+  target->size = size;
+  target->scaler = scaler;
+  candidate.target = std::move(target);
+}
+
+void
+MTLD3D12Device::SceneScaling::Resize(MTLD3D12Device *device, const void *owner, uint32_t width, uint32_t height) {
+  std::unique_lock lock(mutex);
+  if (swapchain && swapchain != owner)
+    return;
+  swapchain = width ? owner : nullptr;
+  auto old = std::move(scaler);
+  std::vector<std::shared_ptr<SceneTarget>> retired;
+  size = scene::Dimensions(width, height, scale);
+  if (size.width) {
+    WMTFXSpatialScalerInfo info{WMTPixelFormatRGBA8Unorm, WMTPixelFormatRGBA8Unorm,
+                                size.scaled_width, size.scaled_height, width, height};
+    scaler = new SpatialScaler(device->GetMTLDevice(), info, device->UsesMetal4());
+    if (!scaler->scaler() || !scaler->fence()) {
+      scaler = nullptr;
+      WARN("MetalFX: no scene scaler, rendering at native resolution");
+    } else {
+      Logger::info(str::format("MetalFX: scene ", size.scaled_width, "x", size.scaled_height, " to ", width, "x",
+                               height, " scale=", scale, device->UsesMetal4() ? " Metal 4" : " Metal 3"));
+    }
+  }
+  for (auto &[texture, candidate] : candidates) {
+    if (candidate.target)
+      retired.push_back(std::move(candidate.target));
+    Pair(device, texture, candidate);
+  }
+  lock.unlock();
+  if (old)
+    EndAfterWorkInFlight(device, [old = std::move(old), retired = std::move(retired)] {});
+}
+
+void
+MTLD3D12Device::SceneScaling::Add(MTLD3D12Device *device, Texture *texture, bool depth) {
+  std::lock_guard lock(mutex);
+  auto &candidate = candidates[texture];
+  candidate.depth = depth;
+  Pair(device, texture, candidate);
+}
+
+void
+MTLD3D12Device::SceneScaling::Remove(MTLD3D12Device *device, Texture *texture) {
+  std::unique_lock lock(mutex);
+  auto node = candidates.extract(texture);
+  lock.unlock();
+  if (node && node.mapped().target)
+    EndAfterWorkInFlight(device, [target = std::move(node.mapped().target)] {});
+}
+
+std::shared_ptr<SceneTarget>
+MTLD3D12Device::SceneScaling::Find(Texture *texture) {
+  std::lock_guard lock(mutex);
+  auto it = candidates.find(texture);
+  return it == candidates.end() ? nullptr : it->second.target;
+}
+
 class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
+  bool scene_candidate_ = false;
   D3D12_RESOURCE_DESC desc_;
   D3D12_HEAP_PROPERTIES heap_props_;
   D3D12_HEAP_FLAGS heap_flags_;
@@ -327,6 +412,17 @@ public:
 
     if (!desc_.MipLevels)
       desc_.MipLevels = texture_info.mipmap_level_count;
+
+    if (device_->scene_scaling && !back_buffer && !pHeap && !pTexture && !Reserved &&
+        desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc_.DepthOrArraySize == 1 &&
+        desc_.SampleDesc.Count == 1 && desc_.MipLevels == 1 && desc_.Width >= 1280 && desc_.Height >= 720) {
+      if (desc_.Format == DXGI_FORMAT_R8G8B8A8_UNORM && (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
+        texture_info.usage = WMTTextureUsage(texture_info.usage | WMTTextureUsageShaderWrite);
+        scene_candidate_ = true;
+      } else if ((desc_.Format == DXGI_FORMAT_D24_UNORM_S8_UINT || desc_.Format == DXGI_FORMAT_R24G8_TYPELESS) &&
+                 (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+        scene_candidate_ = true;
+    }
 
     if (Reserved) {
       if (desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
@@ -438,10 +534,14 @@ public:
       offset += size_and_align.size;
     }
 
+    if (scene_candidate_)
+      device_->scene_scaling->Add(device_, texture.ptr(), desc_.Format != DXGI_FORMAT_R8G8B8A8_UNORM);
     return S_OK;
   };
 
   ~MTLD3D12Texture() {
+    if (scene_candidate_ && texture)
+      device_->scene_scaling->Remove(device_, texture.ptr());
     EndAfterWorkInFlight(device_, [device = device_, texture = std::move(texture)] {
       for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
         if (storage->current() && !storage->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))

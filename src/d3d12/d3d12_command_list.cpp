@@ -734,7 +734,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
     PredicatedPasses(MTLD3D12GraphicsCommandListImpl *list, transfer::Event reason) :
         allocator(list->allocator_.ptr()) {
-      if (stats::on)
+      if (stats::on || allocator->device_->scene_scaling)
         previous = std::exchange(allocator->helper_reason_, reason);
       if (!list->predication_region_)
         return;
@@ -747,7 +747,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     }
 
     ~PredicatedPasses() {
-      if (stats::on)
+      if (stats::on || allocator->device_->scene_scaling)
         allocator->helper_reason_ = previous;
       if (!predicate)
         return;
@@ -1257,6 +1257,10 @@ public:
           color->load_action = WMTLoadActionClear;
           color->clear_color = cleared.clear_color;
         }
+        if (!i && clear->main_color_rt) {
+          clear->main_color_rt.reset();
+          clear->scene_scale_flags &= ~scene::kClearsMainColor;
+        }
         cleared = {};
         textures[i] = nullptr;
       }
@@ -1272,6 +1276,8 @@ public:
             render->stencil.load_action = WMTLoadActionClear;
             render->stencil.clear_stencil = clear->stencil.clear_stencil;
           }
+          clear->main_depth_rt.reset();
+          clear->scene_scale_flags &= ~scene::kUses3DDepth;
           clear->depth = {};
           clear->stencil = {};
           textures.back() = nullptr;
@@ -1437,6 +1443,17 @@ public:
       }
 
       FoldClears(render);
+      if (auto &scaling = device_->scene_scaling) {
+        if (targets_[0])
+          render->main_color_rt = scaling->Find(rtvs[0].Texture);
+        if (targets_.back())
+          render->main_depth_rt = scaling->Find(dsv.Texture);
+        if (render->main_color_rt && effective_rtvs == 1u + !!targets_.back() &&
+            (!targets_.back() || (render->main_depth_rt &&
+                                  render->main_depth_rt->scaler == render->main_color_rt->scaler)))
+          render->scene_scale_flags = scene::Flags(render->colors[0].load_action == WMTLoadActionClear,
+                                                 pso_graphics_->dsv_mask);
+      }
       Overlap(render, targets_);
 
       dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
@@ -2848,6 +2865,9 @@ public:
     } else if (!PreBlit())
       return;
 
+    if (device_->scene_scaling && pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
+      TagSceneCopy(static_cast<MTLD3D12Resource *>(pSrc->pResource));
+
     uint32_t src_level = 0, src_slice = 0, src_planar = 0;
     uint32_t dst_level = 0, dst_slice = 0, dst_planar = 0;
     D3D12_BOX src_box, full_src_box;
@@ -3095,6 +3115,13 @@ public:
     }
   };
 
+  void
+  TagSceneCopy(MTLD3D12Resource *source) {
+    if (auto target = device_->scene_scaling->Find(source->texture.ptr());
+        target && source->GetDesc().Format == DXGI_FORMAT_R8G8B8A8_UNORM)
+      static_cast<BlitEncoderData *>(allocator_->encoder_current)->reads_main_color = true;
+  }
+
   void STDMETHODCALLTYPE
   CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource) {
     DROP_IF_BUNDLED();
@@ -3118,6 +3145,9 @@ public:
         return;
     } else if (!PreBlit())
       return;
+
+    if (device_->scene_scaling && pSrc->texture)
+      TagSceneCopy(pSrc);
 
     auto count = [&](transfer::Event path) {
       if (!stats::on)
@@ -3984,6 +4014,8 @@ public:
       return;
     }
     auto encoder_info = JoinableClear(AttachmentDesc);
+    if (encoder_info && encoder_info->main_color_rt)
+      encoder_info = nullptr;
     if (encoder_info && (encoder_info->depth.attachment || encoder_info->stencil.attachment ||
                          ClearTextures(encoder_info, AttachmentDesc.Texture)))
       encoder_info = nullptr;
@@ -3991,6 +4023,10 @@ public:
       encoder_info = StartClearPass(AttachmentDesc);
     if (!clears_.empty() && clears_.back().pass == encoder_info)
       clears_.back().textures.back() = AttachmentDesc.Texture;
+    if (device_->scene_scaling) {
+      encoder_info->main_depth_rt = device_->scene_scaling->Find(AttachmentDesc.Texture);
+      encoder_info->scene_scale_flags = scene::Flags(false, CheckedFlags);
+    }
     // a clear pass joins a depth clear only while it has none
     if (GPUErrorDetail())
       encoder_info->targets += TargetLabel(" ds=", AttachmentDesc);
@@ -4043,7 +4079,10 @@ public:
       return;
     }
     // the first free color of a clear pass of the same size, which has no view of the texture yet
-    auto encoder_info = JoinableClear(AttachmentDesc);
+    auto main_color = device_->scene_scaling ? device_->scene_scaling->Find(AttachmentDesc.Texture) : nullptr;
+    auto encoder_info = main_color ? nullptr : JoinableClear(AttachmentDesc);
+    if (encoder_info && encoder_info->main_color_rt)
+      encoder_info = nullptr;
     unsigned slot = 0;
     if (encoder_info) {
       while (slot < std::size(encoder_info->colors) && encoder_info->colors[slot].attachment)
@@ -4057,6 +4096,10 @@ public:
     }
     if (!clears_.empty() && clears_.back().pass == encoder_info)
       clears_.back().textures[slot] = AttachmentDesc.Texture;
+    if (main_color) {
+      encoder_info->main_color_rt = std::move(main_color);
+      encoder_info->scene_scale_flags = scene::Flags(true, 0);
+    }
     auto &rt = encoder_info->colors[slot];
     if (GPUErrorDetail() && !rt.attachment)
       encoder_info->targets += TargetLabel(str::format(" rt", slot, "="), AttachmentDesc);

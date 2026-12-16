@@ -206,6 +206,10 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     return Metal4 && inside;
   }
   WMT::Reference<WMT::Fence> fence_;
+  std::shared_ptr<SceneTarget> scene_scaled_active_;
+  std::shared_ptr<SceneTarget> pending_depth_;
+  double pending_depth_value_ = 0;
+  std::optional<uint32_t> pending_stencil_;
   // the clock of the timestamps the queue's work writes: Metal 3 samples nanoseconds, a Metal 4 counter heap ticks
   // (MTLDevice.h queryTimestampFrequency: "the frequency of the GPU timestamp in ticks per second")
   uint64_t timestamp_frequency_ = kGPUTimestampFrequency;
@@ -520,13 +524,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       return false;
     switch (pass->type) {
     case EncoderType::Null:
-    case EncoderType::Clear:
-    case EncoderType::Blit:
     case EncoderType::Compute:
     case EncoderType::Resolve:
       return true;
-    case EncoderType::Render:
-      return !static_cast<const RenderEncoderData *>(pass)->omitted;
+    case EncoderType::Blit:
+      return !static_cast<const BlitEncoderData *>(pass)->reads_main_color;
+    case EncoderType::Clear:
+    case EncoderType::Render: {
+      auto data = static_cast<const RenderEncoderData *>(pass);
+      return !data->omitted && !data->main_color_rt && !data->main_depth_rt;
+    }
     case EncoderType::ComputeParts:
       return !static_cast<const ComputePartsEncoderData *>(pass)->indirect;
     // a flag of the command buffer's, which EncodeParallel carries to the next where it ends one
@@ -576,6 +583,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         b->overlap == PassOverlap::Ordered || a->stamps || b->stamps)
       return false;
     auto x = static_cast<const RenderEncoderData *>(a), y = static_cast<const RenderEncoderData *>(b);
+    if (!scene::Continues(x, y) || x->main_color_rt != y->main_color_rt || x->main_depth_rt != y->main_depth_rt)
+      return false;
     auto same = [](auto &p, auto &q) {
       return p.attachment.texture().handle == q.attachment.texture().handle &&
              (!p.attachment || (p.level == q.level && p.slice == q.slice && p.depth_plane == q.depth_plane &&
@@ -947,6 +956,9 @@ private:
   std::shared_ptr<GPURecordChecks> own_checks_;
 
   struct InflightCommandBuffer {
+    std::vector<std::shared_ptr<SceneTarget>> scene_targets;
+    Rc<SpatialScaler> present_scaler;
+    WMT::Reference<WMT::Texture> present_output;
     WMT::Reference<MetalCommandBuffer> cmdbuf{};
     WMT::Reference<WMT::Buffer> sparse_mappings{};
     std::shared_ptr<Gate> gate{};
@@ -1977,6 +1989,38 @@ public:
               taken.push_back({stamp->heap, stamp->query});
           }
         }
+        if (device_->scene_scaling) {
+          auto render = current->type == EncoderType::Render || current->type == EncoderType::Clear
+                            ? static_cast<RenderEncoderData *>(current) : nullptr;
+          bool scaled = render && scene::IsScaledScenePass(render);
+          bool native = render && render->main_color_rt && (!scaled || render->main_color_rt != scene_scaled_active_);
+          bool reads = current->type == EncoderType::Blit && static_cast<BlitEncoderData *>(current)->reads_main_color;
+          if (scene::NeedsUpscale(!!scene_scaled_active_, native, reads)) {
+            assert(!open.encoder.handle);
+            auto &target = *scene_scaled_active_;
+            auto fence = target.scaler->fence();
+            auto begin = cmdbuf.blitCommandEncoder();
+            WaitAll([&](WMT::Fence wait) { begin.waitForFence(wait); });
+            begin.updateFence(fence);
+            begin.endEncoding();
+            cmdbuf.encodeSpatialScale(target.scaler->scaler(), target.scaled_texture, target.native_texture, fence);
+            auto end = cmdbuf.blitCommandEncoder();
+            end.waitForFence(fence);
+            end.updateFence(WMT::Fence(fence_));
+            end.endEncoding();
+            scope.inflight->scene_targets.push_back(std::move(scene_scaled_active_));
+          }
+          if (scaled)
+            scene_scaled_active_ = render->main_color_rt;
+          if (render && render->main_depth_rt && !scaled && current->type == EncoderType::Clear &&
+              render->depth.attachment && render->depth.load_action == WMTLoadActionClear) {
+            pending_depth_ = render->main_depth_rt;
+            pending_depth_value_ = render->depth.clear_depth;
+            pending_stencil_.reset();
+            if (render->stencil.attachment && render->stencil.load_action == WMTLoadActionClear)
+              pending_stencil_ = render->stencil.clear_stencil;
+          }
+        }
         // what a pass of Metal's waits for and updates, in the order the passes are submitted. one of none orders the
         // next where it is Ordered (a list's end, MTLD3D12GraphicsCommandList's Close)
         PassSync sync;
@@ -2287,7 +2331,10 @@ public:
       // a pass the next goes on in (`keep`, Continues) leaves its encoder open, which then ends with the next's draws
       // and updates the first pass's fence
       auto draw = [&](auto &encoder) {
-        encoder.encodeCommands(&data->cmd_head);
+        if (scene::IsScaledScenePass(data))
+          scene::EncodeScaledCommands(encoder, data->main_color_rt->size, data->cmd_head, data->scene_command_sizes);
+        else
+          encoder.encodeCommands(&data->cmd_head);
         open.scissors += data->scissors, open.viewports += data->viewports;
         if (keep)
           return;
@@ -2349,6 +2396,31 @@ public:
         render_pass_info.render_target_width = data->render_target_width;
         render_pass_info.render_target_height = data->render_target_height;
         render_pass_info.visibility_buffer = data->visibility_buffer;
+        if (scene::IsScaledScenePass(data)) {
+          auto &color = *data->main_color_rt;
+          inflight.scene_targets.push_back(data->main_color_rt);
+          render_pass_info.colors[0].texture = color.scaled_texture;
+          render_pass_info.render_target_width = color.size.scaled_width;
+          render_pass_info.render_target_height = color.size.scaled_height;
+          if (auto &depth = data->main_depth_rt) {
+            inflight.scene_targets.push_back(depth);
+            if (data->depth.attachment)
+              render_pass_info.depth.texture = depth->scaled_texture;
+            if (data->stencil.attachment)
+              render_pass_info.stencil.texture = depth->scaled_texture;
+            if (pending_depth_ == depth && data->depth.attachment) {
+              if (data->depth.load_action == WMTLoadActionLoad) {
+                render_pass_info.depth.load_action = WMTLoadActionClear;
+                render_pass_info.depth.clear_depth = pending_depth_value_;
+              }
+              if (pending_stencil_ && data->stencil.attachment && data->stencil.load_action == WMTLoadActionLoad) {
+                render_pass_info.stencil.load_action = WMTLoadActionClear;
+                render_pass_info.stencil.clear_stencil = *pending_stencil_;
+              }
+              pending_depth_.reset();
+            }
+          }
+        }
       }
       // its work before it, and that of the passes that go on in it
       auto befores = [&](auto &&each) {
@@ -3108,6 +3180,8 @@ public:
     Trace("Present");
     FLIGHT_HEAVY(Present, "queue %p: Present %llu", this, number);
     auto scope = StartCommitting();
+    scene_scaled_active_.reset();
+    pending_depth_.reset();
     auto &cmdbuf = scope.inflight->cmdbuf;
     if (!cmdbuf) {
       if constexpr (!Metal4)
@@ -3150,6 +3224,8 @@ public:
     // is done (as the D3D11 swap chain does)
     WMT::Texture source = g->texture->view(shown).texture;
     if (scaler && upscaled) {
+      scope.inflight->present_scaler = scaler;
+      scope.inflight->present_output = upscaled;
       auto begin = cmdbuf.blitCommandEncoder();
       DetailLabel(begin, "upscale");
       WaitAll([&](WMT::Fence fence) { begin.waitForFence(fence); });

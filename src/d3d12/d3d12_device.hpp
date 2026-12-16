@@ -763,6 +763,26 @@ struct MTLD3D12SamplerKeyHash {
 class MTLD3D12Device : public ID3D12Device15 {
 public:
   virtual WMT::Device GetMTLDevice() = 0;
+  struct SceneScaling {
+    double scale;
+    mullion::mutex mutex;
+    const void *swapchain = nullptr;
+    scene::Size size;
+    Rc<SpatialScaler> scaler;
+    struct Candidate {
+      bool depth;
+      std::shared_ptr<SceneTarget> target;
+    };
+    std::unordered_map<Texture *, Candidate> candidates;
+
+    explicit SceneScaling(double scale) : scale(scale) {}
+    void Resize(MTLD3D12Device *device, const void *owner, uint32_t width, uint32_t height);
+    void Pair(MTLD3D12Device *device, Texture *texture, Candidate &candidate);
+    void Add(MTLD3D12Device *device, Texture *texture, bool depth);
+    void Remove(MTLD3D12Device *device, Texture *texture);
+    std::shared_ptr<SceneTarget> Find(Texture *texture);
+  };
+  std::unique_ptr<SceneScaling> scene_scaling;
   allocation::WorkingSet working_set;
   static bool LimitAllocations();
   static HRESULT RefuseAllocation();
