@@ -1490,7 +1490,8 @@ public:
     info.depth_write_enabled = false;
     info.front_stencil.enabled = false;
     info.back_stencil.enabled = false;
-    if (pDesc->DepthStencilState.DepthEnable) {
+    depth_enabled = pDesc->DepthStencilState.DepthEnable;
+    if (depth_enabled) {
       info.depth_compare_function = kCompareFunctionMap[pDesc->DepthStencilState.DepthFunc];
       info.depth_write_enabled = pDesc->DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
     }

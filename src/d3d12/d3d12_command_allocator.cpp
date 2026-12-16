@@ -997,10 +997,8 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setColorAttachment(
     uint32_t index, const Rc<Texture> &texture, uint64_t viewId, uint32_t depth_plane
 ) {
   auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
-  if (!index && ctx.helper_reason_ == transfer::Clear && ctx.device_->scene_scaling) {
+  if (!index && ctx.device_->scene_scaling)
     encoder->main_color_rt = ctx.device_->scene_scaling->Find(texture.ptr());
-    encoder->scene_scale_flags = scene::Flags(true, 0);
-  }
   encoder->colors[index].attachment = texture->view(viewId);
   encoder->colors[index].depth_plane = depth_plane;
   encoder->colors[index].load_action = WMTLoadActionLoad;
@@ -1029,10 +1027,6 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setDepthStencilAttachment(
     encoder->stencil.attachment = texture->view(viewId);
     encoder->stencil.load_action = WMTLoadActionLoad;
     encoder->stencil.store_action = WMTStoreActionStore;
-  }
-  if (ctx.helper_reason_ == transfer::Clear && ctx.device_->scene_scaling) {
-    encoder->main_depth_rt = ctx.device_->scene_scaling->Find(texture.ptr());
-    encoder->scene_scale_flags = scene::Flags(false, dsv_flag);
   }
   encoder->dsv_planar_flags = dsv_flag;
   encoder->render_target_width = std::min<uint32_t>(encoder->render_target_width, texture->width(viewId));

@@ -79,6 +79,11 @@ Flags(bool clears_color, unsigned depth_stencil_mask) {
   return (clears_color ? kClearsMainColor : 0) | (depth_stencil_mask & 1 ? kUses3DDepth : 0);
 }
 
+inline uint8_t
+DrawFlags(bool depth_enabled, unsigned bound_planes) {
+  return Flags(false, depth_enabled ? bound_planes : 0);
+}
+
 template <typename Pass>
 bool
 IsScaledScenePass(const Pass *pass) {
@@ -121,16 +126,6 @@ EncodeScaledCommands(auto &encoder, const Size &size, wmtcmd_render_nop head, st
                      static_cast<WMTScissorRect *>(cmd.scissor_rects.ptr) + cmd.rect_count, rects,
                      [&](auto r) { return size.Scissor(r); });
       cmd.scissor_rects.set(rects);
-      break;
-    }
-    case WMTRenderCommandSetViewport: {
-      auto &v = reinterpret_cast<wmtcmd_render_setviewport *>(copy)->viewport;
-      v = size.Viewport(v);
-      break;
-    }
-    case WMTRenderCommandSetScissorRect: {
-      auto &r = reinterpret_cast<wmtcmd_render_setscissorrect *>(copy)->scissor_rect;
-      r = size.Scissor(r);
       break;
     }
     }

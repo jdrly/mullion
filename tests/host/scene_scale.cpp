@@ -38,8 +38,9 @@ Routing() {
     bool main_color_rt;
     uint8_t scene_scale_flags;
   };
-  Pass world{true, Flags(false, 3)}, color{true, Flags(true, 0)}, depth{true, Flags(false, 1)};
-  Pass ui{true, Flags(false, 0)}, stencil{true, Flags(false, 2)}, map{false, Flags(false, 3)};
+  Pass world{true, DrawFlags(true, 3)}, color{true, Flags(true, 0)}, depth{true, Flags(false, 1)};
+  Pass ui{true, DrawFlags(false, 3)}, stencil{true, Flags(false, 2)}, map{false, DrawFlags(true, 3)};
+  assert(!DrawFlags(true, 0) && !DrawFlags(true, 2) && !DrawFlags(false, 3));
   assert(IsScaledScenePass(&color) && IsScaledScenePass(&depth) && IsScaledScenePass(&world));
   assert(!IsScaledScenePass(&ui) && !IsScaledScenePass(&stencil) && !IsScaledScenePass(&map));
   assert(Continues(&world, &depth) && Continues(&ui, &stencil));
@@ -52,10 +53,14 @@ static void
 Replay() {
   WMTViewport views[]{{-10, 0, 1930, 1100, .1, .9}, {4, 8, 320, 256, 1, 0}};
   WMTScissorRect rects[]{{4, 8, 320, 256}, {1900, 1200, UINT64_MAX, 42}};
-  wmtcmd_render_nop head{WMTRenderCommandNop};
-  wmtcmd_render_setviewports view{WMTRenderCommandSetViewports};
-  wmtcmd_render_setscissorrects rect{WMTRenderCommandSetScissorRects};
-  wmtcmd_render_draw draw{WMTRenderCommandDraw};
+  wmtcmd_render_nop head{};
+  head.type = WMTRenderCommandNop;
+  wmtcmd_render_setviewports view{};
+  view.type = WMTRenderCommandSetViewports;
+  wmtcmd_render_setscissorrects rect{};
+  rect.type = WMTRenderCommandSetScissorRects;
+  wmtcmd_render_draw draw{};
+  draw.type = WMTRenderCommandDraw;
   head.next.set(&view);
   view.viewports.set(views);
   view.viewport_count = 2;

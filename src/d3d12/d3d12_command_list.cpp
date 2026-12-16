@@ -734,7 +734,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
     PredicatedPasses(MTLD3D12GraphicsCommandListImpl *list, transfer::Event reason) :
         allocator(list->allocator_.ptr()) {
-      if (stats::on || allocator->device_->scene_scaling)
+      if (stats::on)
         previous = std::exchange(allocator->helper_reason_, reason);
       if (!list->predication_region_)
         return;
@@ -747,7 +747,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     }
 
     ~PredicatedPasses() {
-      if (stats::on || allocator->device_->scene_scaling)
+      if (stats::on)
         allocator->helper_reason_ = previous;
       if (!predicate)
         return;
@@ -1218,6 +1218,8 @@ public:
             kept[kept_count++] = texture;
       };
       auto folds = [&] {
+        if (clear->main_color_rt && !scene::IsScaledScenePass(render))
+          return false;
         if (clear->render_target_width != render->render_target_width ||
             clear->render_target_height != render->render_target_height ||
             clear->render_target_array_length != render->render_target_array_length ||
@@ -1257,10 +1259,8 @@ public:
           color->load_action = WMTLoadActionClear;
           color->clear_color = cleared.clear_color;
         }
-        if (!i && clear->main_color_rt) {
-          clear->main_color_rt.reset();
-          clear->scene_scale_flags &= ~scene::kClearsMainColor;
-        }
+        if (!i && clear->main_color_rt)
+          render->scene_scale_flags |= scene::kClearsMainColor;
         cleared = {};
         textures[i] = nullptr;
       }
@@ -1442,7 +1442,6 @@ public:
         render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
       }
 
-      FoldClears(render);
       if (auto &scaling = device_->scene_scaling) {
         if (targets_[0])
           render->main_color_rt = scaling->Find(rtvs[0].Texture);
@@ -1451,9 +1450,9 @@ public:
         if (render->main_color_rt && effective_rtvs == 1u + !!targets_.back() &&
             (!targets_.back() || (render->main_depth_rt &&
                                   render->main_depth_rt->scaler == render->main_color_rt->scaler)))
-          render->scene_scale_flags = scene::Flags(render->colors[0].load_action == WMTLoadActionClear,
-                                                 pso_graphics_->dsv_mask);
+          render->scene_scale_flags = scene::DrawFlags(pso_graphics_->depth_enabled, render->dsv_planar_flags);
       }
+      FoldClears(render);
       Overlap(render, targets_);
 
       dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
@@ -1622,8 +1621,8 @@ public:
           metal_viewport[i] = {viewport.TopLeftX, viewport.TopLeftY, viewport.Width,
                                viewport.Height,   viewport.MinDepth, viewport.MaxDepth};
         }
-        *(float *)scale =
-            EnlargeViewports({metal_viewport, count}, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+        if (!scene::IsScaledScenePass(pass))
+          *(float *)scale = EnlargeViewports({metal_viewport, count}, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
         auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setviewports>();
         cmd.type = WMTRenderCommandSetViewports;
         cmd.viewports.set(metal_viewport);
@@ -3436,6 +3435,7 @@ public:
       dirty_state_.set(DirtyState::VertexBuffer);
     if (!pso_graphics_ || pso_graphics_->forced_sample_count != graphics_pso->forced_sample_count ||
         ((pso_graphics_->rtv_mask ^ graphics_pso->rtv_mask) & ((1u << num_rtvs) - 1)) ||
+        (device_->scene_scaling && dsv.Texture && pso_graphics_->depth_enabled != graphics_pso->depth_enabled) ||
         (dsv.Texture && ((pso_graphics_->dsv_mask ^ graphics_pso->dsv_mask) &
                          DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)))))
       allocator_->InvalidateCurrentPass();
