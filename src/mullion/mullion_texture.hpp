@@ -298,6 +298,7 @@ public:
   bool centered = false;
   // each of its samples is two of the resource's (RasterSampleCount)
   bool paired = false;
+  bool scene_candidate = false;
 
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags);
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset = 0);

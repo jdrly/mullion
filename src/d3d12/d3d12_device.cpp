@@ -56,8 +56,18 @@ namespace mullion {
 // cache keys on it
 static sw::Switch<bool> kGuardStaticRanges{"MULLION_D3D12_GUARD_STATIC_RANGES", false, sw::exactlyOne};
 static sw::Switch<double> kSceneScale{"MULLION_SWTOR_SCENE_SCALE", 0, scene::Parse};
-static sw::Switch<bool> kQueueResidency{"MULLION_D3D12_QUEUE_RESIDENCY", false, sw::exactlyOne};
-static sw::Switch<bool> kAsyncArchive{"MULLION_D3D12_ASYNC_ARCHIVE", false, sw::exactlyOne};
+static bool
+QueueResidencyOption(const std::string &raw, const bool &fallback) {
+  return Config::getInstance().getSwitch("d3d12.queueResidency", raw, fallback, sw::exactlyOne);
+}
+
+static bool
+AsyncArchiveOption(const std::string &raw, const bool &fallback) {
+  return Config::getInstance().getSwitch("d3d12.asyncArchive", raw, fallback, sw::exactlyOne);
+}
+
+static sw::Switch<bool> kQueueResidency{"MULLION_D3D12_QUEUE_RESIDENCY", false, QueueResidencyOption};
+static sw::Switch<bool> kAsyncArchive{"MULLION_D3D12_ASYNC_ARCHIVE", false, AsyncArchiveOption};
 
 // jdrly/mullion: ARCHIVEDRAW after STATS (docs/swtor/README.md): the pipelines made at their first draw from the
 // archive in the second (mullion_archive_draw.hpp)

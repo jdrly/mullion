@@ -3442,7 +3442,9 @@ public:
       dirty_state_.set(DirtyState::VertexBuffer);
     if (!pso_graphics_ || pso_graphics_->forced_sample_count != graphics_pso->forced_sample_count ||
         ((pso_graphics_->rtv_mask ^ graphics_pso->rtv_mask) & ((1u << num_rtvs) - 1)) ||
-        (device_->scene_scaling && dsv.Texture && pso_graphics_->depth_enabled != graphics_pso->depth_enabled) ||
+        (device_->scene_scaling && dsv.Texture && pso_graphics_->depth_enabled != graphics_pso->depth_enabled &&
+         allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Render &&
+         static_cast<RenderEncoderData *>(allocator_->encoder_current)->main_color_rt) ||
         (dsv.Texture && ((pso_graphics_->dsv_mask ^ graphics_pso->dsv_mask) &
                          DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)))))
       allocator_->InvalidateCurrentPass();
