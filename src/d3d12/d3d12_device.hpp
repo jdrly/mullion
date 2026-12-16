@@ -779,9 +779,14 @@ public:
     explicit SceneScaling(double scale) : scale(scale) {}
     void Resize(MTLD3D12Device *device, const void *owner, uint32_t width, uint32_t height);
     void Pair(MTLD3D12Device *device, Texture *texture, Candidate &candidate);
+    bool MatchesColorSize(uint32_t width, uint32_t height);
     void Add(MTLD3D12Device *device, Texture *texture, bool depth);
     void Remove(MTLD3D12Device *device, Texture *texture);
-    std::shared_ptr<SceneTarget> Find(Texture *texture);
+    std::shared_ptr<SceneTarget> FindCandidate(Texture *texture);
+    std::shared_ptr<SceneTarget>
+    Find(Texture *texture) {
+      return texture && texture->scene_candidate ? FindCandidate(texture) : nullptr;
+    }
   };
   std::unique_ptr<SceneScaling> scene_scaling;
   allocation::WorkingSet working_set;

@@ -48,7 +48,9 @@ namespace mullion {
 
   const static ProfileList g_profiles = {{
     { swtorProfile, {{
-      { "d3d12.raytracing",   "False" },
+      { "d3d12.raytracing",     "False" },
+      { "d3d12.asyncArchive",   "True" },
+      { "d3d12.queueResidency", "True" },
     }} },
     { R"(\\SONIC_X_SHADOW_GENERATIONS\.exe$)", {{
       { "d3d11.ignoreMapFlagNoWait",   "True" },

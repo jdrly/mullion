@@ -88,6 +88,11 @@ namespace mullion {
       return result;
     }
 
+    template<typename Parser>
+    bool getSwitch(const char* option, const std::string& raw, bool fallback, Parser parser) const {
+      return raw.empty() ? getOption<bool>(option, fallback) : parser(raw, fallback);
+    }
+
     /**
      * \brief Logs option values
      * 

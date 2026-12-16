@@ -1882,9 +1882,12 @@ public:
             viewports += static_cast<RenderEncoderData *>(last)->viewports;
     }
     OpenPass open;
+    const uint32_t *decided = nullptr;
     // a list's passes, and those of the list the queue records on. `kept` goes on in the next list's first
     auto encode = [&](auto &encode, EncoderData *current, MTLD3D12CommandAllocator *allocator,
-                      const EncoderData *kept = nullptr, std::span<EncoderData *const> joined = {}) -> void {
+                      const EncoderData *kept = nullptr, std::span<EncoderData *const> joined = {},
+                      const EncoderData *stop = nullptr, bool single = false,
+                      EncoderData **after = nullptr) -> bool {
       auto records = record_totals_
                          ? static_cast<MTLD3D12CommandAllocatorImpl *>(allocator)->GPURecordsFor(current) : nullptr;
       // records commands on the queue's list, which is free once what it recorded before has run, as are that
@@ -1925,8 +1928,7 @@ public:
           own_checks_ = scope.inflight->records;
         own--;
       };
-      const uint32_t *decided = nullptr;
-      while (current) {
+      while (current && current != stop) {
         // with MULLION_D3D12_ISOLATE set every pass is a command buffer that is waited for, and the trace names each:
         // the last one named is the one the GPU does not finish
         if (isolate) {
@@ -2011,7 +2013,8 @@ public:
             end.waitForFence(fence);
             end.updateFence(WMT::Fence(fence_));
             end.endEncoding();
-            scope.inflight->scene_targets.push_back(std::move(scene_scaled_active_));
+            scene::KeepTarget(scope.inflight->scene_targets, scene_scaled_active_);
+            scene_scaled_active_.reset();
           }
           if (scaled)
             scene_scaled_active_ = render->main_color_rt;
@@ -2051,7 +2054,7 @@ public:
         case EncoderType::Resolve:
           if (!EncodePass<false>(cmdbuf, current, attachment, sparse_mappings, *scope.inflight, records, sync, open,
                                  current == kept && unresolved_.empty(), joined))
-            return;
+            return false;
           // its encoder began with an aliasing barrier the queue carried (OrderAliases)
           order_aliases_ = false;
           break;
@@ -2252,61 +2255,34 @@ public:
             return true;
           });
         }
+        if (single)
+          break;
       }
+      if (after)
+        *after = current;
+      return true;
     };
-    // lists whose every pass encodes on any thread, as many as follow each other: their passes, and what they cost.
-    // not with what keeps state of a slot's own (profiles, GPU records, encoder counts)
-    std::vector<std::pair<EncoderData *, uint64_t>> passes;
-    // which of them goes on in the next list's first, and the passes that go on in a list's last
-    std::vector<char> kept;
-    std::vector<EncoderData *> chain;
     bool parallel = EncodeThreads() > 1 && !profile_ && !record_totals_ && !isolate &&
                     !diag::trace_encoders;
-    for (size_t i = 0; i < recorded.size();) {
-      size_t j = i;
-      uint64_t commands = 0;
-      passes.clear();
-      kept.clear();
-      scene::ParallelRun<SceneTarget> run{scene_scaled_active_, !!pending_depth_};
-      for (; parallel && unresolved_.empty() && j < recorded.size(); j++) {
-        auto first = passes.size();
-        auto pass = recorded[j];
-        auto candidate = run;
-        for (; pass && Parallel(pass, candidate); pass = pass->next) {
-          commands += passes.emplace_back(pass, Commands(pass)).second;
-          kept.push_back(j + 1 < recorded.size() && joins[j + 1] && pass == ends[j].second);
+    scene::SchedulePasses(
+        recorded, ends, joins, parallel, bool(device_->scene_scaling), kParallelCommands, scene_scaled_active_,
+        [&] { return unresolved_.empty(); },
+        [&] { return !!pending_depth_; },
+        [&](const EncoderData *pass, scene::ParallelRun<SceneTarget> &run) { return Parallel(pass, run); },
+        [](const EncoderData *pass) { return pass->type == EncoderType::Render; },
+        [](const EncoderData *pass) { return Commands(pass); },
+        [&](const std::vector<std::pair<EncoderData *, uint64_t>> &passes, const std::vector<char> &kept,
+            uint64_t commands) {
+          if (!EncodeParallel(scope, passes, kept, commands, sparse_mappings))
+            return false;
+          cmdbuf = scope.inflight->cmdbuf;
+          return true;
+        },
+        [&](size_t list, EncoderData *start, const EncoderData *kept, std::span<EncoderData *const> joined,
+            const EncoderData *stop, bool single, EncoderData *&after) {
+          return encode(encode, start, keeps.allocators[list].ptr(), kept, joined, stop, single, &after);
         }
-        if (pass) {
-          for (auto k = first; k < passes.size(); k++)
-            commands -= passes[k].second;
-          passes.resize(first);
-          kept.resize(first);
-          break;
-        }
-        run = std::move(candidate);
-      }
-      // the run's last render pass has no list after it here
-      if (auto last = std::ranges::find(passes.rbegin(), passes.rend(), EncoderType::Render,
-                                        [](auto &pass) { return pass.first->type; });
-          last != passes.rend())
-        kept[passes.rend() - last - 1] = false;
-      if (commands >= kParallelCommands && passes.size() > 1) {
-        if (!EncodeParallel(scope, passes, kept, commands, sparse_mappings))
-          return;
-        cmdbuf = scope.inflight->cmdbuf;
-        scene_scaled_active_ = std::move(run.active);
-        i = j;
-        continue;
-      }
-      // one thread encodes the lists of a run in order, and without encoding threads all of them. a list's last pass
-      // goes on in the first of each list after it that joins, while that first is also its list's last
-      for (j = parallel ? std::max(j, i + 1) : recorded.size(); i < j; i++) {
-        chain.clear();
-        for (auto k = i + 1; k < j && joins[k] && (k == i + 1 || ends[k - 1].first == ends[k - 1].second); k++)
-          chain.push_back(ends[k].first);
-        encode(encode, recorded[i], keeps.allocators[i].ptr(), chain.empty() ? nullptr : ends[i].second, chain);
-      }
-    }
+    );
   };
 
   // encodes a pass of draws, copies, dispatches or a resolve into `cmdbuf`: it needs nothing of the queue's but its
@@ -2402,12 +2378,12 @@ public:
         render_pass_info.visibility_buffer = data->visibility_buffer;
         if (scene::IsScaledScenePass(data)) {
           auto &color = *data->main_color_rt;
-          inflight.scene_targets.push_back(data->main_color_rt);
+          scene::KeepTarget(inflight.scene_targets, data->main_color_rt);
           render_pass_info.colors[0].texture = color.scaled_texture;
           render_pass_info.render_target_width = color.size.scaled_width;
           render_pass_info.render_target_height = color.size.scaled_height;
           if (auto &depth = data->main_depth_rt) {
-            inflight.scene_targets.push_back(depth);
+            scene::KeepTarget(inflight.scene_targets, depth);
             if (data->depth.attachment)
               render_pass_info.depth.texture = depth->scaled_texture;
             if (data->stencil.attachment)

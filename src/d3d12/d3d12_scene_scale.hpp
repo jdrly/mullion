@@ -3,18 +3,20 @@
 #include "../winemetal/winemetal.h"
 #include <dxgiformat.h>
 #include <algorithm>
-#include <memory>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace mullion::scene {
 
 inline bool
 IsColorFormat(DXGI_FORMAT format) {
-  return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
-         format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+  return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_TYPELESS;
 }
 
 inline bool
@@ -88,6 +90,11 @@ Dimensions(uint32_t w, uint32_t h, double scale) {
   return size.scaled_width < w && size.scaled_height < h ? size : Size{};
 }
 
+inline bool
+AcceptsColorCandidate(bool has_swapchain, const Size &size, uint32_t w, uint32_t h) {
+  return w >= 1280 && h >= 720 && (!has_swapchain || size.Matches(w, h, false));
+}
+
 enum : uint8_t { kClearsMainColor = 1, kUses3DDepth = 2 };
 
 inline uint8_t
@@ -149,5 +156,141 @@ struct ParallelRun {
     return true;
   }
 };
+
+template <typename Target>
+inline void
+KeepTarget(std::vector<std::shared_ptr<Target>> &targets, const std::shared_ptr<Target> &target) {
+  if (target && std::ranges::find(targets, target) == targets.end())
+    targets.push_back(target);
+}
+
+template <typename Pass, typename Target, typename CanParallel, typename HasPendingDepth, typename IsParallel,
+          typename IsRender, typename PassCost, typename RunParallel, typename RunSerial>
+inline bool
+SchedulePasses(
+    const std::vector<Pass *> &recorded, const std::vector<std::pair<Pass *, Pass *>> &ends,
+    const std::vector<char> &joins, bool parallel, bool split_passes, uint64_t min_commands,
+    std::shared_ptr<Target> &active, CanParallel &&can_parallel, HasPendingDepth &&has_pending_depth,
+    IsParallel &&is_parallel, IsRender &&is_render, PassCost &&pass_cost, RunParallel &&run_parallel,
+    RunSerial &&run_serial
+) {
+  std::vector<std::pair<Pass *, uint64_t>> passes;
+  std::vector<char> kept;
+  std::vector<Pass *> chain;
+  auto clear_last_kept = [&] {
+    if (auto last = std::ranges::find_if(passes.rbegin(), passes.rend(),
+                                         [&](auto &pass) { return is_render(pass.first); });
+        last != passes.rend())
+      kept[passes.rend() - last - 1] = false;
+  };
+  if (!parallel || !split_passes) {
+    for (size_t i = 0; i < recorded.size();) {
+      size_t j = i;
+      uint64_t commands = 0;
+      passes.clear();
+      kept.clear();
+      ParallelRun<Target> run{active, has_pending_depth()};
+      for (; parallel && can_parallel() && j < recorded.size(); j++) {
+        auto first = passes.size();
+        auto pass = recorded[j];
+        auto candidate = run;
+        for (; pass && is_parallel(pass, candidate); pass = pass->next) {
+          commands += passes.emplace_back(pass, pass_cost(pass)).second;
+          kept.push_back(j + 1 < recorded.size() && joins[j + 1] && pass == ends[j].second);
+        }
+        if (pass) {
+          for (auto k = first; k < passes.size(); k++)
+            commands -= passes[k].second;
+          passes.resize(first);
+          kept.resize(first);
+          break;
+        }
+        run = std::move(candidate);
+      }
+      clear_last_kept();
+      if (commands >= min_commands && passes.size() > 1) {
+        if (!run_parallel(passes, kept, commands))
+          return false;
+        active = std::move(run.active);
+        i = j;
+        continue;
+      }
+      for (j = parallel ? std::max(j, i + 1) : recorded.size(); i < j; i++) {
+        chain.clear();
+        for (auto k = i + 1; k < j && joins[k] && (k == i + 1 || ends[k - 1].first == ends[k - 1].second); k++)
+          chain.push_back(ends[k].first);
+        Pass *after = nullptr;
+        if (!run_serial(i, recorded[i], chain.empty() ? nullptr : ends[i].second, chain, nullptr, false, after))
+          return false;
+      }
+    }
+    return true;
+  }
+  size_t i = 0;
+  Pass *cur = recorded.empty() ? nullptr : recorded[0];
+  auto advance_empty = [&] {
+    while (i < recorded.size() && !cur)
+      cur = ++i < recorded.size() ? recorded[i] : nullptr;
+  };
+  for (advance_empty(); i < recorded.size(); advance_empty()) {
+    size_t j = i;
+    Pass *next = cur;
+    bool reached_first = false;
+    uint64_t commands = 0;
+    passes.clear();
+    kept.clear();
+    ParallelRun<Target> run{active, has_pending_depth()};
+    while (can_parallel() && j < recorded.size()) {
+      if (!next) {
+        if (++j < recorded.size())
+          next = recorded[j];
+        reached_first = false;
+        continue;
+      }
+      if (!is_parallel(next, run))
+        break;
+      if (next == ends[j].first)
+        reached_first = true;
+      commands += passes.emplace_back(next, pass_cost(next)).second;
+      kept.push_back(j + 1 < recorded.size() && joins[j + 1] && next == ends[j].second);
+      next = next->next;
+    }
+    clear_last_kept();
+    if (commands >= min_commands && passes.size() > 1) {
+      if (!run_parallel(passes, kept, commands))
+        return false;
+      active = std::move(run.active);
+      i = j;
+      cur = next;
+      continue;
+    }
+    if (passes.empty()) {
+      Pass *after = nullptr;
+      if (!run_serial(i, cur, nullptr, {}, nullptr, true, after))
+        return false;
+      cur = after;
+      continue;
+    }
+    auto in_span = [&](size_t k) { return k < recorded.size() && (k < j || (k == j && reached_first)); };
+    size_t last_list = j < recorded.size() && (j == i ? next != cur : next != recorded[j]) ? j : j - 1;
+    for (size_t m = i; m <= last_list; m++) {
+      Pass *start = m == i ? cur : recorded[m];
+      Pass *stop = m == j ? next : nullptr;
+      if (start == stop)
+        continue;
+      chain.clear();
+      if (!stop) {
+        for (auto k = m + 1; in_span(k) && joins[k] && (k == m + 1 || ends[k - 1].first == ends[k - 1].second); k++)
+          chain.push_back(ends[k].first);
+      }
+      Pass *after = nullptr;
+      if (!run_serial(m, start, chain.empty() ? nullptr : ends[m].second, chain, stop, false, after))
+        return false;
+    }
+    i = j;
+    cur = next;
+  }
+  return true;
+}
 
 }
