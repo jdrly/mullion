@@ -489,8 +489,6 @@ public:
     assert(encoder_current->type == EncoderType::Render);
     auto encoder = static_cast<RenderEncoderData *>(encoder_current);
     auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    if (scene::IsScaledScenePass(encoder))
-      encoder->scene_command_sizes.push_back(sizeof(cmd_struct));
     encoder->cmd_tail->next.set(storage);
     encoder->cmd_tail = (wmtcmd_base *)storage;
     storage->next.set(nullptr);

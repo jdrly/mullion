@@ -3,9 +3,7 @@
 #include "../winemetal/winemetal.h"
 #include <dxgiformat.h>
 #include <algorithm>
-#include <cstring>
-#include <memory_resource>
-#include <span>
+#include <memory>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -119,36 +117,37 @@ NeedsUpscale(bool active, bool native_color, bool reads_main_color) {
   return active && (native_color || reads_main_color);
 }
 
-inline void
-EncodeScaledCommands(auto &encoder, const Size &size, wmtcmd_render_nop head, std::span<const uint16_t> sizes) {
-  std::pmr::monotonic_buffer_resource scratch;
-  auto tail = &head.next;
-  for (auto bytes : sizes) {
-    auto copy = static_cast<wmtcmd_base *>(std::memcpy(scratch.allocate(bytes, 16), tail->ptr, bytes));
-    tail->set(copy);
-    tail = &copy->next;
-    switch (copy->type) {
-    case WMTRenderCommandSetViewports: {
-      auto &cmd = *reinterpret_cast<wmtcmd_render_setviewports *>(copy);
-      auto views = static_cast<WMTViewport *>(scratch.allocate(sizeof(WMTViewport) * cmd.viewport_count));
-      std::transform(static_cast<WMTViewport *>(cmd.viewports.ptr),
-                     static_cast<WMTViewport *>(cmd.viewports.ptr) + cmd.viewport_count, views,
-                     [&](auto v) { return size.Viewport(v); });
-      cmd.viewports.set(views);
-      break;
-    }
-    case WMTRenderCommandSetScissorRects: {
-      auto &cmd = *reinterpret_cast<wmtcmd_render_setscissorrects *>(copy);
-      auto rects = static_cast<WMTScissorRect *>(scratch.allocate(sizeof(WMTScissorRect) * cmd.rect_count));
-      std::transform(static_cast<WMTScissorRect *>(cmd.scissor_rects.ptr),
-                     static_cast<WMTScissorRect *>(cmd.scissor_rects.ptr) + cmd.rect_count, rects,
-                     [&](auto r) { return size.Scissor(r); });
-      cmd.scissor_rects.set(rects);
-      break;
-    }
-    }
-  }
-  encoder.encodeCommands(&head);
+inline const Size *
+RecordSize(const auto *pass) {
+  return IsScaledScenePass(pass) ? &pass->main_color_rt->size : nullptr;
 }
+
+inline bool
+SetsPendingDepth(const auto *pass, bool clear, bool scaled) {
+  return clear && !scaled && pass->main_depth_rt && pass->depth.attachment &&
+         pass->depth.load_action == WMTLoadActionClear;
+}
+
+template <typename Target>
+struct ParallelRun {
+  std::shared_ptr<Target> active;
+  bool pending_depth;
+
+  static bool
+  AddBlit(bool reads_main_color) {
+    return !reads_main_color;
+  }
+
+  bool
+  Add(const auto *pass, bool clear) {
+    bool scaled = IsScaledScenePass(pass);
+    bool native = pass->main_color_rt && (!scaled || pass->main_color_rt != active);
+    if (NeedsUpscale(!!active, native, false) || (scaled && pending_depth) || SetsPendingDepth(pass, clear, scaled))
+      return false;
+    if (scaled)
+      active = pass->main_color_rt;
+    return true;
+  }
+};
 
 }

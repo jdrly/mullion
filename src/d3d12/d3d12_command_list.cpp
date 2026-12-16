@@ -1204,6 +1204,7 @@ public:
   // predication, settling and the like keep it where it is. a clear that stays keeps the older ones of its textures too
   void
   FoldClears(RenderEncoderData *render) {
+    assert(!render->viewports && !render->scissors);
     std::array<const Texture *, 2 * (D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1)> kept{};
     size_t kept_count = 0;
     for (auto pending = clears_.size(); pending--;) {
@@ -1616,13 +1617,16 @@ public:
         ((float *)scale)[2 + 2 * i] = num_viewports ? viewport.Height : pass->render_target_height;
       }
       if (num_viewports) {
+        auto size = scene::RecordSize(pass);
         auto metal_viewport = allocator_->AllocateCommandData<WMTViewport>(count);
         for (auto i = 0u; i < count; i++) {
           auto &viewport = viewports[i < num_viewports ? i : 0];
           metal_viewport[i] = {viewport.TopLeftX, viewport.TopLeftY, viewport.Width,
                                viewport.Height,   viewport.MinDepth, viewport.MaxDepth};
+          if (size)
+            metal_viewport[i] = size->Viewport(metal_viewport[i]);
         }
-        if (!scene::IsScaledScenePass(pass))
+        if (!size)
           *(float *)scale = EnlargeViewports({metal_viewport, count}, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
         auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setviewports>();
         cmd.type = WMTRenderCommandSetViewports;
@@ -1641,6 +1645,7 @@ public:
       // Metal wants scissors within the pass
       auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
       LONG width = pass->render_target_width, height = pass->render_target_height;
+      auto size = scene::RecordSize(pass);
       auto metal_scissors = allocator_->AllocateCommandData<WMTScissorRect>(count);
       for (auto i = 0u; i < count; i++) {
         if (i < num_scissors && i < num_viewports) {
@@ -1654,6 +1659,8 @@ public:
           LONG bottom =
               std::clamp(std::min(d3d_rect.bottom, LONG(std::floor(viewport.TopLeftY + viewport.Height))), top, height);
           metal_scissors[i] = {uint32_t(left), uint32_t(top), uint32_t(right - left), uint32_t(bottom - top)};
+          if (size)
+            metal_scissors[i] = size->Scissor(metal_scissors[i]);
         } else {
           metal_scissors[i] = {};
         }

@@ -68,47 +68,71 @@ Routing() {
   assert(!NeedsUpscale(false, true, true) && !NeedsUpscale(true, false, false));
 }
 
+struct Target {
+  Size size = Dimensions(1920, 1080, .75);
+};
+
+struct Render {
+  std::shared_ptr<Target> main_color_rt;
+  uint8_t scene_scale_flags;
+  std::shared_ptr<Target> main_depth_rt;
+  struct {
+    bool attachment = false;
+    WMTLoadAction load_action = WMTLoadActionLoad;
+  } depth{};
+};
+
 static void
-Replay() {
-  WMTViewport views[]{{-10, 0, 1930, 1100, .1, .9}, {4, 8, 320, 256, 1, 0}};
-  WMTScissorRect rects[]{{4, 8, 320, 256}, {1900, 1200, UINT64_MAX, 42}};
-  wmtcmd_render_nop head{};
-  head.type = WMTRenderCommandNop;
-  wmtcmd_render_setviewports view{};
-  view.type = WMTRenderCommandSetViewports;
-  wmtcmd_render_setscissorrects rect{};
-  rect.type = WMTRenderCommandSetScissorRects;
-  wmtcmd_render_draw draw{};
-  draw.type = WMTRenderCommandDraw;
-  head.next.set(&view);
-  view.viewports.set(views);
-  view.viewport_count = 2;
-  view.next.set(&rect);
-  rect.scissor_rects.set(rects);
-  rect.rect_count = 2;
-  rect.next.set(&draw);
-  draw.vertex_count = 17;
-  uint16_t sizes[]{sizeof(view), sizeof(rect), sizeof(draw)};
-  struct Probe {
-    void encodeCommands(const wmtcmd_render_nop *head) {
-      auto v = static_cast<wmtcmd_render_setviewports *>(head->next.ptr);
-      auto r = static_cast<wmtcmd_render_setscissorrects *>(v->next.ptr);
-      auto views = static_cast<WMTViewport *>(v->viewports.ptr);
-      auto rects = static_cast<WMTScissorRect *>(r->scissor_rects.ptr);
-      assert(views[0].originX == 0 && views[0].width == 1440 && views[0].height == 810);
-      assert(views[0].znear == .1 && views[0].zfar == .9 && views[1].znear == 1);
-      assert(views[1].originX == 3 && views[1].originY == 6 && views[1].height == 192);
-      assert(rects[0].x == 3 && rects[0].y == 6 && rects[0].width == 240 && rects[0].height == 192);
-      assert(rects[1].x == 1425 && rects[1].y == 810 && rects[1].width == 15 && !rects[1].height);
-      assert(static_cast<wmtcmd_render_draw *>(r->next.ptr)->vertex_count == 17);
-    }
-  } probe;
-  for (int i = 0; i < 2; ++i) {
-    EncodeScaledCommands(probe, Dimensions(1920, 1080, .75), head, sizes);
-    assert(head.next.ptr == &view && view.next.ptr == &rect && rect.next.ptr == &draw);
-    assert(view.viewports.ptr == views && rect.scissor_rects.ptr == rects);
-    assert(views[0].originX == -10 && views[1].height == 256 && rects[1].width == UINT64_MAX);
-  }
+ParallelRuns() {
+  auto color = std::make_shared<Target>(), depth = std::make_shared<Target>();
+  Render world{color, DrawFlags(true, 3), depth}, ui{color, DrawFlags(false, 3), depth};
+  Render clear{color, Flags(true, 0), nullptr}, other{std::make_shared<Target>(), Flags(true, 0), nullptr};
+  Render depth_clear{nullptr, Flags(false, 1), depth, {true, WMTLoadActionClear}};
+  ParallelRun<Target> run{};
+  auto candidate = run;
+  assert(candidate.Add(&world, false) && !candidate.Add(&ui, false));
+  assert(!run.active);
+  assert(run.Add(&clear, true) && run.Add(&world, false) && run.Add(&world, false));
+  assert(run.active == color && !run.Add(&other, true) && run.active == color);
+  assert(run.AddBlit(false) && !run.AddBlit(true));
+  assert(!run.Add(&ui, false));
+  run.active.reset();
+  assert(run.Add(&ui, false) && run.Add(&ui, false) && !run.active);
+  assert(!run.AddBlit(true));
+  assert(!run.Add(&depth_clear, true));
+  run.pending_depth = true;
+  assert(run.Add(&ui, false) && !run.Add(&world, false) && !run.Add(&clear, true));
+  run = {color, false};
+  assert(run.Add(&world, false) && run.Add(&world, false));
+  depth_clear.depth.load_action = WMTLoadActionLoad;
+  assert(run.Add(&depth_clear, true));
+  depth_clear.depth = {false, WMTLoadActionClear};
+  assert(run.Add(&depth_clear, true));
+}
+
+static void
+RecordRectangles() {
+  Render pass{std::make_shared<Target>(), DrawFlags(true, 3), nullptr};
+  WMTViewport view{-10, 0, 1930, 1100, .1, .9};
+  WMTScissorRect rect{1900, 1200, UINT64_MAX, 42};
+  auto size = RecordSize(&pass);
+  assert(size);
+  pass.scene_scale_flags |= kClearsMainColor;
+  assert(RecordSize(&pass) == size);
+  auto v = size->Viewport(view);
+  auto r = size->Scissor(rect);
+  assert(v.originX == 0 && v.width == 1440 && v.height == 810 && v.znear == .1 && v.zfar == .9);
+  assert(r.x == 1425 && r.y == 810 && r.width == 15 && !r.height);
+  v = size->Viewport({4, 8, 320, 256, 1, 0});
+  r = size->Scissor({4, 8, 320, 256});
+  assert(v.originX == 3 && v.originY == 6 && v.width == 240 && v.height == 192 && v.znear == 1 && !v.zfar);
+  assert(r.x == 3 && r.y == 6 && r.width == 240 && r.height == 192);
+  assert(size->Scissor({2, 0, 1, 1}).width == 0);
+  pass.scene_scale_flags = DrawFlags(false, 3);
+  assert(!RecordSize(&pass));
+  pass.main_color_rt.reset();
+  pass.scene_scale_flags = DrawFlags(true, 3);
+  assert(!RecordSize(&pass));
 }
 
 int
@@ -116,6 +140,7 @@ main() {
   SwitchAndSizes();
   Formats();
   Routing();
-  Replay();
+  ParallelRuns();
+  RecordRectangles();
   std::puts("scene scale passed");
 }
