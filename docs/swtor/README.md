@@ -77,6 +77,7 @@ removed with `DXGI_ERROR_DEVICE_HUNG`. A release build doesn't have it.
 |---|---|---|---|
 | `Mullion: session <version> (jdrly/mullion swtor-on-mac) d3d12 fl= metal4= shaderMetal= airconv= codegen=` | With `MULLION_SESSION_HEADER=1`, once per process, at the first `D3D12CreateDevice` on a Mullion adapter, a probe included, before its feature level is checked | `d3d12.log` (Wine's output, `wine.log` in the app), at `info` | The app's session report; me, first in every log |
 | `MetalFX: scene … to … scale=… Metal …` | Scene scaler setup or resize | `d3d12.log` at `info` | Confirms dimensions and backend |
+| `MetalFX: scene upscale active … to …` | First upscale encoded per scene color target after pairing or resize | `d3d12.log` at `info` | Confirms the queue encoded an upscale |
 | `MetalFX: invalid MULLION_SWTOR_SCENE_SCALE, expected 0.50 to 0.95` | Once for an invalid setting | `d3d12.log` at `warn` | Explains disabled scaling |
 | `MetalFX: no scene scaler, rendering at native resolution` | Scaler creation failed | `d3d12.log` at `warn` | Explains fallback |
 | `MetalFX: presenting directly at native resolution` | Whole-frame scaling would be redundant | `d3d12.log` at `info` | Confirms direct presentation |
@@ -150,7 +151,10 @@ Keep the game at native resolution. For example, `MULLION_SWTOR_SCENE_SCALE=0.75
 failure reports `MetalFX: no scene scaler, rendering at native resolution`.
 
 This experiment assumes a single swap chain of at least 1280 × 720, a matching committed single-sample RGBA8
-color target and a D24S8 depth target, each with one mip. Scaled dimensions round to even pixels. A full color clear
+color target and a D24S8 or D32FS8 depth target, each with one mip. Both can be typeless. MetalFX requires
+RGBA8 UNORM input and output, so sRGB and other non-UNORM render views stay native. The first encoded upscale
+for each paired color target logs `MetalFX: scene upscale active 2880x1620 to 3840x2160` in the example above.
+Scaled dimensions round to even pixels. A full color clear
 or depth-enabled draw marks scene work. Stencil alone and partial color clears keep UI native. Offscreen passes keep the native depth
 allocation, including when it is larger than the screen. Check maps, previews and Alt+Z after changing resolution.
 

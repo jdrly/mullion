@@ -285,6 +285,8 @@ void
 MTLD3D12Device::SceneScaling::Pair(MTLD3D12Device *device, Texture *texture, Candidate &candidate) {
   if (!scaler || !size.Matches(texture->info().width, texture->info().height, candidate.depth))
     return;
+  if (!candidate.depth && !scene::IsScalerFormat(texture->pixelFormat()))
+    return;
   WMTTextureInfo info{};
   info.type = WMTTextureType2D;
   info.width = size.scaled_width;
@@ -299,6 +301,7 @@ MTLD3D12Device::SceneScaling::Pair(MTLD3D12Device *device, Texture *texture, Can
   if (!target->scaled_texture || FAILED(device->RegisterResidency(target->scaled_texture)))
     return;
   target->device = device;
+  target->depth = candidate.depth;
   target->native_texture = texture->current()->texture();
   target->size = size;
   target->scaler = scaler;
@@ -416,11 +419,10 @@ public:
     if (device_->scene_scaling && !back_buffer && !pHeap && !pTexture && !Reserved &&
         desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc_.DepthOrArraySize == 1 &&
         desc_.SampleDesc.Count == 1 && desc_.MipLevels == 1 && desc_.Width >= 1280 && desc_.Height >= 720) {
-      if (desc_.Format == DXGI_FORMAT_R8G8B8A8_UNORM && (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
+      if (scene::IsColorFormat(desc_.Format) && (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
         texture_info.usage = WMTTextureUsage(texture_info.usage | WMTTextureUsageShaderWrite);
         scene_candidate_ = true;
-      } else if ((desc_.Format == DXGI_FORMAT_D24_UNORM_S8_UINT || desc_.Format == DXGI_FORMAT_R24G8_TYPELESS) &&
-                 (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+      } else if (scene::IsDepthFormat(desc_.Format) && (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
         scene_candidate_ = true;
     }
 
@@ -535,7 +537,7 @@ public:
     }
 
     if (scene_candidate_)
-      device_->scene_scaling->Add(device_, texture.ptr(), desc_.Format != DXGI_FORMAT_R8G8B8A8_UNORM);
+      device_->scene_scaling->Add(device_, texture.ptr(), !scene::IsColorFormat(desc_.Format));
     return S_OK;
   };
 

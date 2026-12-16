@@ -1,3 +1,4 @@
+#define COM_NO_WINDOWS_H
 #include "../../src/d3d12/d3d12_scene_scale.hpp"
 #include "../../src/util/util_switch.hpp"
 #include <cassert>
@@ -30,6 +31,24 @@ SwitchAndSizes() {
   assert(!Upscales(1920, 1080, 1920, 1080));
   assert(!Upscales(1920, 1080, 1280, 720));
   assert(Upscales(1920, 1080, 1921, 1080) && Upscales(1920, 1080, 1920, 1081));
+}
+
+static void
+Formats() {
+  assert(IsColorFormat(DXGI_FORMAT_R8G8B8A8_TYPELESS));
+  assert(IsColorFormat(DXGI_FORMAT_R8G8B8A8_UNORM));
+  assert(IsColorFormat(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
+  assert(!IsColorFormat(DXGI_FORMAT_B8G8R8A8_UNORM));
+  assert(!IsColorFormat(DXGI_FORMAT_R32G8X24_TYPELESS));
+  assert(IsDepthFormat(DXGI_FORMAT_R32G8X24_TYPELESS));
+  assert(IsDepthFormat(DXGI_FORMAT_D32_FLOAT_S8X24_UINT));
+  assert(IsDepthFormat(DXGI_FORMAT_D24_UNORM_S8_UINT));
+  assert(IsDepthFormat(DXGI_FORMAT_R24G8_TYPELESS));
+  assert(!IsDepthFormat(DXGI_FORMAT_D32_FLOAT));
+  assert(!IsDepthFormat(DXGI_FORMAT_R8G8B8A8_TYPELESS));
+  assert(IsScalerFormat(WMTPixelFormatRGBA8Unorm));
+  assert(!IsScalerFormat(WMTPixelFormatRGBA8Unorm_sRGB));
+  assert(!IsScalerFormat(WMTPixelFormatRGBA8Uint));
 }
 
 static void
@@ -95,6 +114,7 @@ Replay() {
 int
 main() {
   SwitchAndSizes();
+  Formats();
   Routing();
   Replay();
   std::puts("scene scale passed");

@@ -1447,7 +1447,8 @@ public:
           render->main_color_rt = scaling->Find(rtvs[0].Texture);
         if (targets_.back())
           render->main_depth_rt = scaling->Find(dsv.Texture);
-        if (render->main_color_rt && effective_rtvs == 1u + !!targets_.back() &&
+        if (render->main_color_rt && scene::IsScalerFormat(rtvs[0].Texture->pixelFormat(rtvs[0].View)) &&
+            effective_rtvs == 1u + !!targets_.back() &&
             (!targets_.back() || (render->main_depth_rt &&
                                   render->main_depth_rt->scaler == render->main_color_rt->scaler)))
           render->scene_scale_flags = scene::DrawFlags(pso_graphics_->depth_enabled, render->dsv_planar_flags);
@@ -3116,8 +3117,7 @@ public:
 
   void
   TagSceneCopy(MTLD3D12Resource *source) {
-    if (auto target = device_->scene_scaling->Find(source->texture.ptr());
-        target && source->GetDesc().Format == DXGI_FORMAT_R8G8B8A8_UNORM)
+    if (auto target = device_->scene_scaling->Find(source->texture.ptr()); target && !target->depth)
       static_cast<BlitEncoderData *>(allocator_->encoder_current)->reads_main_color = true;
   }
 
@@ -4098,7 +4098,8 @@ public:
       clears_.back().textures[slot] = AttachmentDesc.Texture;
     if (main_color) {
       encoder_info->main_color_rt = std::move(main_color);
-      encoder_info->scene_scale_flags = scene::Flags(true, 0);
+      if (scene::IsScalerFormat(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View)))
+        encoder_info->scene_scale_flags = scene::Flags(true, 0);
     }
     auto &rt = encoder_info->colors[slot];
     if (GPUErrorDetail() && !rt.attachment)
