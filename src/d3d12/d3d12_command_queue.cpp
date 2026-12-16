@@ -2004,6 +2004,9 @@ public:
             begin.updateFence(fence);
             begin.endEncoding();
             cmdbuf.encodeSpatialScale(target.scaler->scaler(), target.scaled_texture, target.native_texture, fence);
+            if (!target.upscale_logged.test_and_set(std::memory_order_relaxed))
+              Logger::info(str::format("MetalFX: scene upscale active ", target.size.scaled_width, "x",
+                                       target.size.scaled_height, " to ", target.size.width, "x", target.size.height));
             auto end = cmdbuf.blitCommandEncoder();
             end.waitForFence(fence);
             end.updateFence(WMT::Fence(fence_));

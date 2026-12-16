@@ -20,6 +20,7 @@
 
 #include "d3d12_scene_scale.hpp"
 #include "mullion_texture.hpp"
+#include <atomic>
 #include <memory>
 #include <vector>
 #include "mullion_transfer_stats.hpp"
@@ -154,6 +155,8 @@ struct TessellationBatch {
 struct SceneTarget {
   class MTLD3D12Device *device = nullptr;
   ~SceneTarget();
+  bool depth = false;
+  std::atomic_flag upscale_logged{};
   scene::Size size;
   Rc<SpatialScaler> scaler;
   WMT::Reference<WMT::Texture> scaled_texture, native_texture;

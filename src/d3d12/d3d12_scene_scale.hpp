@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../winemetal/winemetal.h"
+#include <dxgiformat.h>
 #include <algorithm>
 #include <cstring>
 #include <memory_resource>
@@ -11,6 +12,23 @@
 #include <string>
 
 namespace mullion::scene {
+
+inline bool
+IsColorFormat(DXGI_FORMAT format) {
+  return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+         format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+}
+
+inline bool
+IsDepthFormat(DXGI_FORMAT format) {
+  return format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || format == DXGI_FORMAT_R32G8X24_TYPELESS ||
+         format == DXGI_FORMAT_D24_UNORM_S8_UINT || format == DXGI_FORMAT_R24G8_TYPELESS;
+}
+
+inline bool
+IsScalerFormat(WMTPixelFormat format) {
+  return format == WMTPixelFormatRGBA8Unorm;
+}
 
 inline double
 Parse(const std::string &text, const double &fallback) {
