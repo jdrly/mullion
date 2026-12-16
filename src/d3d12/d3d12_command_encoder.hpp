@@ -165,7 +165,6 @@ struct SceneTarget {
 struct RenderEncoderData : EncoderData {
   std::shared_ptr<SceneTarget> main_color_rt, main_depth_rt;
   uint8_t scene_scale_flags = 0;
-  std::vector<uint16_t> scene_command_sizes;
   EncoderData *previous;
   std::array<RenderEncoderColorAttachmentData, 8> colors;
   RenderEncoderDepthAttachmentData depth;

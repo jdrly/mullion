@@ -519,7 +519,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
 
   // a pass EncodePass encodes with nothing of the queue's: no timestamps, no resolver words read back, no wait
   static bool
-  Parallel(const EncoderData *pass) {
+  Parallel(const EncoderData *pass, scene::ParallelRun<SceneTarget> &run) {
     if (pass->stamps)
       return false;
     switch (pass->type) {
@@ -528,11 +528,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     case EncoderType::Resolve:
       return true;
     case EncoderType::Blit:
-      return !static_cast<const BlitEncoderData *>(pass)->reads_main_color;
+      return run.AddBlit(static_cast<const BlitEncoderData *>(pass)->reads_main_color);
     case EncoderType::Clear:
     case EncoderType::Render: {
       auto data = static_cast<const RenderEncoderData *>(pass);
-      return !data->omitted && !data->main_color_rt && !data->main_depth_rt;
+      return !data->omitted && run.Add(data, pass->type == EncoderType::Clear);
     }
     case EncoderType::ComputeParts:
       return !static_cast<const ComputePartsEncoderData *>(pass)->indirect;
@@ -2015,8 +2015,7 @@ public:
           }
           if (scaled)
             scene_scaled_active_ = render->main_color_rt;
-          if (render && render->main_depth_rt && !scaled && current->type == EncoderType::Clear &&
-              render->depth.attachment && render->depth.load_action == WMTLoadActionClear) {
+          if (render && scene::SetsPendingDepth(render, current->type == EncoderType::Clear, scaled)) {
             pending_depth_ = render->main_depth_rt;
             pending_depth_value_ = render->depth.clear_depth;
             pending_stencil_.reset();
@@ -2050,8 +2049,8 @@ public:
         case EncoderType::Compute:
         case EncoderType::ComputeParts:
         case EncoderType::Resolve:
-          if (!EncodePass(cmdbuf, current, attachment, sparse_mappings, *scope.inflight, records, sync, open,
-                          current == kept && unresolved_.empty(), joined))
+          if (!EncodePass<false>(cmdbuf, current, attachment, sparse_mappings, *scope.inflight, records, sync, open,
+                                 current == kept && unresolved_.empty(), joined))
             return;
           // its encoder began with an aliasing barrier the queue carried (OrderAliases)
           order_aliases_ = false;
@@ -2268,10 +2267,12 @@ public:
       uint64_t commands = 0;
       passes.clear();
       kept.clear();
+      scene::ParallelRun<SceneTarget> run{scene_scaled_active_, !!pending_depth_};
       for (; parallel && unresolved_.empty() && j < recorded.size(); j++) {
         auto first = passes.size();
         auto pass = recorded[j];
-        for (; pass && Parallel(pass); pass = pass->next) {
+        auto candidate = run;
+        for (; pass && Parallel(pass, candidate); pass = pass->next) {
           commands += passes.emplace_back(pass, Commands(pass)).second;
           kept.push_back(j + 1 < recorded.size() && joins[j + 1] && pass == ends[j].second);
         }
@@ -2282,6 +2283,7 @@ public:
           kept.resize(first);
           break;
         }
+        run = std::move(candidate);
       }
       // the run's last render pass has no list after it here
       if (auto last = std::ranges::find(passes.rbegin(), passes.rend(), EncoderType::Render,
@@ -2292,6 +2294,7 @@ public:
         if (!EncodeParallel(scope, passes, kept, commands, sparse_mappings))
           return;
         cmdbuf = scope.inflight->cmdbuf;
+        scene_scaled_active_ = std::move(run.active);
         i = j;
         continue;
       }
@@ -2310,6 +2313,7 @@ public:
   // fences (`sync`), so the encoding threads run it too (EncodeParallel). `attachment` is the caller's: a Metal 4 pass
   // may start with the sample the pass before it ended with, which the bridge writes into it. false when the device
   // is lost
+  template <bool ParallelEncoding>
   bool
   EncodePass(
       MetalCommandBuffer cmdbuf, EncoderData *current, WMTSampleBufferAttachmentInfo &attachment,
@@ -2334,10 +2338,7 @@ public:
       // a pass the next goes on in (`keep`, Continues) leaves its encoder open, which then ends with the next's draws
       // and updates the first pass's fence
       auto draw = [&](auto &encoder) {
-        if (scene::IsScaledScenePass(data))
-          scene::EncodeScaledCommands(encoder, data->main_color_rt->size, data->cmd_head, data->scene_command_sizes);
-        else
-          encoder.encodeCommands(&data->cmd_head);
+        encoder.encodeCommands(&data->cmd_head);
         open.scissors += data->scissors, open.viewports += data->viewports;
         if (keep)
           return;
@@ -2411,7 +2412,7 @@ public:
               render_pass_info.depth.texture = depth->scaled_texture;
             if (data->stencil.attachment)
               render_pass_info.stencil.texture = depth->scaled_texture;
-            if (pending_depth_ == depth && data->depth.attachment) {
+            if (!ParallelEncoding && pending_depth_ == depth && data->depth.attachment) {
               if (data->depth.load_action == WMTLoadActionLoad) {
                 render_pass_info.depth.load_action = WMTLoadActionClear;
                 render_pass_info.depth.clear_depth = pending_depth_value_;
@@ -2740,13 +2741,13 @@ public:
     std::atomic<bool> lost = false;
     // the application's events open on each part's command buffer: the first part's are the slot's, and each later
     // part's become the slot's with its command buffer
-    std::vector<diag::DebugGroups> groups(parts);
+    std::vector<InflightCommandBuffer> workers(parts - 1);
     auto part = [&](unsigned k) {
-      InflightCommandBuffer unused;
+      auto &inflight = k ? workers[k - 1] : *scope.inflight;
       WMTSampleBufferAttachmentInfo unsampled{};
       OpenPass render;
       std::vector<EncoderData *> chain;
-      auto &open = k ? groups[k] : scope.inflight->groups;
+      auto &open = inflight.groups;
       for (auto i = bounds[k]; i < bounds[k + 1] && !lost; i++) {
         if (diag::events && !render.encoder.handle)
           open.Enter(buffers[k], queue_events_ + (passes[i].first->event_path ? passes[i].first->event_path : ""));
@@ -2758,8 +2759,8 @@ public:
             if (!kept[q])
               break;
           }
-        if (!EncodePass(buffers[k], passes[i].first, unsampled, sparse_mappings, unused, nullptr, syncs[i], render,
-                        kept[i], chain))
+        if (!EncodePass<true>(buffers[k], passes[i].first, unsampled, sparse_mappings, inflight, nullptr, syncs[i], render,
+                              kept[i], chain))
           lost = true;
       }
     };
@@ -2792,7 +2793,8 @@ public:
       if (k + 1 < parts) {
         scope.End();
         scope.Start(std::move(buffers[k + 1]));
-        scope.inflight->groups = std::move(groups[k + 1]);
+        scope.inflight->groups = std::move(workers[k].groups);
+        scope.inflight->scene_targets = std::move(workers[k].scene_targets);
       }
     }
     return !lost;
