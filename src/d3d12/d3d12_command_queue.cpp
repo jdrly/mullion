@@ -1882,6 +1882,7 @@ public:
             viewports += static_cast<RenderEncoderData *>(last)->viewports;
     }
     OpenPass open;
+    const uint32_t *decided = nullptr;
     // a list's passes, and those of the list the queue records on. `kept` goes on in the next list's first
     auto encode = [&](auto &encode, EncoderData *current, MTLD3D12CommandAllocator *allocator,
                       const EncoderData *kept = nullptr, std::span<EncoderData *const> joined = {},
@@ -1927,7 +1928,6 @@ public:
           own_checks_ = scope.inflight->records;
         own--;
       };
-      const uint32_t *decided = nullptr;
       while (current && current != stop) {
         // with MULLION_D3D12_ISOLATE set every pass is a command buffer that is waited for, and the trace names each:
         // the last one named is the one the GPU does not finish
@@ -2265,7 +2265,7 @@ public:
     bool parallel = EncodeThreads() > 1 && !profile_ && !record_totals_ && !isolate &&
                     !diag::trace_encoders;
     scene::SchedulePasses(
-        recorded, ends, joins, parallel, kParallelCommands, scene_scaled_active_,
+        recorded, ends, joins, parallel, bool(device_->scene_scaling), kParallelCommands, scene_scaled_active_,
         [&] { return unresolved_.empty(); },
         [&] { return !!pending_depth_; },
         [&](const EncoderData *pass, scene::ParallelRun<SceneTarget> &run) { return Parallel(pass, run); },

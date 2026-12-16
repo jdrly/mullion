@@ -91,8 +91,8 @@ Dimensions(uint32_t w, uint32_t h, double scale) {
 }
 
 inline bool
-AcceptsCandidate(bool has_swapchain, const Size &size, uint32_t w, uint32_t h, bool depth) {
-  return w >= 1280 && h >= 720 && (!has_swapchain || size.Matches(w, h, depth));
+AcceptsColorCandidate(bool has_swapchain, const Size &size, uint32_t w, uint32_t h) {
+  return w >= 1280 && h >= 720 && (!has_swapchain || size.Matches(w, h, false));
 }
 
 enum : uint8_t { kClearsMainColor = 1, kUses3DDepth = 2 };
@@ -169,22 +169,60 @@ template <typename Pass, typename Target, typename CanParallel, typename HasPend
 inline bool
 SchedulePasses(
     const std::vector<Pass *> &recorded, const std::vector<std::pair<Pass *, Pass *>> &ends,
-    const std::vector<char> &joins, bool parallel, uint64_t min_commands, std::shared_ptr<Target> &active,
-    CanParallel &&can_parallel, HasPendingDepth &&has_pending_depth, IsParallel &&is_parallel, IsRender &&is_render,
-    PassCost &&pass_cost, RunParallel &&run_parallel, RunSerial &&run_serial
+    const std::vector<char> &joins, bool parallel, bool split_passes, uint64_t min_commands,
+    std::shared_ptr<Target> &active, CanParallel &&can_parallel, HasPendingDepth &&has_pending_depth,
+    IsParallel &&is_parallel, IsRender &&is_render, PassCost &&pass_cost, RunParallel &&run_parallel,
+    RunSerial &&run_serial
 ) {
   std::vector<std::pair<Pass *, uint64_t>> passes;
   std::vector<char> kept;
   std::vector<Pass *> chain;
-  if (!parallel) {
-    for (size_t i = 0; i < recorded.size(); i++) {
-      chain.clear();
-      for (auto k = i + 1; k < recorded.size() && joins[k] && (k == i + 1 || ends[k - 1].first == ends[k - 1].second);
-           k++)
-        chain.push_back(ends[k].first);
-      Pass *after = nullptr;
-      if (!run_serial(i, recorded[i], chain.empty() ? nullptr : ends[i].second, chain, nullptr, false, after))
-        return false;
+  auto clear_last_kept = [&] {
+    if (auto last = std::ranges::find_if(passes.rbegin(), passes.rend(),
+                                         [&](auto &pass) { return is_render(pass.first); });
+        last != passes.rend())
+      kept[passes.rend() - last - 1] = false;
+  };
+  if (!parallel || !split_passes) {
+    for (size_t i = 0; i < recorded.size();) {
+      size_t j = i;
+      uint64_t commands = 0;
+      passes.clear();
+      kept.clear();
+      ParallelRun<Target> run{active, has_pending_depth()};
+      for (; parallel && can_parallel() && j < recorded.size(); j++) {
+        auto first = passes.size();
+        auto pass = recorded[j];
+        auto candidate = run;
+        for (; pass && is_parallel(pass, candidate); pass = pass->next) {
+          commands += passes.emplace_back(pass, pass_cost(pass)).second;
+          kept.push_back(j + 1 < recorded.size() && joins[j + 1] && pass == ends[j].second);
+        }
+        if (pass) {
+          for (auto k = first; k < passes.size(); k++)
+            commands -= passes[k].second;
+          passes.resize(first);
+          kept.resize(first);
+          break;
+        }
+        run = std::move(candidate);
+      }
+      clear_last_kept();
+      if (commands >= min_commands && passes.size() > 1) {
+        if (!run_parallel(passes, kept, commands))
+          return false;
+        active = std::move(run.active);
+        i = j;
+        continue;
+      }
+      for (j = parallel ? std::max(j, i + 1) : recorded.size(); i < j; i++) {
+        chain.clear();
+        for (auto k = i + 1; k < j && joins[k] && (k == i + 1 || ends[k - 1].first == ends[k - 1].second); k++)
+          chain.push_back(ends[k].first);
+        Pass *after = nullptr;
+        if (!run_serial(i, recorded[i], chain.empty() ? nullptr : ends[i].second, chain, nullptr, false, after))
+          return false;
+      }
     }
     return true;
   }
@@ -217,10 +255,7 @@ SchedulePasses(
       kept.push_back(j + 1 < recorded.size() && joins[j + 1] && next == ends[j].second);
       next = next->next;
     }
-    if (auto last = std::ranges::find_if(passes.rbegin(), passes.rend(),
-                                         [&](auto &pass) { return is_render(pass.first); });
-        last != passes.rend())
-      kept[passes.rend() - last - 1] = false;
+    clear_last_kept();
     if (commands >= min_commands && passes.size() > 1) {
       if (!run_parallel(passes, kept, commands))
         return false;

@@ -285,8 +285,7 @@ void
 MTLD3D12Device::SceneScaling::Pair(MTLD3D12Device *device, Texture *texture, Candidate &candidate) {
   if (!scaler || !size.Matches(texture->info().width, texture->info().height, candidate.depth))
     return;
-  if (!candidate.depth &&
-      (!scene::IsScalerFormat(texture->pixelFormat()) || !(texture->usage() & WMTTextureUsageShaderWrite)))
+  if (!candidate.depth && !scene::IsScalerFormat(texture->pixelFormat()))
     return;
   WMTTextureInfo info{};
   info.type = WMTTextureType2D;
@@ -341,9 +340,9 @@ MTLD3D12Device::SceneScaling::Resize(MTLD3D12Device *device, const void *owner, 
 }
 
 bool
-MTLD3D12Device::SceneScaling::MatchesSize(uint32_t width, uint32_t height, bool depth) {
+MTLD3D12Device::SceneScaling::MatchesColorSize(uint32_t width, uint32_t height) {
   std::lock_guard lock(mutex);
-  return scene::AcceptsCandidate(swapchain != nullptr, size, width, height, depth);
+  return scene::AcceptsColorCandidate(swapchain != nullptr, size, width, height);
 }
 
 void
@@ -428,11 +427,10 @@ public:
         desc_.SampleDesc.Count == 1 && desc_.MipLevels == 1 &&
         texture_info.width >= 1280 && texture_info.height >= 720) {
       if (scene::IsColorFormat(desc_.Format) && (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
-          device_->scene_scaling->MatchesSize(texture_info.width, texture_info.height, false)) {
+          device_->scene_scaling->MatchesColorSize(texture_info.width, texture_info.height)) {
         texture_info.usage = WMTTextureUsage(texture_info.usage | WMTTextureUsageShaderWrite);
         scene_candidate_ = true;
-      } else if (scene::IsDepthFormat(desc_.Format) && (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
-                 device_->scene_scaling->MatchesSize(texture_info.width, texture_info.height, true))
+      } else if (scene::IsDepthFormat(desc_.Format) && (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
         scene_candidate_ = true;
     }
 

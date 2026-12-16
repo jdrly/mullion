@@ -152,7 +152,9 @@ failure reports `MetalFX: no scene scaler, rendering at native resolution`.
 
 This experiment assumes a single swap chain of at least 1280 × 720, a matching committed single-sample RGBA8
 color target and a D24S8 or D32FS8 depth target, each with one mip. Both can be typeless. MetalFX requires
-RGBA8 UNORM input and output, so sRGB and other non-UNORM render views stay native. The first encoded upscale
+RGBA8 UNORM input and output, so sRGB and other non-UNORM render views stay native, and once a swap chain is
+registered only color render targets created at its current size receive `ShaderWrite` (recreate scene color
+render targets after `ResizeBuffers` so they scale at the new resolution). The first encoded upscale
 for each paired color target logs `MetalFX: scene upscale active 2880x1620 to 3840x2160` in the example above.
 Scaled dimensions round to even pixels. A full color clear
 or depth-enabled draw marks scene work. Stencil alone and partial color clears keep UI native. Offscreen passes keep the native depth

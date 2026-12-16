@@ -50,17 +50,15 @@ Formats() {
   assert(!IsScalerFormat(WMTPixelFormatRGBA8Unorm_sRGB));
   assert(!IsScalerFormat(WMTPixelFormatRGBA8Uint));
   auto full = Dimensions(3840, 2075, .5);
-  assert(AcceptsCandidate(false, {}, 1280, 720, false));
-  assert(!AcceptsCandidate(false, {}, 1279, 720, false));
-  assert(AcceptsCandidate(true, full, 3840, 2075, false));
-  assert(!AcceptsCandidate(true, full, 1280, 720, false));
-  assert(!AcceptsCandidate(true, full, 2048, 2048, false));
-  assert(AcceptsCandidate(true, full, 3840, 2075, true));
-  assert(!AcceptsCandidate(true, full, 2048, 2048, true));
+  assert(AcceptsColorCandidate(false, {}, 1280, 720));
+  assert(!AcceptsColorCandidate(false, {}, 1279, 720));
+  assert(AcceptsColorCandidate(true, full, 3840, 2075));
+  assert(!AcceptsColorCandidate(true, full, 1280, 720));
+  assert(!AcceptsColorCandidate(true, full, 2048, 2048));
   auto small = Dimensions(1280, 720, .5);
-  assert(AcceptsCandidate(true, small, 1900, 1024, true));
-  assert(!AcceptsCandidate(true, small, 1900, 1024, false));
-  assert(!AcceptsCandidate(true, {}, 1920, 1080, false));
+  assert(AcceptsColorCandidate(true, small, 1280, 720));
+  assert(!AcceptsColorCandidate(true, small, 1900, 1024));
+  assert(!AcceptsColorCandidate(true, {}, 1920, 1080));
 }
 
 static void
@@ -162,7 +160,7 @@ struct Pass {
   bool omitted = false;
   bool stamps = false;
   uint64_t commands = 100;
-  bool predicate_skips = false;
+  const uint32_t *predicate_skips = nullptr;
   Pass *predicate_end = nullptr;
 };
 
@@ -193,13 +191,15 @@ struct Trace {
   std::vector<std::vector<std::shared_ptr<Target>>> parallel_retained;
   unsigned upscales = 0;
   unsigned depth_folded = 0;
+  unsigned settles = 0;
   bool open = false;
   bool unresolved = false;
 
   void
   Run(const std::vector<Pass *> &recorded, const std::vector<std::pair<Pass *, Pass *>> &ends,
-      const std::vector<char> &joins, bool parallel, uint64_t min_commands, std::shared_ptr<Target> &active,
-      std::shared_ptr<Target> &pending_depth) {
+      const std::vector<char> &joins, bool parallel, bool split_passes, uint64_t min_commands,
+      std::shared_ptr<Target> &active, std::shared_ptr<Target> &pending_depth) {
+    const uint32_t *decided = nullptr;
     auto is_parallel = [](const Pass *p, ParallelRun<Target> &run) {
       if (p->stamps)
         return false;
@@ -216,7 +216,7 @@ struct Trace {
       }
     };
     bool ok = SchedulePasses(
-        recorded, ends, joins, parallel, min_commands, active,
+        recorded, ends, joins, parallel, split_passes, min_commands, active,
         [&] { return !unresolved; },
         [&] { return !!pending_depth; },
         is_parallel,
@@ -269,7 +269,9 @@ struct Trace {
             if (current->kind == Pass::Render) {
               open = (current == kept && !unresolved);
             } else if (current->kind == Pass::Predicate) {
-              if (current->predicate_skips)
+              if (std::exchange(decided, current->predicate_skips) != current->predicate_skips)
+                settles++;
+              if (current->predicate_skips && *current->predicate_skips)
                 current = current->predicate_end;
             }
             events.push_back(std::string("S:") + current->name);
@@ -316,7 +318,7 @@ PassLevelSplitting() {
     std::vector<char> joins = {0};
     std::shared_ptr<Target> active, pending_depth;
     Trace trace;
-    trace.Run(recorded, ends, joins, true, 300, active, pending_depth);
+    trace.Run(recorded, ends, joins, true, true, 300, active, pending_depth);
     assert(trace.upscales == 1);
     assert(!active && !pending_depth);
     assert(trace.parallel_batches.size() == 2);
@@ -357,7 +359,7 @@ PassLevelSplitting() {
     std::vector<char> joins = {0, 1, 1, 1};
     std::shared_ptr<Target> active, pending_depth;
     Trace trace;
-    trace.Run(recorded, ends, joins, true, 300, active, pending_depth);
+    trace.Run(recorded, ends, joins, true, true, 300, active, pending_depth);
     assert(trace.upscales == 1);
     assert(trace.parallel_batches.size() == 2);
     assert((trace.parallel_batches[0] == std::vector<std::string>{"w1", "w2", "w3"}));
@@ -381,7 +383,7 @@ PassLevelSplitting() {
     std::vector<char> joins = {0};
     std::shared_ptr<Target> active, pending_depth;
     Trace trace;
-    trace.Run(recorded, ends, joins, true, 300, active, pending_depth);
+    trace.Run(recorded, ends, joins, true, true, 300, active, pending_depth);
     assert(trace.upscales == 1 && !active);
     assert(trace.parallel_batches.size() == 2);
     assert((trace.parallel_batches[0] == std::vector<std::string>{"world1", "world2"}));
@@ -406,7 +408,7 @@ PassLevelSplitting() {
     std::vector<char> joins = {0};
     std::shared_ptr<Target> active, pending_depth;
     Trace trace;
-    trace.Run(recorded, ends, joins, true, 300, active, pending_depth);
+    trace.Run(recorded, ends, joins, true, true, 300, active, pending_depth);
     assert(trace.upscales == 1 && trace.depth_folded == 1 && !active && !pending_depth);
     assert(trace.parallel_batches.size() == 2);
     assert((trace.parallel_batches[0] == std::vector<std::string>{"shadow1", "shadow2"}));
@@ -422,27 +424,50 @@ PassLevelSplitting() {
         {Pass::Render, nullptr, "w_other2", other, DrawFlags(true, 3), depth, {}, false, false, false, 200},
         {Pass::Render, nullptr, "w_other3", other, DrawFlags(true, 3), depth, {}, false, false, false, 200},
     };
+    uint32_t skip_flag = 1;
     std::vector<Pass> list1 = {
-        {Pass::Predicate, nullptr, "pred", nullptr, 0, nullptr, {}, false, false, false, 1, true, nullptr},
-        {Pass::Render, nullptr, "skipped", other, DrawFlags(false, 3), depth, {}, false, false, false, 200},
+        {Pass::Predicate, nullptr, "pred1", nullptr, 0, nullptr, {}, false, false, false, 1, &skip_flag, nullptr},
+        {Pass::Render, nullptr, "skipped1", other, DrawFlags(false, 3), depth, {}, false, false, false, 200},
+        {Pass::Predicate, nullptr, "pred2", nullptr, 0, nullptr, {}, false, false, false, 1, &skip_flag, nullptr},
+        {Pass::Render, nullptr, "skipped2", other, DrawFlags(false, 3), depth, {}, false, false, false, 200},
         {Pass::Render, nullptr, "after_pred", other, DrawFlags(false, 3), depth, {}, false, false, false, 50},
     };
     Link(list0);
     Link(list1);
     list1[0].predicate_end = &list1[1];
+    list1[2].predicate_end = &list1[3];
     std::vector<Pass *> recorded = {nullptr, &list0[0], nullptr, &list1[0]};
     std::vector<std::pair<Pass *, Pass *>> ends = {{nullptr, nullptr}, ListEnds(&list0[0]),
                                                    {nullptr, nullptr}, ListEnds(&list1[0])};
     std::vector<char> joins = {0, 0, 0, 0};
     std::shared_ptr<Target> active, pending_depth;
     Trace trace;
-    trace.Run(recorded, ends, joins, true, 300, active, pending_depth);
-    assert(trace.upscales == 2 && !active);
+    trace.Run(recorded, ends, joins, true, true, 300, active, pending_depth);
+    assert(trace.upscales == 2 && trace.settles == 1 && !active);
     assert(trace.parallel_batches.size() == 1);
     assert((trace.parallel_batches[0] == std::vector<std::string>{"w_other2", "w_other3"}));
     assert((trace.events == std::vector<std::string>{"S:w_small", "UPSCALE", "S:w_other1",
-                                                     "P:w_other2", "P:w_other3", "S:skipped",
+                                                     "P:w_other2", "P:w_other3", "S:skipped1", "S:skipped2",
                                                      "UPSCALE", "S:after_pred"}));
+  }
+
+  {
+    std::vector<Pass> list = {
+        {Pass::Render, nullptr, "r1", nullptr, 0, nullptr, {}, false, false, false, 200},
+        {Pass::Render, nullptr, "r2", nullptr, 0, nullptr, {}, false, false, false, 200},
+        {Pass::Render, nullptr, "stamped", nullptr, 0, nullptr, {}, false, false, true, 50},
+        {Pass::Render, nullptr, "r3", nullptr, 0, nullptr, {}, false, false, false, 200},
+        {Pass::Render, nullptr, "r4", nullptr, 0, nullptr, {}, false, false, false, 200},
+    };
+    Link(list);
+    std::vector<Pass *> recorded = {&list[0]};
+    std::vector<std::pair<Pass *, Pass *>> ends = {ListEnds(&list[0])};
+    std::vector<char> joins = {0};
+    std::shared_ptr<Target> active, pending_depth;
+    Trace trace;
+    trace.Run(recorded, ends, joins, true, false, 300, active, pending_depth);
+    assert(trace.parallel_batches.empty());
+    assert((trace.events == std::vector<std::string>{"S:r1", "S:r2", "S:stamped", "S:r3", "S:r4"}));
   }
 
   {
@@ -457,7 +482,7 @@ PassLevelSplitting() {
     std::vector<char> joins = {0};
     std::shared_ptr<Target> active, pending_depth;
     Trace trace;
-    trace.Run(recorded, ends, joins, false, 300, active, pending_depth);
+    trace.Run(recorded, ends, joins, false, true, 300, active, pending_depth);
     assert(trace.parallel_batches.empty() && trace.upscales == 1 && !active);
     assert((trace.events == std::vector<std::string>{"S:w1", "S:w2", "UPSCALE", "S:ui1"}));
   }
