@@ -85,6 +85,14 @@ the old file open (an older build running beside the new one) keeps it until it 
 A stored shader Metal refuses is deleted and converted again, as before; the `STATS` line's `CACHE rejected=` section
 counts them.
 
+## Metal's own index
+
+Metal keeps an index of its archives, `archiveUsage.db`, in the cache folder Mullion gives it. Its map holds at most
+1 MB and Metal never trims it; once full, every write to it fails. When a process starts alone in that folder and
+finds the index at 768 KB or more, it removes the index before Metal opens it, and Metal makes a new one
+(`remove_archive_folders`, `src/winemetal/unix/cache.c`, upstream's `d5d6a34c`). The converted shaders and the
+pipeline archives are other files and stay.
+
 ## What a release note says
 
 A build whose `VERSION` codegen line differs from the build before:
