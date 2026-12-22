@@ -41,4 +41,12 @@ Tag(const Identity &identity) {
   return tag;
 }
 
+inline uint64_t
+GPUModel(std::string_view name) {
+  auto digest = Sha1HashState::compute(name.data(), name.size());
+  uint64_t model;
+  std::memcpy(&model, digest.data, sizeof(model));
+  return model;
+}
+
 } // namespace mullion::cache

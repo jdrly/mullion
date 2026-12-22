@@ -18,11 +18,11 @@ check(bool ok, const std::string &what) {
 
 // the key's head as CompileFunction hashes it, then the same rest
 static Sha1Digest
-Key(const cache::Identity &identity) {
+Key(const cache::Identity &identity, std::string_view gpu = "Apple M1") {
   Sha1HashState h;
   cache::Hash(h, identity);
-  h.update(uint64_t(0x1234)); // the device's registryID
-  h.update(uint64_t(2));      // the shaders
+  h.update(cache::GPUModel(gpu)); // the device's GPU model
+  h.update(uint64_t(2));          // the shaders
   h.update("vs_main", 7);
   return h.final();
 }
@@ -38,6 +38,7 @@ main() {
   check(Key(sample) != Key(cache::Identity{a, "25C56"}), "another macOS build, another key");
   check(cache::Tag(sample) != cache::Tag(cache::Identity{a, "25C56"}), "another macOS build, another tag");
   check(Key(sample) != Key(cache::Identity{a, ""}), "an unknown build isn't a known one");
+  check(Key(sample, "Apple M1") != Key(sample, "Apple M4 Max"), "another GPU model, another key");
   // each part keeps its length, so no two identities run together into one
   check(Key(cache::Identity{a + "2", "5B78"}) != Key(sample), "the parts don't run together");
   check(uint32_t(cache::Tag(sample)) != uint32_t(cache::Tag(cache::Identity{b, "25B78"})),

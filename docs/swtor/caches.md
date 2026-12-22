@@ -5,12 +5,23 @@ the converted-shader cache's key: [ADR 0003](adr/0003-shader-cache-keyed-on-code
 
 | Cache | Where | Key | Starts cold when |
 |---|---|---|---|
-| Converted shaders | `<user cache>/mullion/<exe>/shaders_<metal>.v<tag in decimal>.db` (SQLite, WAL), table `cache_<tag>`: one file per identity since upstream batch 3 (upstream's `0643542`) | SHA-1 of the codegen id, the macOS build, the device's `registryID`, the function name, the shaders' digests and every compile argument (`CompileFunction`, `src/d3d12/d3d12_pipeline_graphics.cpp`) | The codegen id changes, or the macOS build |
-| Pipeline archives | `pipelines_<metal>_<tag>_<n>.metallib` beside it (`MTLBinaryArchive`, `src/d3d12/d3d12_device.cpp`) | Metal's own, by the function's content; the name keeps one identity's shards together | The same |
-| A game's pipeline library | The game's file (`ID3D12PipelineLibrary`) | Its header's version is the tag's low 32 bits; its shaders are stored under the keys above | The same: another tag's library fails to load with `D3D12_ERROR_DRIVER_VERSION_MISMATCH`, and the game builds a new one |
+| Converted shaders | `<user cache>/mullion/<exe>/shaders_<metal>.v<tag in decimal>.db` (SQLite, WAL), table `cache_<tag>`: one file per identity since upstream batch 3 (upstream's `0643542`) | SHA-1 of the codegen id, the macOS build, the GPU's model name, the function name, the shaders' digests and every compile argument (`CompileFunction`, `src/d3d12/d3d12_pipeline_graphics.cpp`) | The codegen id changes, or the macOS build, or the GPU's model |
+| Pipeline archives | `pipelines_<metal>_<tag>_<n>.metallib` beside it (`MTLBinaryArchive`, `src/d3d12/d3d12_device.cpp`) | Metal's own, by the function's content; the name keeps one identity's shards together | The codegen id changes, or the macOS build |
+| A game's pipeline library | The game's file (`ID3D12PipelineLibrary`) | Its header's version is the tag's low 32 bits; its shaders are stored under the keys above | The same: another tag's library fails to load with `D3D12_ERROR_DRIVER_VERSION_MISMATCH`, another GPU model's with `D3D12_ERROR_ADAPTER_NOT_FOUND`, and the game builds a new one |
 
 `<metal>` is the Metal version shaders are converted for (310, 320, 400). `<tag>` is 16 hex digits, the first 8
 bytes of SHA-1 over the codegen id and the macOS build (`src/mullion/mullion_cache_identity.hpp`).
+
+## The GPU's model
+
+The keys and a pipeline library's header name the GPU by the first 8 bytes of SHA-1 over its name (`Apple M1`,
+`cache::GPUModel` in `src/mullion/mullion_cache_identity.hpp`). They held its `registryID` before, which macOS gives
+anew at every restart, so each restart of the Mac converted every shader again.
+
+The first start of a build with this change converts the shaders once more, with the same codegen id: the rows under
+the old keys stay in the file, unread, until the codegen id or the macOS build changes. The tag is the same, so the
+pipeline archives stay. A game's pipeline library saved before the change is refused once, with
+`D3D12_ERROR_ADAPTER_NOT_FOUND`.
 
 ## The codegen id
 
