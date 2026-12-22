@@ -853,6 +853,7 @@ public:
         stats::counters.pipelines.fetch_add(1, std::memory_order_relaxed);
       hitch::Timed timed(hitch::counters.pipelines, hitch::counters.pipeline_ns);
       late_fence::CompilingScope compiling;
+      lock.unlock();
       return make(info, error);
     }
     info.binary_archives_for_lookup.set(archives.data());
@@ -860,9 +861,13 @@ public:
     info.fail_on_binary_archive_miss = true;
     if (auto found = make(info, error))
       return found;
+    // Compiling the miss with the same archives can make Metal release a binary entry twice at teardown.
     info.fail_on_binary_archive_miss = false;
+    info.num_binary_archives_for_lookup = 0;
+    info.binary_archives_for_lookup.set(nullptr);
     info.keep_for_binary_archive = true;
     error = {};
+    lock.unlock();
     archive_draw::Missed(); // jdrly/mullion: ARCHIVEDRAW's missed, for a pipeline made at its first draw
     if (stats::on)
       stats::counters.pipelines.fetch_add(1, std::memory_order_relaxed);
