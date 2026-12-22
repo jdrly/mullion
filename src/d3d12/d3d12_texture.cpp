@@ -313,10 +313,13 @@ MTLD3D12Device::SceneScaling::Resize(MTLD3D12Device *device, const void *owner, 
   std::unique_lock lock(mutex);
   if (swapchain && swapchain != owner)
     return;
+  auto resized = scene::Dimensions(width, height, scale);
+  if (scaler && swapchain == owner && size == resized)
+    return;
   swapchain = width ? owner : nullptr;
   auto old = std::move(scaler);
   std::vector<std::shared_ptr<SceneTarget>> retired;
-  size = scene::Dimensions(width, height, scale);
+  size = resized;
   if (size.width) {
     WMTFXSpatialScalerInfo info{WMTPixelFormatRGBA8Unorm, WMTPixelFormatRGBA8Unorm,
                                 size.scaled_width, size.scaled_height, width, height};

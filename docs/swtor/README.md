@@ -76,7 +76,7 @@ removed with `DXGI_ERROR_DEVICE_HUNG`. A release build doesn't have it.
 | Line | When | Where it lands | Who reads it |
 |---|---|---|---|
 | `Mullion: session <version> (jdrly/mullion swtor-on-mac) d3d12 fl= metal4= shaderMetal= airconv= codegen=` | With `MULLION_SESSION_HEADER=1`, once per process, at the first `D3D12CreateDevice` on a Mullion adapter, a probe included, before its feature level is checked | `d3d12.log` (Wine's output, `wine.log` in the app), at `info` | The app's session report; me, first in every log |
-| `MetalFX: scene … to … scale=… Metal …` | Scene scaler setup or resize | `d3d12.log` at `info` | Confirms dimensions and backend |
+| `MetalFX: scene … to … scale=… Metal …` | Scene scaler setup or a new size, not a resize to the same one | `d3d12.log` at `info` | Confirms dimensions and backend |
 | `MetalFX: scene upscale active … to …` | First upscale encoded per scene color target after pairing or resize | `d3d12.log` at `info` | Confirms the queue encoded an upscale |
 | `MetalFX: invalid MULLION_SWTOR_SCENE_SCALE, expected 0.50 to 0.95` | Once for an invalid setting | `d3d12.log` at `warn` | Explains disabled scaling |
 | `MetalFX: no scene scaler, rendering at native resolution` | Scaler creation failed | `d3d12.log` at `warn` | Explains fallback |
@@ -145,7 +145,7 @@ removed with `DXGI_ERROR_DEVICE_HUNG`. A release build doesn't have it.
 ### MetalFX scene and swap chain scaling
 
 Keep the game at native resolution. For example, `MULLION_SWTOR_SCENE_SCALE=0.75` at 3840 × 2160 gives
-`MetalFX: scene 2880x1620 to 3840x2160 scale=0.75 Metal 4` at setup and resize (Metal 3 with
+`MetalFX: scene 2880x1620 to 3840x2160 scale=0.75 Metal 4` at setup and each new size (Metal 3 with
 `MULLION_D3D12_METAL4=0`). The device reads the setting once. An invalid value warns once with
 `MetalFX: invalid MULLION_SWTOR_SCENE_SCALE, expected 0.50 to 0.95` and leaves scaling off. A scaler creation
 failure reports `MetalFX: no scene scaler, rendering at native resolution`.
