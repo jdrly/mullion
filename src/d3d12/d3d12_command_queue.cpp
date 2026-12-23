@@ -1883,6 +1883,7 @@ public:
     }
     OpenPass open;
     const uint32_t *decided = nullptr;
+    size_t decided_list = 0;
     // a list's passes, and those of the list the queue records on. `kept` goes on in the next list's first
     auto encode = [&](auto &encode, EncoderData *current, MTLD3D12CommandAllocator *allocator,
                       const EncoderData *kept = nullptr, std::span<EncoderData *const> joined = {},
@@ -2280,6 +2281,8 @@ public:
         },
         [&](size_t list, EncoderData *start, const EncoderData *kept, std::span<EncoderData *const> joined,
             const EncoderData *stop, bool single, EncoderData *&after) {
+          if (std::exchange(decided_list, list) != list)
+            decided = nullptr;
           return encode(encode, start, keeps.allocators[list].ptr(), kept, joined, stop, single, &after);
         }
     );

@@ -1,0 +1,12 @@
+# the GPU's name is left out of its model
+--- a/src/mullion/mullion_cache_identity.hpp
++++ b/src/mullion/mullion_cache_identity.hpp
+@@ -43,7 +43,7 @@
+ 
+ inline uint64_t
+ GPUModel(std::string_view name) {
+-  auto digest = Sha1HashState::compute(name.data(), name.size());
++  auto digest = Sha1HashState::compute(name.data(), 0);
+   uint64_t model;
+   std::memcpy(&model, digest.data, sizeof(model));
+   return model;

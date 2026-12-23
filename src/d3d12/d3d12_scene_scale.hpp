@@ -48,6 +48,8 @@ Upscales(uint32_t w, uint32_t h, uint32_t output_w, uint32_t output_h) {
 struct Size {
   uint32_t width = 0, height = 0, scaled_width = 0, scaled_height = 0;
 
+  bool operator==(const Size &) const = default;
+
   bool
   Matches(uint32_t w, uint32_t h, bool depth) const {
     return width && ((width == w && height == h) ||
