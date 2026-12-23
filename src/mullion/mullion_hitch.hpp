@@ -131,13 +131,15 @@ struct Counters {
   // shaders converted (or tried) and Metal pipelines compiled, each counted with its time when it ends (Timed): a
   // shader's with its Metal function made and stored in the cache. STATS's sh and pso count them as they begin
   std::atomic<uint64_t> shaders{0}, shader_ns{0}, pipelines{0}, pipeline_ns{0};
-  // time spent by the GPU on the command buffers completed (as Metal gave it by their completion), encoding command
+  // time spent by the GPU on the command buffers completed (as Metal gives it, which can be later), encoding command
   // buffers (from a slot taken to its commit), and in the bridge's nextDrawable for a present (part of encoding)
   std::atomic<uint64_t> gpu_ns{0}, encode_ns{0}, drawable_ns{0};
   // command buffers completed (or cancelled), against ticket 07's committed
   std::atomic<uint64_t> completed{0};
   // Metal pipelines left to the compile threads or to their first draw, not made yet
   std::atomic<int64_t> compiling{0};
+  // command buffers completed whose GPU time Metal has yet to give, which gpu_ns gets when it does
+  std::atomic<int64_t> unsettled{0};
 };
 
 // this DLL's
@@ -146,14 +148,15 @@ inline Counters counters;
 struct Totals {
   uint64_t shaders = 0, shader_ns = 0, pipelines = 0, pipeline_ns = 0, gpu_ns = 0, encode_ns = 0, drawable_ns = 0,
            completed = 0;
-  int64_t compiling = 0;
+  int64_t compiling = 0, unsettled = 0;
 };
 
 inline Totals
 Read(const Counters &from = counters) {
   auto get = [](const auto &counter) { return counter.load(std::memory_order_relaxed); };
   return {get(from.shaders), get(from.shader_ns), get(from.pipelines), get(from.pipeline_ns),
-          get(from.gpu_ns),  get(from.encode_ns), get(from.drawable_ns), get(from.completed), get(from.compiling)};
+          get(from.gpu_ns),  get(from.encode_ns), get(from.drawable_ns), get(from.completed), get(from.compiling),
+          get(from.unsettled)};
 }
 
 // the frames of the counted swap chain: Present to Present
@@ -176,6 +179,7 @@ public:
     drawable_ns_ = of(&Totals::drawable_ns);
     behind_ = stats.command_buffers > totals.completed ? stats.command_buffers - totals.completed : 0;
     compiling_ = totals.compiling > 0 ? uint64_t(totals.compiling) : 0;
+    unsettled_ = totals.unsettled > 0 ? uint64_t(totals.unsettled) : 0;
     last_stats_ = stats;
     last_totals_ = totals;
     hitch_ = !first && dt_ms_ >= hitch_ms;
@@ -214,12 +218,15 @@ public:
       }
     if (!any)
       line += " none";
-    std::snprintf(text, sizeof(text),
-                  " | queue: gpuMs=%.1f encodeMs=%.1f drawableMs=%.1f behind=%llu | at=%02u:%02u:%02u.%03u",
+    std::snprintf(text, sizeof(text), " | queue: gpuMs=%.1f encodeMs=%.1f drawableMs=%.1f behind=%llu",
                   double(gpu_ns_) / 1e6, double(encode_ns_) / 1e6, double(drawable_ns_) / 1e6,
-                  (unsigned long long)behind_, at.hour % 100,
-                  at.minute % 100, at.second % 100, at.millisecond % 1000);
-    return (line + text).substr(0, stats::kLineLimit - 1);
+                  (unsigned long long)behind_);
+    line += text;
+    if (unsettled_)
+      line += " unsettled=" + std::to_string(unsettled_);
+    std::snprintf(text, sizeof(text), " | at=%02u:%02u:%02u.%03u", at.hour % 100, at.minute % 100, at.second % 100,
+                  at.millisecond % 1000);
+    return line.substr(0, stats::kLineLimit - 1 - std::strlen(text)) + text;
   }
 
   // the COMPILE line of the frame End was told of
@@ -242,7 +249,7 @@ private:
   Frame frame_data_;
   uint64_t shaders_ = 0, psos_ = 0, waits_ = 0, wait_ns_ = 0, hits_ = 0, misses_ = 0;
   uint64_t shader_ns_ = 0, pipeline_ns_ = 0, gpu_ns_ = 0, encode_ns_ = 0, drawable_ns_ = 0, behind_ = 0,
-           compiling_ = 0;
+           compiling_ = 0, unsettled_ = 0;
   stats::Totals last_stats_;
   Totals last_totals_;
   bool hitch_ = false, compile_ = false;
