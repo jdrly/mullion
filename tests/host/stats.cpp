@@ -179,6 +179,7 @@ main(int argc, char **argv) {
     Recording list{};
     Copy{Native, 4096, true, true}.record(list);
     list[Barrier] = 3;
+    list[Marker] = 2, list[Region] = 5;
     Submit(list);
     check(sections.lines(1, 2).empty(), "stats off ignores a submitted list");
     Submit(list, true);
@@ -190,7 +191,7 @@ main(int argc, char **argv) {
     check(lines.size() == 1, "one transfer section");
     if (!lines.empty())
       equal(lines.front(), "TRANSFER presents=2 copies=3 native=2 texels=1 bytes=8224 backExact=2 backOther=1"
-                           " pred=2 skip=1 barrier=6 drop=2");
+                           " pred=2 skip=1 region=10 barrier=6 marker=4 drop=2");
     check(sections.lines(1, 1).empty(), "no transfers in the next window");
     Add(Shown);
     equal(Section(1, 4), "presents=4 shown=1");

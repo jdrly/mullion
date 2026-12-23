@@ -1183,7 +1183,7 @@ public:
     D3D12_RESOURCE_DESC desc;
     shading_rate_image_->GetDesc(&desc);
     uint32_t width = desc.Width, height = desc.Height;
-    PreBlit();
+    PreBlit(transfer::Misc);
     std::tie(shading_rate_bytes_, shading_rate_offset_) = allocator_->AllocateTempBuffer(uint64_t(width) * height, 16);
     auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
     copy.type = WMTBlitCommandCopyFromTextureToBuffer;
@@ -2568,7 +2568,7 @@ public:
   }
 
   bool
-  PreBlit(transfer::Event reason = transfer::CopyPass) {
+  PreBlit(transfer::Event reason) {
     discarded_.clear();
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Blit) {
       allocator_->InvalidateCurrentPass(reason);
@@ -2613,7 +2613,7 @@ public:
         predication_region_ || !LeftBefore(pDst, DstSubresource, D3D12_RESOURCE_STATE_COPY_DEST) ||
         !((SUCCEEDED(pSrc->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD) ||
           LeftBefore(pSrc, SrcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE)))
-      return PreBlit();
+      return PreBlit(transfer::CopyPass);
     if (hoisted_for_ != render || hoisted_ != allocator_->encoder_last) {
       // a pass of its own, after the passes before the render pass, which follows it when it ends
       allocator_->encoder_current = nullptr;
@@ -2746,6 +2746,13 @@ public:
     return true;
   }
 
+  // MULLION_STATS: a region copy the program recorded, not one that a CopyResource or a resolve is made of
+  void
+  CountRegion(const PredicatedPasses &outer) {
+    if (stats::on && outer.previous == transfer::Misc)
+      ++allocator_->transfers_[transfer::Region];
+  }
+
   void STDMETHODCALLTYPE
   CopyBufferRegion(
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
@@ -2759,6 +2766,7 @@ public:
     Hoisted hoisted{this};
     if (!PreCopy(hoisted, pDstBuffer, 0, pSrcBuffer, 0))
       return;
+    CountRegion(predicated);
 
     obj_handle_t src = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer->current()->buffer();
     obj_handle_t dst = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current()->buffer();
@@ -2869,7 +2877,7 @@ public:
       if (!PreCopy(hoisted, pDst->pResource, pDst->SubresourceIndex, pSrc->pResource,
                    pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? pSrc->SubresourceIndex : 0))
         return;
-    } else if (!PreBlit())
+    } else if (!PreBlit(transfer::CopyPass))
       return;
 
     if (device_->scene_scaling && pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
@@ -2900,6 +2908,7 @@ public:
     // discard invalid & empty box
     if (src_box.left >= src_box.right || src_box.front >= src_box.back || src_box.top >= src_box.bottom)
       return;
+    CountRegion(predicated);
 
     if (pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
       DecomposeSubresource(dst_desc, pDst->SubresourceIndex, &dst_level, &dst_slice, &dst_planar);
@@ -3149,7 +3158,7 @@ public:
       if (!PreCopy(hoisted, pDstResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, pSrcResource,
                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES))
         return;
-    } else if (!PreBlit())
+    } else if (!PreBlit(transfer::CopyPass))
       return;
 
     if (device_->scene_scaling && pSrc->texture)
@@ -3236,7 +3245,7 @@ public:
   ) {
     DROP_IF_BUNDLED();
     PredicatedPasses predicated(this, transfer::CopyPass);
-    if (!PreBlit())
+    if (!PreBlit(transfer::CopyPass))
       return;
     // the buffer holds each tile as 64KB of rows a full tile wide, in the region's order; packed tiles are undefined
     Tiling tiling(tiled_resource);
@@ -4558,7 +4567,7 @@ public:
       allocator_->InvalidateCurrentPass();
       auto pass = allocator_->encoder_last;
       if (!pass->stamps && pass->type != EncoderType::Render && pass->type != EncoderType::Clear) {
-        PreBlit();
+        PreBlit(transfer::Query);
         pass = allocator_->encoder_current;
         auto [_, offset] = allocator_->AllocateGPUHeap(sizeof(uint32_t), sizeof(uint32_t));
         auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
@@ -5308,7 +5317,11 @@ public:
         D3D12_BOX box{};
         if (pSrcRect)
           box = {(UINT)pSrcRect->left, (UINT)pSrcRect->top, 0, (UINT)pSrcRect->right, (UINT)pSrcRect->bottom, 1};
+        auto outer = allocator_->helper_reason_;
+        if (stats::on) // CountRegion's: the program recorded a resolve
+          allocator_->helper_reason_ = transfer::Resolve;
         CopyTextureRegion(&to, DstX, DstY, 0, &from, pSrcRect ? &box : nullptr);
+        allocator_->helper_reason_ = outer;
         return;
       }
     }
@@ -5450,7 +5463,7 @@ public:
   void
   WriteMarkers() {
     for (auto &marker : markers_)
-      WriteImmediate(marker.address, &marker.value, sizeof(marker.value));
+      WriteImmediate(marker.address, &marker.value, sizeof(marker.value), transfer::Marker);
     markers_.clear();
   }
 
@@ -5465,7 +5478,7 @@ public:
   // bytes between buffers, in order with the list's other work
   void
   CopyBytes(std::pair<obj_handle_t, uint64_t> From, std::pair<obj_handle_t, uint64_t> To, uint64_t Length) {
-    if (!From.first || !To.first || !Length || !PreBlit())
+    if (!From.first || !To.first || !Length || !PreBlit(transfer::CopyPass))
       return;
     auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
     cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
@@ -5478,10 +5491,12 @@ public:
 
   // bytes at a GPU address, copied from the upload heap in order with the list's other work
   void
-  WriteImmediate(D3D12_GPU_VIRTUAL_ADDRESS VA, const void *Data, size_t Length) {
+  WriteImmediate(
+      D3D12_GPU_VIRTUAL_ADDRESS VA, const void *Data, size_t Length, transfer::Event Reason = transfer::CopyPass
+  ) {
     uint64_t offset;
     auto allocation = LookupBuffer(VA, &offset);
-    if (!allocation || !PreBlit())
+    if (!allocation || !PreBlit(Reason))
       return;
     auto [Mapped, Offset] = allocator_->AllocateGPUHeap(Length, sizeof(uint64_t));
     if (allocator_->records_)
@@ -6168,7 +6183,7 @@ public:
     auto compacted = compact && source->compacted_size.value ? *source->compacted_size.value : 0;
     auto structure =
         AccelerationStructureAt(DestAccelerationStructureData, compacted ? compacted : source->size, source->instance_count);
-    if (source->instances && PreBlit()) {
+    if (source->instances && PreBlit(transfer::CopyPass)) {
       auto &instances = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
       instances.type = WMTBlitCommandCopyFromBufferToBuffer;
       instances.src = source->instances;

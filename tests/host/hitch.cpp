@@ -4,12 +4,14 @@
 // MULLION_HITCH_MS prints no HITCH; COMPILE comes for a frame with compile work or of 33.4 ms or more; nested scopes
 // count once; the MULLION-PIPELINE line joins its shaders' names and ends with the lines its limit left out; no line
 // reaches 900 bytes, the suppressed count kept; a present behind a blocked nextDrawable prints the bridge's time in
-// it as drawableMs, the frame's own and not the session's; and the HITCH and COMPILE lines of
+// it as drawableMs, the frame's own and not the session's; the other threads' scopes are in offPresent, apart from
+// the presenting thread's inDriverMs, and of the frame they end in; and the HITCH and COMPILE lines of
 // tests/swtor/fixtures/session.log are what the frames write
 #include "../../src/mullion/mullion_hitch.hpp"
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <thread>
 
 using namespace mullion;
 
@@ -169,10 +171,14 @@ main(int argc, char **argv) {
     stats::Totals most;
     most.command_buffers = most.waits = most.wait_ns = most.cache_hits = most.cache_misses =
         std::numeric_limits<uint64_t>::max();
-    hitch::Totals all{~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, 0, std::numeric_limits<int64_t>::max()};
+    hitch::Totals all{~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, 0, std::numeric_limits<int64_t>::max(),
+                      std::numeric_limits<int64_t>::max()};
+    std::fill_n(all.scopes, hitch::kCategories, ~0ull), std::fill_n(all.scope_ns, hitch::kCategories, ~0ull);
     big.End(0, {}, {}, {}, hitch::kDefaultMs);
     big.End(~0ull, full, most, all, hitch::kDefaultMs);
-    check(big.HitchLine({99, 99, 99, 999}).size() < stats::kLineLimit, "HITCH under 900 bytes");
+    auto hitch = big.HitchLine({99, 99, 99, 999});
+    check(hitch.size() < stats::kLineLimit, "HITCH under 900 bytes");
+    check(hitch.ends_with(" | at=99:99:99.999"), "and its end kept: " + hitch);
     check(big.CompileLine().size() < stats::kLineLimit, "COMPILE under 900 bytes");
     auto longest = hitch::PipelineLine(at, "graphics", 1e300, true, "sampler-emulation", std::string(2000, 'x'), ~0ull);
     check(longest.size() < stats::kLineLimit, "MULLION-PIPELINE under 900 bytes");
@@ -202,6 +208,35 @@ main(int argc, char **argv) {
     check(frame.n[hitch::Present] == 1 && frame.ns[hitch::Present] == 4 * kMs, "End ends it once");
     auto again = hitch::Take();
     check(!again.n[hitch::PipelineWait] && !again.ns[hitch::Present] && !again.inside, "Take starts the frame again");
+  }
+
+  // the other threads' scopes: a group of their own, in the frame they end in, and not in inDriverMs
+  {
+    hitch::Frames shared;
+    clock_ns = 0;
+    shared.End(clock_ns, hitch::Take(), {}, hitch::Read(), hitch::kDefaultMs);
+    auto spend = [](hitch::Category category, uint64_t ms) {
+      Scope scope(category);
+      clock_ns += ms * kMs;
+    };
+    spend(hitch::Create, 6);
+    std::thread([&] {
+      spend(hitch::Create, 12);
+      spend(hitch::Create, 3);
+      spend(hitch::Descriptors, 2);
+      Scope committing(hitch::Residency);
+      clock_ns += 7 * kMs;
+      spend(hitch::Create, 1);
+    }).join();
+    clock_ns += 29 * kMs;
+    check(shared.End(clock_ns, hitch::Take(), {}, hitch::Read(), hitch::kDefaultMs) && shared.Hitch(), "a 60 ms frame");
+    equal(shared.HitchLine(at), "HITCH frame=2 dtMs=60.0 inDriverMs=6.0 (10%) | create=1/6.0ms"
+                                " | queue: gpuMs=0.0 encodeMs=0.0 drawableMs=0.0 behind=0"
+                                " | offPresent: create=2/15.0ms descriptors=1/2.0ms residency=1/8.0ms | at=20:01:04.120");
+    spend(hitch::Present, 60);
+    check(shared.End(clock_ns, hitch::Take(), {}, hitch::Read(), hitch::kDefaultMs) && shared.Hitch(), "another");
+    equal(shared.HitchLine(at), "HITCH frame=3 dtMs=60.0 inDriverMs=60.0 (100%) | present=1/60.0ms"
+                                " | queue: gpuMs=0.0 encodeMs=0.0 drawableMs=0.0 behind=0 | at=20:01:04.120");
   }
 
   // the pipeline line, with the count the limit left out before it (its limit is MULLION-GPU-ERROR's, which

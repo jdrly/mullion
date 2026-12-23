@@ -709,7 +709,7 @@ build_one_cpp_test() {
     host_gpu_error)
       srcs=(tests/host/gpu_error.cpp) ;;
     host_hitch)
-      srcs=(tests/host/hitch.cpp) ;;
+      srcs=(tests/host/hitch.cpp); ldflags=(-pthread) ;;
     host_late_fence)
       srcs=(tests/host/late_fence.cpp) ;;
     host_memory)

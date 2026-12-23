@@ -34,6 +34,10 @@ std::string env::getEnvVar(const char *name) {
 void Logger::info(const std::string &message) { std::puts(message.c_str()); }
 void Logger::warn(const std::string &message) { std::puts(message.c_str()); }
 
+// the device's
+static bool immediate_markers, report_uma_;
+constexpr bool advertise_numa_ = false;
+
 static HRESULT
 CheckFeatureSupport(D3D12_FEATURE feature, void *pFeatureData, UINT DataSize) {
   constexpr bool report_emulated_features = true;
@@ -56,9 +60,14 @@ CheckFeatureSupport(D3D12_FEATURE feature, void *pFeatureData, UINT DataSize) {
   }
 }
 
+static void
+ReadOptions() {
+#include "profile_options.inc"
+}
+
 int
 main(int argc, char **argv) {
-  if (argc != 3 && argc != 5)
+  if (argc != 7)
     return 2;
   app = argv[1];
   bool rays = std::string(argv[2]) == "on";
@@ -73,18 +82,31 @@ main(int argc, char **argv) {
                 levels.MaxSupportedFeatureLevel);
     return 1;
   }
-  if (argc == 5) {
-    bool expected_async = std::string(argv[3]) == "on";
-    bool expected_queue = std::string(argv[4]) == "on";
-    bool got_async = Config::getInstance().getSwitch(
-        "d3d12.asyncArchive", env::getEnvVar("MULLION_D3D12_ASYNC_ARCHIVE"), false, sw::exactlyOne);
-    bool got_queue = Config::getInstance().getSwitch(
-        "d3d12.queueResidency", env::getEnvVar("MULLION_D3D12_QUEUE_RESIDENCY"), false, sw::exactlyOne);
-    if (got_async != expected_async || got_queue != expected_queue) {
-      std::printf("failed: %s expected asyncArchive=%s queueResidency=%s, got %d %d\n",
-                  argv[1], argv[3], argv[4], int(got_async), int(got_queue));
-      return 1;
-    }
+  bool expected_async = std::string(argv[3]) == "on";
+  bool expected_queue = std::string(argv[4]) == "on";
+  bool got_async = Config::getInstance().getSwitch(
+      "d3d12.asyncArchive", env::getEnvVar("MULLION_D3D12_ASYNC_ARCHIVE"), false, sw::exactlyOne);
+  bool got_queue = Config::getInstance().getSwitch(
+      "d3d12.queueResidency", env::getEnvVar("MULLION_D3D12_QUEUE_RESIDENCY"), false, sw::exactlyOne);
+  if (got_async != expected_async || got_queue != expected_queue) {
+    std::printf("failed: %s expected asyncArchive=%s queueResidency=%s, got %d %d\n",
+                argv[1], argv[3], argv[4], int(got_async), int(got_queue));
+    return 1;
+  }
+  ReadOptions();
+  if (immediate_markers != (std::string(argv[5]) == "on")) {
+    std::printf("failed: %s expected immediateMarkers=%s, got %d\n", argv[1], argv[5], int(immediate_markers));
+    return 1;
+  }
+  const BOOL uma = std::string(argv[6]) == "on";
+  D3D12_FEATURE_DATA_ARCHITECTURE memory{0, FALSE, !uma, TRUE};
+  D3D12_FEATURE_DATA_ARCHITECTURE1 memory1{0, FALSE, !uma, TRUE, TRUE};
+  if (CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &memory, sizeof(memory)) != S_OK ||
+      CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &memory1, sizeof(memory1)) != S_OK || memory.UMA != uma ||
+      memory1.UMA != uma || memory.CacheCoherentUMA || memory1.CacheCoherentUMA || !memory.TileBasedRenderer ||
+      !memory1.TileBasedRenderer || memory1.IsolatedMMU) {
+    std::printf("failed: %s expected UMA=%s, got %d %d\n", argv[1], argv[6], memory.UMA, memory1.UMA);
+    return 1;
   }
   return 0;
 }

@@ -359,6 +359,9 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   D3D11On12Source on12_source_{this};
 
   bool advertise_numa_ = false;
+  // d3d12.reportUMA: only what D3D12_FEATURE_ARCHITECTURE and ARCHITECTURE1 answer. the heaps stay a UMA adapter's, as
+  // advertise_numa_ has them, and DXGI's memory is all local either way
+  bool report_uma_ = true;
 
   mullion::mutex residency_lock_;
   std::atomic<HRESULT> removed_ = S_OK;
@@ -557,9 +560,14 @@ public:
     keep_structure_inputs = Config::getInstance().getOption<bool>("d3d12.keepAccelerationStructureInputs", true);
     emulate_depth_bounds = Config::getInstance().getOption<bool>("d3d12.emulateDepthBounds", true);
     timestamp_queries = Config::getInstance().getOption<bool>("d3d12.timestampQueries", true);
-    // jdrly/mullion: both on by default, as before upstream's 2660559, until a SWTOR session shows what they cost
+    // jdrly/mullion: both on by default, as before upstream's 2660559; SWTOR's profile has the markers off
     // (docs/swtor/README.md)
     immediate_markers = Config::getInstance().getOption<bool>("d3d12.immediateMarkers", true);
+    if (!immediate_markers)
+      Logger::info("Mullion: d3d12.immediateMarkers=False");
+    report_uma_ = Config::getInstance().getOption<bool>("d3d12.reportUMA", true);
+    if (!report_uma_)
+      Logger::info("Mullion: d3d12.reportUMA=False");
     report_emulated_features = Config::getInstance().getOption<bool>("d3d12.reportEmulatedFeatures", true);
     
     WMTDepthStencilInfo info{};
@@ -1100,7 +1108,7 @@ public:
         return FAIL(E_INVALIDARG);
       out->CacheCoherentUMA = FALSE;
       out->TileBasedRenderer = TRUE;
-      out->UMA = !advertise_numa_;
+      out->UMA = report_uma_ && !advertise_numa_;
       return S_OK;
     }
     case D3D12_FEATURE_ARCHITECTURE1: {
@@ -1111,7 +1119,7 @@ public:
         return FAIL(E_INVALIDARG);
       out->CacheCoherentUMA = FALSE;
       out->TileBasedRenderer = TRUE;
-      out->UMA = !advertise_numa_;
+      out->UMA = report_uma_ && !advertise_numa_;
       out->IsolatedMMU = FALSE;
       return S_OK;
     }
@@ -1631,6 +1639,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC *pDesc, REFIID riid, void **ppDescriptorHeap) {
+    hitch::Scope creating(hitch::Descriptors);
     return mullion::CreateDescriptorHeap(this, pDesc, riid, ppDescriptorHeap);
   };
 
@@ -1931,6 +1940,7 @@ public:
       D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
   ) {
     InitReturnPtr(ppResource);
+    hitch::Scope creating(hitch::Create);
     HRESULT hr = S_OK;
     hr = ValidateHeapProperties(pHeapProps, HeapFlags, advertise_numa_);
     if (FAILED(hr))
@@ -1965,6 +1975,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreateHeap(const D3D12_HEAP_DESC *pDesc, REFIID riid, void **ppHeap) {
+    hitch::Scope creating(hitch::Create);
     HRESULT hr = S_OK;
     hr = ValidateHeapProperties(&pDesc->Properties, pDesc->Flags, advertise_numa_);
     if (FAILED(hr))
@@ -1984,6 +1995,7 @@ public:
     InitReturnPtr(ppResource);
     if (!pHeap)
       return FAIL(E_INVALIDARG);
+    hitch::Scope creating(hitch::Create);
     auto d3d12heap = static_cast<MTLD3D12Heap *>(pHeap);
     auto heap_desc = d3d12heap->GetDesc();
     HRESULT hr = S_OK;
@@ -2034,6 +2046,7 @@ public:
       const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **resource
   ) {
     InitReturnPtr(resource);
+    hitch::Scope creating(hitch::Create);
     if (!sparse_page_size_) {
       ERR("CreateReservedResource: tiled resources need placement sparse resources");
       return E_NOTIMPL;
@@ -2885,6 +2898,7 @@ public:
   // the changes before the next command buffer, the first GPU work that can use them
   void
   CommitResidency(late_fence::Phase *phase) final {
+    hitch::Scope committing(hitch::Residency);
     if (phase)
       phase->store("residency-lock", std::memory_order_relaxed);
     std::vector<WMT::Reference<WMT::Allocation>> additions;

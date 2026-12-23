@@ -102,7 +102,8 @@ test('host_stats', executable('host_stats', 'stats.cpp', override_options : ['cp
 test('host_gpu_error', executable('host_gpu_error', 'gpu_error.cpp', override_options : ['cpp_std=c++20'], native : true),
      args : files('../swtor/fixtures/session.log'), suite : 'host')
 # the HITCH and COMPILE lines, their scopes, the MULLION-PIPELINE line and its limiter, and the fixture's lines
-test('host_hitch', executable('host_hitch', 'hitch.cpp', override_options : ['cpp_std=c++20'], native : true),
+test('host_hitch', executable('host_hitch', 'hitch.cpp', override_options : ['cpp_std=c++20'],
+                              dependencies : dependency('threads', native : true), native : true),
      args : files('../swtor/fixtures/session.log'), suite : 'host')
 # the lines a removed device, a command buffer that hasn't completed and a refused feature level write, against the
 # same fixture
@@ -216,8 +217,15 @@ profile_queries = custom_target('profile_queries', input : '../../src/d3d12/d3d1
                                 output : 'profile_queries.inc', capture : true,
                                 command : [find_program('sed', native : true), '-n', '-e',
                                            '/case D3D12_FEATURE_D3D12_OPTIONS5:/,/^    }/p',
-                                           '-e', '/case D3D12_FEATURE_FEATURE_LEVELS:/,/^    }/p', '@INPUT@'])
-profile_probe = executable('profile_probe', ['swtor_profile.cpp', profile_queries, '../../src/util/config/config.cpp'],
+                                           '-e', '/case D3D12_FEATURE_FEATURE_LEVELS:/,/^    }/p',
+                                           '-e', '/case D3D12_FEATURE_ARCHITECTURE:/,/^    }/p',
+                                           '-e', '/case D3D12_FEATURE_ARCHITECTURE1:/,/^    }/p', '@INPUT@'])
+profile_options = custom_target('profile_options', input : '../../src/d3d12/d3d12_device.cpp',
+                                output : 'profile_options.inc', capture : true,
+                                command : [find_program('sed', native : true), '-n',
+                                           '/^    immediate_markers = /,/reportUMA=False/p', '@INPUT@'])
+profile_probe = executable('profile_probe', ['swtor_profile.cpp', profile_queries, profile_options,
+                                             '../../src/util/config/config.cpp'],
                            include_directories : mullion_native_include_path, cpp_args : ['-D__cdecl='],
                            override_options : ['cpp_std=c++20'], native : true)
 test('host_swtor_profile', find_program('python3', native : true),

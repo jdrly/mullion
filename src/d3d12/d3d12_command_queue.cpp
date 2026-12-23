@@ -704,6 +704,23 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   mullion::mutex feedback_mutex_;
   std::vector<std::pair<WMT::Reference<MetalCommandBuffer>, uint64_t>> unsettled_;
 
+  // MULLION_STATS: the GPU's time on a command buffer Metal has completed (HITCH's gpuMs), once for each: by the
+  // completion thread when its status has come by then, else by SettleFeedback
+  static void
+  CountGPUTime(MetalCommandBuffer &cmdbuf) {
+    if (!stats::on)
+      return;
+    uint64_t began, ended;
+    if constexpr (Metal4) {
+      auto feedback = cmdbuf.feedback();
+      began = feedback.gpu_start, ended = feedback.gpu_end;
+    } else {
+      began = cmdbuf.gpuStartTime(), ended = cmdbuf.gpuEndTime();
+    }
+    if (ended > began)
+      hitch::counters.gpu_ns.fetch_add(ended - began, std::memory_order_relaxed);
+  }
+
   // reads what feedback has come, all of it when `wait`
   void
   SettleFeedback(bool wait) {
@@ -715,6 +732,10 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       auto status = cmdbuf.status();
       if (status <= WMTCommandBufferStatusScheduled)
         return false;
+      if (stats::on)
+        hitch::counters.unsettled.fetch_sub(1, std::memory_order_relaxed);
+      if (status == WMTCommandBufferStatusCompleted)
+        CountGPUTime(cmdbuf);
       if (status == WMTCommandBufferStatusError) {
         ReportGPUError(seq, cmdbuf, SUCCEEDED(device_->RemovedReason()));
         device_->LoseDevice(RemovalCause::GPUError);
@@ -1142,18 +1163,8 @@ private:
       // read once: Metal may fail the buffer between two reads, and an error neither the report below nor the list of
       // buffers whose status is to come sees would be lost
       const auto status = inflight.cmdbuf.status();
-      // MULLION_STATS: the GPU's time on it, when Metal has given it by now (HITCH's gpuMs)
-      if (stats::on && status == WMTCommandBufferStatusCompleted) {
-        uint64_t began, ended;
-        if constexpr (Metal4) {
-          auto feedback = inflight.cmdbuf.feedback();
-          began = feedback.gpu_start, ended = feedback.gpu_end;
-        } else {
-          began = inflight.cmdbuf.gpuStartTime(), ended = inflight.cmdbuf.gpuEndTime();
-        }
-        if (ended > began)
-          hitch::counters.gpu_ns.fetch_add(ended - began, std::memory_order_relaxed);
-      }
+      if (status == WMTCommandBufferStatusCompleted)
+        CountGPUTime(inflight.cmdbuf);
       if (status == WMTCommandBufferStatusError) {
         bool first = SUCCEEDED(device_->RemovedReason());
         ReportGPUError(internal_seq, inflight.cmdbuf, first);
@@ -1280,6 +1291,8 @@ private:
       if (status <= WMTCommandBufferStatusScheduled) {
         std::lock_guard lock(feedback_mutex_);
         unsettled_.emplace_back(inflight.cmdbuf, internal_seq);
+        if (stats::on)
+          hitch::counters.unsettled.fetch_add(1, std::memory_order_relaxed);
       }
       for (auto &allocator : inflight.allocators)
         if (allocator)
@@ -1511,6 +1524,8 @@ public:
     inflight_cmdbuf_seq_.fetch_add(1);
     inflight_cmdbuf_seq_.notify_one();
     inflight_cmdbuf_wait_thread_.join();
+    if (stats::on)
+      hitch::counters.unsettled.fetch_sub(unsettled_.size(), std::memory_order_relaxed);
     if (fence_thread_.joinable()) {
       monitor_->Stop();
       fence_thread_.join();

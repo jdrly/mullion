@@ -10,6 +10,7 @@
 using namespace std::chrono_literals;
 namespace mullion = std;
 namespace late_fence { using Phase = std::atomic<const char *>; }
+namespace hitch { constexpr int Residency = 0; struct Scope { explicit Scope(int) {} ~Scope() {} }; }
 constexpr int S_OK = 0;
 
 namespace WMT {
