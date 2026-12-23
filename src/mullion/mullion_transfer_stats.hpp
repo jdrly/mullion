@@ -6,9 +6,9 @@
 namespace mullion::transfer {
 
 enum Event {
-  Copies, Buffer, Native, Texels, Bytes, BackExact, BackOther, Predicated, Skipped, Hoisted,
+  Copies, Buffer, Native, Texels, Bytes, BackExact, BackOther, Predicated, Skipped, Hoisted, Region,
   Discards, Full, Partial, RT, DS, Other,
-  Barrier, Rebind, Clear, CopyPass, Resolve, Compute, Query, CloseList, Misc,
+  Barrier, Rebind, Clear, CopyPass, Marker, Resolve, Compute, Query, CloseList, Misc,
   PresentCopy, Draw, Shown, Dropped, Count
 };
 
@@ -75,9 +75,9 @@ Whole(const Region *region, uint64_t width, uint32_t height, uint32_t subresourc
 inline std::string
 Section(double, uint64_t presents) {
   static constexpr const char *names[] = {
-      "copies", "buf", "native", "texels", "bytes", "backExact", "backOther", "pred", "skip", "hoist",
+      "copies", "buf", "native", "texels", "bytes", "backExact", "backOther", "pred", "skip", "hoist", "region",
       "discard", "full", "partial", "rt", "ds", "other",
-      "barrier", "rebind", "clear", "copy", "resolve", "compute", "query", "close", "misc",
+      "barrier", "rebind", "clear", "copy", "marker", "resolve", "compute", "query", "close", "misc",
       "presentCopy", "draw", "shown", "drop"
   };
   static_assert(std::size(names) == Count);

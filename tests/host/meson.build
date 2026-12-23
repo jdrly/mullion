@@ -102,7 +102,8 @@ test('host_stats', executable('host_stats', 'stats.cpp', override_options : ['cp
 test('host_gpu_error', executable('host_gpu_error', 'gpu_error.cpp', override_options : ['cpp_std=c++20'], native : true),
      args : files('../swtor/fixtures/session.log'), suite : 'host')
 # the HITCH and COMPILE lines, their scopes, the MULLION-PIPELINE line and its limiter, and the fixture's lines
-test('host_hitch', executable('host_hitch', 'hitch.cpp', override_options : ['cpp_std=c++20'], native : true),
+test('host_hitch', executable('host_hitch', 'hitch.cpp', override_options : ['cpp_std=c++20'],
+                              dependencies : dependency('threads', native : true), native : true),
      args : files('../swtor/fixtures/session.log'), suite : 'host')
 # the lines a removed device, a command buffer that hasn't completed and a refused feature level write, against the
 # same fixture

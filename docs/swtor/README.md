@@ -120,7 +120,7 @@ removed with `DXGI_ERROR_DEVICE_HUNG`. A release build doesn't have it.
 | `CACHE rejected=` | The `STATS` section of a window in which Metal refused stored shaders, each then deleted from the cache and converted again | The same | Me: a damaged cache, or one a macOS update made stale |
 | `RESETINFLIGHT resets= lists=` | The `STATS` section of a window in which a command allocator was `Reset` with lists recorded from it still queued or on the GPU: those `Reset`s, and the lists they handed to the queues ([ADR 0002](adr/0002-gpu-objects-live-until-the-gpu-is-done.md)) | The same | Me: how often the game resets an allocator in flight |
 | `ARCHIVEDRAW made= missed= ms=` | The `STATS` section of a window in which pipelines the program's pipeline archive was recorded to hold were made at their first draw, on the thread that records it (upstream's `055ab02`, batch 4): `made` those pipelines, `missed` those of them the archive didn't have after all (an unreadable shard, a pipeline Metal didn't add), which Metal then compiled there, `ms` the time the draws waited for them. Before `055ab02` they were compiled ahead on the compile threads (private ticket 58) | The same | Me: what making archived pipelines at their first draw costs a session |
-| `HITCH frame= dtMs= inDriverMs= (pct%) \| <category>=n/ms … or none \| queue: gpuMs= encodeMs= drawableMs= behind= [unsettled=] \| at=` | With `MULLION_STATS=1`, at the Present that ends a frame of `MULLION_HITCH_MS` or longer, before that second's `STATS` line | `d3d12.log` (`wine.log`), at `warn` | The app's session report (its ticket 13 reads `inDriverMs` and `pipelineWait`); me, after a stutter |
+| `HITCH frame= dtMs= inDriverMs= (pct%) \| <category>=n/ms … or none \| queue: gpuMs= encodeMs= drawableMs= behind= [unsettled=] [\| offPresent: <category>=n/ms …] \| at=` | With `MULLION_STATS=1`, at the Present that ends a frame of `MULLION_HITCH_MS` or longer, before that second's `STATS` line | `d3d12.log` (`wine.log`), at `warn` | The app's session report (its ticket 13 reads `inDriverMs` and `pipelineWait`); me, after a stutter |
 | `COMPILE frame= dtMs= shaders=n/ms psos=n/ms renderWait=n/ms cache=hits/misses queued=` | With `MULLION_STATS=1`, at the Present that ends a frame in which a shader was converted, a Metal pipeline compiled or a draw waited, or that took 33.4 ms or more; right after its `HITCH` line | The same, at `warn` with a `HITCH` line, else `info` | The app's session report, which reads d9mt's line of that name |
 | `MULLION-PIPELINE at= kind= ms= late= variant= name= [[n earlier lines suppressed]]` | Always, for each pipeline made that took 20 ms or more, or was made after the first Present, at most 30 lines in 10 s. Replaces `D3D12 pipeline made: <kind>; <name>; <ms> ms`, which only `MULLION_D3D12_GPU_ERRORS` wrote, and only for late pipelines | `d3d12.log` (`wine.log`), at `info` | Me, after a stutter: which pipeline, and which variant |
 | `MULLION-PIPELINE-TOTALS late= ms= longestMs=` | With `MULLION_D3D12_GPU_ERRORS`, at each queue's release: the pipelines made after the first Present, their total and longest ms. Replaces `D3D12 pipeline totals: …` | The same | Me |
@@ -340,13 +340,16 @@ a frame in a later window. Counters are sampled independently, so related counts
   32-bit limit contributes zero. `backExact` counts swap chain destinations with matching DXGI format, dimensions,
   mip and sample counts, `backOther` the rest. `pred` counts predicated copies including `skip`, which contribute
   nothing to `copies` or `bytes`. `hoist` counts successful `PreCopy` hoists including region copies.
+- `region` counts the `CopyBufferRegion` and `CopyTextureRegion` calls recorded, whose copies `copies` and `bytes`
+  leave out. In a predication region it counts them whether they ran or not.
 - `discard` counts `DiscardResource` hints. `full` means no region, or all subresources and either no rectangles or
   a rectangle covering the whole surface. The optimization ignores all rectangles, even those counted as `full`.
   `partial` counts the rest. `rt`, `ds` and `other` split them by resource flags.
-- `barrier`, `rebind`, `clear`, `copy`, `resolve`, `compute`, `query`, `close` and `misc` count what ended an open
-  render encoder while recording, before Metal merges passes. Ordering points that leave it open count nothing.
+- `barrier`, `rebind`, `clear`, `copy`, `marker`, `resolve`, `compute`, `query`, `close` and `misc` count what ended
+  an open render encoder while recording, before Metal merges passes. Ordering points that leave it open count nothing.
   `rebind` includes clearing the bound state. `misc` includes pipeline changes, encoder capacity limits and passes
-  ended by an enabled discard.
+  ended by an enabled discard. `marker` is `WriteBufferImmediate`'s waiting markers being written, which
+  `d3d12.immediateMarkers` turns off; its `DEFAULT` values count in `copy`.
 - `presentCopy` counts previous-frame rectangles copied in Commit, once per rectangle across both eyes. `draw` counts
   presenter draws, including GDI. `shown` and `drop` count frames sent to a drawable or lost, excluding GDI. With the
   present thread on, mailbox release counts overwritten and superseded frames as drops and successful copies as
@@ -373,12 +376,13 @@ present whose `nextDrawable` blocked 1149.3 ms of its 1199.8 ms `encodeMs`; `tes
 | `frame` | Presents of the counted swap chain, the one that ends the frame included |
 | `dtMs` | The frame: Present to Present, in ms |
 | `inDriverMs` (`pct%`) | The time the presenting thread spent in the driver's calls that can block, during the frame, and its share of `dtMs`. This driver's name for d9mt's `inD9mtMs` |
-| categories | `name=n/ms`, in this order, each with the calls and their ms: `pipelineWait`, a draw or dispatch waiting for its Metal pipeline (compiled on a compile thread, or made now); `shaderConvert`, `CreateGraphicsPipelineState`, `CreateComputePipelineState` and `CreatePipelineState`, and a shader converted for a variant at draw time; `present`, the Present call up to the end of its frame; `fenceWait`, `SetEventOnCompletion` and `SetEventOnMultipleFenceCompletion` without an event. One with nothing in it is left out; `none` when all are. A call inside another counts in the outer one only, so the categories add up to `inDriverMs` |
+| categories | `name=n/ms`, in this order, each with the calls and their ms: `pipelineWait`, a draw or dispatch waiting for its Metal pipeline (compiled on a compile thread, or made now); `shaderConvert`, `CreateGraphicsPipelineState`, `CreateComputePipelineState` and `CreatePipelineState`, and a shader converted for a variant at draw time; `present`, the Present call up to the end of its frame; `fenceWait`, `SetEventOnCompletion` and `SetEventOnMultipleFenceCompletion` without an event; `create`, `CreateCommittedResource`, `CreatePlacedResource`, `CreateReservedResource`, `CreateHeap` and their numbered versions; `descriptors`, `CreateDescriptorHeap`; `residency`, waiting for the residency set and committing it, before a command buffer or a tile mapping. One with nothing in it is left out; `none` when all are. A call inside another counts in the outer one only, so the categories add up to `inDriverMs` |
 | `gpuMs` | GPU time of the command buffers whose time Metal gave during the frame, each counted once. Metal can give it after the queue has seen the work done: such a buffer counts when a later one completes |
 | `encodeMs` | Time the queues spent on command buffers ended during the frame, from taking a buffer's slot to committing it. A buffer encoded on the parallel encode threads counts from the slot on |
 | `drawableMs` | Time spent in the Mac's `nextDrawable` during the frame, as the bridge timed the call ([§ The nextDrawable line](#the-nextdrawable-line)). With `MULLION_PRESENT_THREAD=1`, the presenter's threads' time, which no queue waits for, taken at the next present. With `0`, the queues' presents' time, part of `encodeMs`: a present takes its drawable while its command buffer is encoded, on the thread that commits it. `0.0` when no drawable was taken. The report doesn't split the `queue:` group into categories, so it reads the line as before |
 | `behind` | Command buffers committed and not yet complete at the line, of all queues |
 | `unsettled` | Command buffers complete at the line whose GPU time isn't in `gpuMs` yet, of all queues. Left out at 0 |
+| `offPresent` | The same categories, summed over every other thread, for the calls that ended during the frame. This time overlaps the frame and other threads' time, and a thread may wait there with nothing else to do, so it isn't part of `inDriverMs` and can be longer than `dtMs`. Left out when there is none. It stands after `queue:`, where the app's report doesn't look for categories |
 | `at` | The local time of the line, `HH:MM:SS.mmm` |
 
 `COMPILE`, of all threads, not only the presenting one: `shaders` the shaders converted (or tried) and the ms of
@@ -396,11 +400,12 @@ under 900 bytes for any numbers; `host_hitch` tries the largest.
 Cost. Off: each scope tests one flag on entry and a null pointer on exit (one load, one compare and one branch, then
 one test: llvm-mingw `-O2`, `cmpb $1, stats::on; je`); each shader converted, Metal pipeline compiled, command buffer
 committed or completed, and deferred pipeline made tests one flag. On: a scope reads the clock twice when it is the
-thread's outermost one; each Present reads the eighteen counters (relaxed loads; `STATS` read its ten once a second
-before) and takes the presenting thread's frame; each shader converted and pipeline compiled reads the clock twice and
-adds two atomics, each command buffer committed reads it twice and adds one; each command buffer completed adds one
-atomic (three when its GPU time comes later), and once Metal says it completed, two bridge calls for its GPU times
-(Metal 3) or one (the Metal 4 feedback). A frame with a line reads the local time and makes one log call.
+thread's outermost one and adds two atomics; each Present reads the thirty-three counters (relaxed loads; `STATS` read
+its ten once a second before) and takes the presenting thread's frame; each shader converted and pipeline compiled
+reads the clock twice and adds two atomics, each command buffer committed reads it twice and adds one; each command
+buffer completed adds one atomic (three when its GPU time comes later), and once Metal says it completed, two bridge
+calls for its GPU times (Metal 3) or one (the Metal 4 feedback). A frame with a line reads the local time and makes
+one log call.
 
 ### The pipeline line
 

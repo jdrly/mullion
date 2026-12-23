@@ -5,7 +5,8 @@
 // (d3d12_swapchain.cpp), in the shape of d9mt's (driver/d3d9/d3d9_hitch.h, driver/mtl/mtl_compile.h):
 //
 //   HITCH frame=2228 dtMs=70.0 inDriverMs=40.0 (57%) | pipelineWait=1/38.6ms present=1/1.4ms
-//     | queue: gpuMs=9.8 encodeMs=2.3 drawableMs=0.1 behind=2 | at=20:00:44.142
+//     | queue: gpuMs=9.8 encodeMs=2.3 drawableMs=0.1 behind=2 unsettled=1 | offPresent: create=3/12.0ms
+//     | at=20:00:44.142
 //   COMPILE frame=2228 dtMs=70.0 shaders=2/18.2ms psos=1/31.0ms renderWait=1/38.6ms cache=0/2 queued=0
 //
 // And always, whatever MULLION_STATS is, a line for each pipeline that took 20 ms or more or was made after the first
@@ -15,8 +16,9 @@
 //
 // inDriverMs is the time the presenting thread spent in the driver's calls that can block (Scope): this driver's name
 // for d9mt's inD9mtMs. Only the outermost scope of a thread counts, so the categories add up to it. A category with
-// nothing in it is left out; "none" when all are. A ticket adds a category with an entry before kCategories and its
-// name in kNames.
+// nothing in it is left out; "none" when all are. offPresent is the other threads' time in the same categories: it
+// overlaps the frame, so it isn't part of inDriverMs. It and unsettled are left out when there is none. A ticket adds
+// a category with an entry before kCategories and its name in kNames.
 //
 // Pure C++ (no Windows, no Metal): tests/host/hitch.cpp builds it natively.
 
@@ -37,10 +39,13 @@ enum Category : unsigned {
                  // for a variant at draw time
   Present,       // the Present call, up to the point its frame ends
   FenceWait,     // SetEventOnCompletion and SetEventOnMultipleFenceCompletion without an event: the call waits
+  Create,        // CreateCommittedResource, CreatePlacedResource, CreateReservedResource and CreateHeap
+  Descriptors,   // CreateDescriptorHeap
+  Residency,     // the residency set's lock and commit, before a command buffer or a tile mapping
   kCategories
 };
 inline constexpr const char *kNames[kCategories] = {
-    "pipelineWait", "shaderConvert", "present", "fenceWait"
+    "pipelineWait", "shaderConvert", "present", "fenceWait", "create", "descriptors", "residency"
 };
 
 // a thread's scopes since its last frame ended: the outermost ones only
@@ -69,6 +74,28 @@ SteadyNs() {
       .count();
 }
 
+// what COMPILE and HITCH's queue group read beside ticket 07's counters; any thread adds, each place testing
+// stats::on first
+struct Counters {
+  // shaders converted (or tried) and Metal pipelines compiled, each counted with its time when it ends (Timed): a
+  // shader's with its Metal function made and stored in the cache. STATS's sh and pso count them as they begin
+  std::atomic<uint64_t> shaders{0}, shader_ns{0}, pipelines{0}, pipeline_ns{0};
+  // time spent by the GPU on the command buffers completed (as Metal gives it, which can be later), encoding command
+  // buffers (from a slot taken to its commit), and in the bridge's nextDrawable for a present (part of encoding)
+  std::atomic<uint64_t> gpu_ns{0}, encode_ns{0}, drawable_ns{0};
+  // command buffers completed (or cancelled), against ticket 07's committed
+  std::atomic<uint64_t> completed{0};
+  // Metal pipelines left to the compile threads or to their first draw, not made yet
+  std::atomic<int64_t> compiling{0};
+  // command buffers completed whose GPU time Metal has yet to give, which gpu_ns gets when it does
+  std::atomic<int64_t> unsettled{0};
+  // every thread's scopes (Scope), as each thread's Frame has its own
+  std::atomic<uint64_t> scopes[kCategories]{}, scope_ns[kCategories]{};
+};
+
+// this DLL's
+inline Counters counters;
+
 // the time from here to End (or the scope's end) in `category` of this thread's frame, unless the thread is in a scope
 // already, which counts it. With MULLION_STATS off: one load and one branch here, one test of a null pointer at the end
 template <uint64_t (*Now)() = SteadyNs> class Scope {
@@ -92,8 +119,11 @@ public:
   End() {
     if (!frame_) [[likely]]
       return;
+    const uint64_t spent = Now() - start_;
     frame_->n[category_]++;
-    frame_->ns[category_] += Now() - start_;
+    frame_->ns[category_] += spent;
+    counters.scope_ns[category_].fetch_add(spent, std::memory_order_relaxed);
+    counters.scopes[category_].fetch_add(1, std::memory_order_relaxed);
     frame_->inside = false;
     frame_ = nullptr;
   }
@@ -125,38 +155,22 @@ private:
   uint64_t start_;
 };
 
-// what COMPILE and HITCH's queue group read beside ticket 07's counters; any thread adds, each place testing
-// stats::on first
-struct Counters {
-  // shaders converted (or tried) and Metal pipelines compiled, each counted with its time when it ends (Timed): a
-  // shader's with its Metal function made and stored in the cache. STATS's sh and pso count them as they begin
-  std::atomic<uint64_t> shaders{0}, shader_ns{0}, pipelines{0}, pipeline_ns{0};
-  // time spent by the GPU on the command buffers completed (as Metal gives it, which can be later), encoding command
-  // buffers (from a slot taken to its commit), and in the bridge's nextDrawable for a present (part of encoding)
-  std::atomic<uint64_t> gpu_ns{0}, encode_ns{0}, drawable_ns{0};
-  // command buffers completed (or cancelled), against ticket 07's committed
-  std::atomic<uint64_t> completed{0};
-  // Metal pipelines left to the compile threads or to their first draw, not made yet
-  std::atomic<int64_t> compiling{0};
-  // command buffers completed whose GPU time Metal has yet to give, which gpu_ns gets when it does
-  std::atomic<int64_t> unsettled{0};
-};
-
-// this DLL's
-inline Counters counters;
-
 struct Totals {
   uint64_t shaders = 0, shader_ns = 0, pipelines = 0, pipeline_ns = 0, gpu_ns = 0, encode_ns = 0, drawable_ns = 0,
            completed = 0;
   int64_t compiling = 0, unsettled = 0;
+  uint64_t scopes[kCategories] = {}, scope_ns[kCategories] = {};
 };
 
 inline Totals
 Read(const Counters &from = counters) {
   auto get = [](const auto &counter) { return counter.load(std::memory_order_relaxed); };
-  return {get(from.shaders), get(from.shader_ns), get(from.pipelines), get(from.pipeline_ns),
-          get(from.gpu_ns),  get(from.encode_ns), get(from.drawable_ns), get(from.completed), get(from.compiling),
-          get(from.unsettled)};
+  Totals totals{get(from.shaders), get(from.shader_ns), get(from.pipelines), get(from.pipeline_ns),
+                get(from.gpu_ns),  get(from.encode_ns), get(from.drawable_ns), get(from.completed), get(from.compiling),
+                get(from.unsettled)};
+  for (unsigned i = 0; i < kCategories; i++)
+    totals.scopes[i] = get(from.scopes[i]), totals.scope_ns[i] = get(from.scope_ns[i]);
+  return totals;
 }
 
 // the frames of the counted swap chain: Present to Present
@@ -170,6 +184,13 @@ public:
     dt_ms_ = first ? 0 : double(now - last_) / 1e6;
     last_ = now;
     frame_data_ = frame;
+    unsettled_ = totals.unsettled > 0 ? uint64_t(totals.unsettled) : 0;
+    // what the other threads added: all of it but this thread's
+    auto others = [](uint64_t all, uint64_t own) { return all > own ? all - own : 0; };
+    for (unsigned i = 0; i < kCategories; i++) {
+      off_present_.n[i] = others(totals.scopes[i] - last_totals_.scopes[i], frame.n[i]);
+      off_present_.ns[i] = others(totals.scope_ns[i] - last_totals_.scope_ns[i], frame.ns[i]);
+    }
     auto in = [&](uint64_t stats::Totals::*counter) { return stats.*counter - last_stats_.*counter; };
     auto of = [&](uint64_t Totals::*counter) { return totals.*counter - last_totals_.*counter; };
     waits_ = in(&stats::Totals::waits), wait_ns_ = in(&stats::Totals::wait_ns), hits_ = in(&stats::Totals::cache_hits);
@@ -179,7 +200,6 @@ public:
     drawable_ns_ = of(&Totals::drawable_ns);
     behind_ = stats.command_buffers > totals.completed ? stats.command_buffers - totals.completed : 0;
     compiling_ = totals.compiling > 0 ? uint64_t(totals.compiling) : 0;
-    unsettled_ = totals.unsettled > 0 ? uint64_t(totals.unsettled) : 0;
     last_stats_ = stats;
     last_totals_ = totals;
     hitch_ = !first && dt_ms_ >= hitch_ms;
@@ -207,23 +227,27 @@ public:
     std::snprintf(text, sizeof(text), "HITCH frame=%llu dtMs=%.1f inDriverMs=%.1f (%.0f%%) |",
                   (unsigned long long)frame_, dt_ms_, double(inside) / 1e6,
                   dt_ms_ > 0 ? 100.0 * double(inside) / 1e6 / dt_ms_ : 0.0);
-    std::string line = text;
-    bool any = false;
-    for (unsigned i = 0; i < kCategories; i++)
-      if (frame_data_.n[i]) {
-        std::snprintf(text, sizeof(text), " %s=%llu/%.1fms", kNames[i], (unsigned long long)frame_data_.n[i],
-                      double(frame_data_.ns[i]) / 1e6);
-        line += text;
-        any = true;
-      }
-    if (!any)
-      line += " none";
+    auto categories = [](const Frame &spent) {
+      std::string list;
+      char text[64];
+      for (unsigned i = 0; i < kCategories; i++)
+        if (spent.n[i] || spent.ns[i]) {
+          std::snprintf(text, sizeof(text), " %s=%llu/%.1fms", kNames[i], (unsigned long long)spent.n[i],
+                        double(spent.ns[i]) / 1e6);
+          list += text;
+        }
+      return list;
+    };
+    std::string line = text, own = categories(frame_data_), others = categories(off_present_);
+    line += own.empty() ? " none" : own;
     std::snprintf(text, sizeof(text), " | queue: gpuMs=%.1f encodeMs=%.1f drawableMs=%.1f behind=%llu",
                   double(gpu_ns_) / 1e6, double(encode_ns_) / 1e6, double(drawable_ns_) / 1e6,
                   (unsigned long long)behind_);
     line += text;
     if (unsettled_)
       line += " unsettled=" + std::to_string(unsettled_);
+    if (!others.empty())
+      line += " | offPresent:" + others;
     std::snprintf(text, sizeof(text), " | at=%02u:%02u:%02u.%03u", at.hour % 100, at.minute % 100, at.second % 100,
                   at.millisecond % 1000);
     return line.substr(0, stats::kLineLimit - 1 - std::strlen(text)) + text;
@@ -246,7 +270,8 @@ public:
 private:
   uint64_t frame_ = 0, last_ = 0;
   double dt_ms_ = 0;
-  Frame frame_data_;
+  // the presenting thread's scopes and the other threads'
+  Frame frame_data_, off_present_;
   uint64_t shaders_ = 0, psos_ = 0, waits_ = 0, wait_ns_ = 0, hits_ = 0, misses_ = 0;
   uint64_t shader_ns_ = 0, pipeline_ns_ = 0, gpu_ns_ = 0, encode_ns_ = 0, drawable_ns_ = 0, behind_ = 0,
            compiling_ = 0, unsettled_ = 0;

@@ -1639,6 +1639,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC *pDesc, REFIID riid, void **ppDescriptorHeap) {
+    hitch::Scope creating(hitch::Descriptors);
     return mullion::CreateDescriptorHeap(this, pDesc, riid, ppDescriptorHeap);
   };
 
@@ -1939,6 +1940,7 @@ public:
       D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
   ) {
     InitReturnPtr(ppResource);
+    hitch::Scope creating(hitch::Create);
     HRESULT hr = S_OK;
     hr = ValidateHeapProperties(pHeapProps, HeapFlags, advertise_numa_);
     if (FAILED(hr))
@@ -1973,6 +1975,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreateHeap(const D3D12_HEAP_DESC *pDesc, REFIID riid, void **ppHeap) {
+    hitch::Scope creating(hitch::Create);
     HRESULT hr = S_OK;
     hr = ValidateHeapProperties(&pDesc->Properties, pDesc->Flags, advertise_numa_);
     if (FAILED(hr))
@@ -1992,6 +1995,7 @@ public:
     InitReturnPtr(ppResource);
     if (!pHeap)
       return FAIL(E_INVALIDARG);
+    hitch::Scope creating(hitch::Create);
     auto d3d12heap = static_cast<MTLD3D12Heap *>(pHeap);
     auto heap_desc = d3d12heap->GetDesc();
     HRESULT hr = S_OK;
@@ -2042,6 +2046,7 @@ public:
       const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **resource
   ) {
     InitReturnPtr(resource);
+    hitch::Scope creating(hitch::Create);
     if (!sparse_page_size_) {
       ERR("CreateReservedResource: tiled resources need placement sparse resources");
       return E_NOTIMPL;
@@ -2893,6 +2898,7 @@ public:
   // the changes before the next command buffer, the first GPU work that can use them
   void
   CommitResidency(late_fence::Phase *phase) final {
+    hitch::Scope committing(hitch::Residency);
     if (phase)
       phase->store("residency-lock", std::memory_order_relaxed);
     std::vector<WMT::Reference<WMT::Allocation>> additions;
