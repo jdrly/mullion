@@ -2879,7 +2879,6 @@ public:
         return;
     } else if (!PreBlit(transfer::CopyPass))
       return;
-    CountRegion(predicated);
 
     if (device_->scene_scaling && pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
       TagSceneCopy(static_cast<MTLD3D12Resource *>(pSrc->pResource));
@@ -2909,6 +2908,7 @@ public:
     // discard invalid & empty box
     if (src_box.left >= src_box.right || src_box.front >= src_box.back || src_box.top >= src_box.bottom)
       return;
+    CountRegion(predicated);
 
     if (pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
       DecomposeSubresource(dst_desc, pDst->SubresourceIndex, &dst_level, &dst_slice, &dst_planar);
@@ -5317,7 +5317,11 @@ public:
         D3D12_BOX box{};
         if (pSrcRect)
           box = {(UINT)pSrcRect->left, (UINT)pSrcRect->top, 0, (UINT)pSrcRect->right, (UINT)pSrcRect->bottom, 1};
+        auto outer = allocator_->helper_reason_;
+        if (stats::on) // CountRegion's: the program recorded a resolve
+          allocator_->helper_reason_ = transfer::Resolve;
         CopyTextureRegion(&to, DstX, DstY, 0, &from, pSrcRect ? &box : nullptr);
+        allocator_->helper_reason_ = outer;
         return;
       }
     }

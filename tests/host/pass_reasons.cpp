@@ -44,6 +44,28 @@ struct D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
   UINT Value;
 };
 
+enum DXGI_FORMAT { DXGI_FORMAT_UNKNOWN };
+enum D3D12_RESOLVE_MODE {
+  D3D12_RESOLVE_MODE_AVERAGE,
+  D3D12_RESOLVE_MODE_ENCODE_SAMPLER_FEEDBACK,
+  D3D12_RESOLVE_MODE_DECODE_SAMPLER_FEEDBACK,
+};
+enum D3D12_TEXTURE_COPY_TYPE { D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+struct ID3D12Resource;
+struct D3D12_TEXTURE_COPY_LOCATION {
+  ID3D12Resource *pResource;
+  D3D12_TEXTURE_COPY_TYPE Type;
+  struct {
+    UINT SubresourceIndex;
+  } index;
+};
+struct D3D12_RECT {
+  long left, top, right, bottom;
+};
+struct D3D12_BOX {
+  UINT left, top, front, right, bottom, back;
+};
+
 enum class EncoderType { Null, Render, Blit, Predicate };
 enum { WMTBlitCommandNop, WMTBlitCommandCopyFromBufferToBuffer };
 struct wmtcmd_base {
@@ -83,9 +105,13 @@ struct Buffer {
   Allocation allocation;
   Allocation *current() { return &allocation; }
 };
+struct Texture {
+  unsigned sampleCount() { return 1; }
+};
 struct ID3D12Resource {};
 struct MTLD3D12Resource : ID3D12Resource {
   Buffer *buffer;
+  Texture *texture = nullptr;
   MTLD3D12Resource(Buffer *buffer) : buffer(buffer) {}
 };
 
@@ -153,6 +179,16 @@ struct MTLD3D12GraphicsCommandListImpl {
 #include "region.inc"
   void
 #include "copy.inc"
+  // the real one's reasons and count
+  void
+  CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION *, UINT, UINT, UINT, const D3D12_TEXTURE_COPY_LOCATION *,
+                    const D3D12_BOX *) {
+    PredicatedPasses predicated(this, transfer::CopyPass);
+    PreBlit(transfer::CopyPass);
+    CountRegion(predicated);
+  }
+  void
+#include "resolve.inc"
   void
 #include "immediate.inc"
 #include "marker.inc"
@@ -211,6 +247,12 @@ main() {
       list.CopyBufferRegion(&to, 0, &from, 0, 64);
     }
     equal("one that another call is made of doesn't", list.allocator_->transfers_, 0, 1, 2);
+    Texture one, other;
+    from.texture = &one, to.texture = &other;
+    list.ResolveSubresourceRegion(&to, 0, 0, 0, &from, 0, nullptr, DXGI_FORMAT_UNKNOWN, D3D12_RESOLVE_MODE_AVERAGE);
+    equal("a resolve of a source with one sample doesn't", list.allocator_->transfers_, 0, 1, 2);
+    list.CopyTextureRegion(nullptr, 0, 0, 0, nullptr, nullptr);
+    equal("and a copy after it does", list.allocator_->transfers_, 0, 1, 3);
   }
 
   std::printf(failures ? "%u failed\n" : "passed\n", failures);

@@ -1,5 +1,6 @@
 #!/bin/sh
-# the last two runs are the controls: markers that count as copies, and region copies that aren't counted, have to fail
+# the last three runs are the controls: markers that count as copies, region copies that aren't counted, and resolves
+# that count as region copies, have to fail
 set -eu
 cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
@@ -14,6 +15,8 @@ sed -n '/^  WriteBufferImmediate($/,/^  }$/p' "$list" > "$tmp/immediate.inc"
 sed -n '/^  struct Marker {/,/^  std::vector<Marker> markers_;$/p' "$list" > "$tmp/marker.inc"
 sed -n '/^  WriteMarkers() {/,/^  }$/p' "$list" > "$tmp/markers.inc"
 sed -n '/^  WriteImmediate($/,/^  }$/p' "$list" > "$tmp/write.inc"
+# only its first part, which copies a source with one sample
+{ sed -n '/^  ResolveSubresourceRegion($/,/^    PredicatedPasses predicated(this, transfer::Resolve);$/p' "$list"; echo "  }"; } > "$tmp/resolve.inc"
 for part in "$tmp"/*.inc; do
   [ -s "$part" ] || { echo "$(basename "$part"): its source is not found"; exit 1; }
 done
@@ -39,3 +42,4 @@ control() {
 }
 control markers.inc 's/, transfer::Marker//' 'markers end a pass as markers'
 control region.inc 's/++allocator_.*;/;/' 'a region copy counts'
+control resolve.inc 's/helper_reason_ = transfer::Resolve;/helper_reason_ = outer;/' 'a resolve of a source with one sample'
