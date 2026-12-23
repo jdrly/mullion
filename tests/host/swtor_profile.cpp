@@ -56,9 +56,16 @@ CheckFeatureSupport(D3D12_FEATURE feature, void *pFeatureData, UINT DataSize) {
   }
 }
 
+static bool immediate_markers;
+
+static void
+ReadOptions() {
+#include "profile_options.inc"
+}
+
 int
 main(int argc, char **argv) {
-  if (argc != 3 && argc != 5)
+  if (argc != 6)
     return 2;
   app = argv[1];
   bool rays = std::string(argv[2]) == "on";
@@ -73,18 +80,21 @@ main(int argc, char **argv) {
                 levels.MaxSupportedFeatureLevel);
     return 1;
   }
-  if (argc == 5) {
-    bool expected_async = std::string(argv[3]) == "on";
-    bool expected_queue = std::string(argv[4]) == "on";
-    bool got_async = Config::getInstance().getSwitch(
-        "d3d12.asyncArchive", env::getEnvVar("MULLION_D3D12_ASYNC_ARCHIVE"), false, sw::exactlyOne);
-    bool got_queue = Config::getInstance().getSwitch(
-        "d3d12.queueResidency", env::getEnvVar("MULLION_D3D12_QUEUE_RESIDENCY"), false, sw::exactlyOne);
-    if (got_async != expected_async || got_queue != expected_queue) {
-      std::printf("failed: %s expected asyncArchive=%s queueResidency=%s, got %d %d\n",
-                  argv[1], argv[3], argv[4], int(got_async), int(got_queue));
-      return 1;
-    }
+  bool expected_async = std::string(argv[3]) == "on";
+  bool expected_queue = std::string(argv[4]) == "on";
+  bool got_async = Config::getInstance().getSwitch(
+      "d3d12.asyncArchive", env::getEnvVar("MULLION_D3D12_ASYNC_ARCHIVE"), false, sw::exactlyOne);
+  bool got_queue = Config::getInstance().getSwitch(
+      "d3d12.queueResidency", env::getEnvVar("MULLION_D3D12_QUEUE_RESIDENCY"), false, sw::exactlyOne);
+  if (got_async != expected_async || got_queue != expected_queue) {
+    std::printf("failed: %s expected asyncArchive=%s queueResidency=%s, got %d %d\n",
+                argv[1], argv[3], argv[4], int(got_async), int(got_queue));
+    return 1;
+  }
+  ReadOptions();
+  if (immediate_markers != (std::string(argv[5]) == "on")) {
+    std::printf("failed: %s expected immediateMarkers=%s, got %d\n", argv[1], argv[5], int(immediate_markers));
+    return 1;
   }
   return 0;
 }

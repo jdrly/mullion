@@ -557,9 +557,11 @@ public:
     keep_structure_inputs = Config::getInstance().getOption<bool>("d3d12.keepAccelerationStructureInputs", true);
     emulate_depth_bounds = Config::getInstance().getOption<bool>("d3d12.emulateDepthBounds", true);
     timestamp_queries = Config::getInstance().getOption<bool>("d3d12.timestampQueries", true);
-    // jdrly/mullion: both on by default, as before upstream's 2660559, until a SWTOR session shows what they cost
+    // jdrly/mullion: both on by default, as before upstream's 2660559; SWTOR's profile has the markers off
     // (docs/swtor/README.md)
     immediate_markers = Config::getInstance().getOption<bool>("d3d12.immediateMarkers", true);
+    if (!immediate_markers)
+      Logger::info("Mullion: d3d12.immediateMarkers=False");
     report_emulated_features = Config::getInstance().getOption<bool>("d3d12.reportEmulatedFeatures", true);
     
     WMTDepthStencilInfo info{};
