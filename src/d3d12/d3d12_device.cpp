@@ -359,6 +359,9 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   D3D11On12Source on12_source_{this};
 
   bool advertise_numa_ = false;
+  // d3d12.reportUMA: only what D3D12_FEATURE_ARCHITECTURE and ARCHITECTURE1 answer. the heaps stay a UMA adapter's, as
+  // advertise_numa_ has them, and DXGI's memory is all local either way
+  bool report_uma_ = true;
 
   mullion::mutex residency_lock_;
   std::atomic<HRESULT> removed_ = S_OK;
@@ -562,6 +565,9 @@ public:
     immediate_markers = Config::getInstance().getOption<bool>("d3d12.immediateMarkers", true);
     if (!immediate_markers)
       Logger::info("Mullion: d3d12.immediateMarkers=False");
+    report_uma_ = Config::getInstance().getOption<bool>("d3d12.reportUMA", true);
+    if (!report_uma_)
+      Logger::info("Mullion: d3d12.reportUMA=False");
     report_emulated_features = Config::getInstance().getOption<bool>("d3d12.reportEmulatedFeatures", true);
     
     WMTDepthStencilInfo info{};
@@ -1102,7 +1108,7 @@ public:
         return FAIL(E_INVALIDARG);
       out->CacheCoherentUMA = FALSE;
       out->TileBasedRenderer = TRUE;
-      out->UMA = !advertise_numa_;
+      out->UMA = report_uma_ && !advertise_numa_;
       return S_OK;
     }
     case D3D12_FEATURE_ARCHITECTURE1: {
@@ -1113,7 +1119,7 @@ public:
         return FAIL(E_INVALIDARG);
       out->CacheCoherentUMA = FALSE;
       out->TileBasedRenderer = TRUE;
-      out->UMA = !advertise_numa_;
+      out->UMA = report_uma_ && !advertise_numa_;
       out->IsolatedMMU = FALSE;
       return S_OK;
     }

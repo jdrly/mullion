@@ -52,6 +52,7 @@ namespace mullion {
       { "d3d12.asyncArchive",   "True" },
       { "d3d12.queueResidency", "True" },
       { "d3d12.immediateMarkers", "False" },
+      { "d3d12.reportUMA", "False" },
     }} },
     { R"(\\SONIC_X_SHADOW_GENERATIONS\.exe$)", {{
       { "d3d11.ignoreMapFlagNoWait",   "True" },

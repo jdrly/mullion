@@ -216,11 +216,13 @@ profile_queries = custom_target('profile_queries', input : '../../src/d3d12/d3d1
                                 output : 'profile_queries.inc', capture : true,
                                 command : [find_program('sed', native : true), '-n', '-e',
                                            '/case D3D12_FEATURE_D3D12_OPTIONS5:/,/^    }/p',
-                                           '-e', '/case D3D12_FEATURE_FEATURE_LEVELS:/,/^    }/p', '@INPUT@'])
+                                           '-e', '/case D3D12_FEATURE_FEATURE_LEVELS:/,/^    }/p',
+                                           '-e', '/case D3D12_FEATURE_ARCHITECTURE:/,/^    }/p',
+                                           '-e', '/case D3D12_FEATURE_ARCHITECTURE1:/,/^    }/p', '@INPUT@'])
 profile_options = custom_target('profile_options', input : '../../src/d3d12/d3d12_device.cpp',
                                 output : 'profile_options.inc', capture : true,
                                 command : [find_program('sed', native : true), '-n',
-                                           '/^    immediate_markers = /,/^      Logger::info/p', '@INPUT@'])
+                                           '/^    immediate_markers = /,/reportUMA=False/p', '@INPUT@'])
 profile_probe = executable('profile_probe', ['swtor_profile.cpp', profile_queries, profile_options,
                                              '../../src/util/config/config.cpp'],
                            include_directories : mullion_native_include_path, cpp_args : ['-D__cdecl='],

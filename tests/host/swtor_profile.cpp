@@ -34,6 +34,10 @@ std::string env::getEnvVar(const char *name) {
 void Logger::info(const std::string &message) { std::puts(message.c_str()); }
 void Logger::warn(const std::string &message) { std::puts(message.c_str()); }
 
+// the device's
+static bool immediate_markers, report_uma_;
+constexpr bool advertise_numa_ = false;
+
 static HRESULT
 CheckFeatureSupport(D3D12_FEATURE feature, void *pFeatureData, UINT DataSize) {
   constexpr bool report_emulated_features = true;
@@ -56,8 +60,6 @@ CheckFeatureSupport(D3D12_FEATURE feature, void *pFeatureData, UINT DataSize) {
   }
 }
 
-static bool immediate_markers;
-
 static void
 ReadOptions() {
 #include "profile_options.inc"
@@ -65,7 +67,7 @@ ReadOptions() {
 
 int
 main(int argc, char **argv) {
-  if (argc != 6)
+  if (argc != 7)
     return 2;
   app = argv[1];
   bool rays = std::string(argv[2]) == "on";
@@ -94,6 +96,16 @@ main(int argc, char **argv) {
   ReadOptions();
   if (immediate_markers != (std::string(argv[5]) == "on")) {
     std::printf("failed: %s expected immediateMarkers=%s, got %d\n", argv[1], argv[5], int(immediate_markers));
+    return 1;
+  }
+  const BOOL uma = std::string(argv[6]) == "on";
+  D3D12_FEATURE_DATA_ARCHITECTURE memory{0, FALSE, !uma, TRUE};
+  D3D12_FEATURE_DATA_ARCHITECTURE1 memory1{0, FALSE, !uma, TRUE, TRUE};
+  if (CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &memory, sizeof(memory)) != S_OK ||
+      CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &memory1, sizeof(memory1)) != S_OK || memory.UMA != uma ||
+      memory1.UMA != uma || memory.CacheCoherentUMA || memory1.CacheCoherentUMA || !memory.TileBasedRenderer ||
+      !memory1.TileBasedRenderer || memory1.IsolatedMMU) {
+    std::printf("failed: %s expected UMA=%s, got %d %d\n", argv[1], argv[6], memory.UMA, memory1.UMA);
     return 1;
   }
   return 0;

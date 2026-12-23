@@ -6,8 +6,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 device=src/d3d12/d3d12_device.cpp
 sed -n -e '/case D3D12_FEATURE_D3D12_OPTIONS5:/,/^    }/p' \
-  -e '/case D3D12_FEATURE_FEATURE_LEVELS:/,/^    }/p' "$device" > "$tmp/profile_queries.inc"
-sed -n '/^    immediate_markers = /,/^      Logger::info/p' "$device" > "$tmp/profile_options.inc"
+  -e '/case D3D12_FEATURE_FEATURE_LEVELS:/,/^    }/p' -e '/case D3D12_FEATURE_ARCHITECTURE:/,/^    }/p' \
+  -e '/case D3D12_FEATURE_ARCHITECTURE1:/,/^    }/p' "$device" > "$tmp/profile_queries.inc"
+sed -n '/^    immediate_markers = /,/reportUMA=False/p' "$device" > "$tmp/profile_options.inc"
 for part in "$tmp"/*.inc; do
   [ -s "$part" ] || { echo "$(basename "$part"): its source is not found"; exit 1; }
 done
@@ -31,3 +32,4 @@ control() {
   grep -q "failed: swtor_RC2.exe expected $2" "$tmp/out" || { cat "$tmp/out"; exit 1; }
 }
 control immediateMarkers 'immediateMarkers=off, got 1'
+control reportUMA 'UMA=off, got 1 1'
