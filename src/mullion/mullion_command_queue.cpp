@@ -132,7 +132,9 @@ CommandQueue::CommandQueue(WMT::Device device) :
     encodeThread([this]() { this->EncodingThread(); }),
     finishThread([this]() { this->WaitForFinishThread(); }),
     device(device),
-    commandQueue(device.newCommandQueue(kCommandChunkCount)),
+    present_split_(d3d11_stats::EnvSwitch("MULLION_PRESENT_SPLIT")),
+    // commandBuffer blocks once this many are uncompleted, and a chunk that splits has two
+    commandQueue(device.newCommandQueue(present_split_ ? 2 * kCommandChunkCount : kCommandChunkCount)),
     shared_event_listener(SharedEventListener_create()),
     event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
     staging_allocator({
@@ -284,12 +286,32 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     device.sampleTimestamps(buffer.cpu_begin, buffer.gpu_begin);
     buffer.committed = diag::Now();
   }
-  FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle);
-  cmdbuf.commit();
+  FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_,
+               chunk.attached_cmdbuf.handle);
+  // not `cmdbuf`, which a split has committed already
+  chunk.attached_cmdbuf.commit();
   heartbeat::Submitted();
 
   ready_for_commit.fetch_add(1, std::memory_order_release);
   ready_for_commit.notify_one();
+}
+
+WMT::CommandBuffer
+CommandQueue::SplitForPresent(uint64_t seq, WMT::CommandBuffer cmdbuf) {
+  auto &chunk = chunks[seq % kCommandChunkCount];
+  // a chunk has one present; a second one stays in the present's command buffer
+  if (chunk.split_cmdbuf)
+    return cmdbuf;
+  auto present = commandQueue.commandBuffer();
+  if (!present)
+    return cmdbuf;
+  FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu commits its work before the present as %#llx", this, seq,
+               cmdbuf.handle);
+  cmdbuf.commit();
+  heartbeat::Submitted();
+  chunk.split_cmdbuf = std::move(chunk.attached_cmdbuf);
+  chunk.attached_cmdbuf = present;
+  return present;
 }
 
 uint32_t
@@ -326,22 +348,28 @@ CommandQueue::WaitForFinishThread() {
     if (stopped.load())
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
+    if (chunk.split_cmdbuf && (profile_ || chunk.split_cmdbuf.status() <= WMTCommandBufferStatusScheduled))
+      chunk.split_cmdbuf.waitUntilCompleted();
     if (profile_ || chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
       chunk.attached_cmdbuf.waitUntilCompleted();
     }
     auto completed = profile_ ? diag::Now() : 0;
     FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu completes, status %llu", this, internal_seq,
            uint64_t(chunk.attached_cmdbuf.status()));
-    if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
-      ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
-      // the first: Metal fails the command buffers after a fault too
-      static bool dumped;
-      if (!std::exchange(dumped, true))
-        WMTFlightDump("a command buffer error");
-    }
-    if (auto logs = chunk.attached_cmdbuf.logs()) {
-      for (auto &log : logs.elements()) {
-        ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
+    for (auto &cmdbuf : {std::ref(chunk.split_cmdbuf), std::ref(chunk.attached_cmdbuf)}) {
+      if (!cmdbuf.get())
+        continue;
+      if (cmdbuf.get().status() == WMTCommandBufferStatusError) {
+        ERR("Device error at frame ", chunk.frame_, ": ", cmdbuf.get().error().description().getUTF8String());
+        // the first: Metal fails the command buffers after a fault too
+        static bool dumped;
+        if (!std::exchange(dumped, true))
+          WMTFlightDump("a command buffer error");
+      }
+      if (auto logs = cmdbuf.get().logs()) {
+        for (auto &log : logs.elements()) {
+          ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
+        }
       }
     }
 
@@ -356,7 +384,8 @@ CommandQueue::WaitForFinishThread() {
           samples.buffer.resolveCounterRange(0, samples.used, clock.data(), clock.size() * sizeof(uint64_t));
       }
       auto lines = diag::Line("cmdbuf", profile_->id, internal_seq, buffer.committed, completed,
-                              chunk.attached_cmdbuf.gpuStartTime(), chunk.attached_cmdbuf.gpuEndTime(),
+                              (chunk.split_cmdbuf ? chunk.split_cmdbuf : chunk.attached_cmdbuf).gpuStartTime(),
+                              chunk.attached_cmdbuf.gpuEndTime(),
                               buffer.submitted, buffer.passes.size(), buffer.presents, buffer.timestamps);
       lines += diag::Line("calibration", profile_->id, internal_seq, buffer.cpu_begin, buffer.gpu_begin, cpu_end, gpu_end);
       for (auto &pass : buffer.passes) {
@@ -385,6 +414,8 @@ CommandQueue::WaitForFinishThread() {
       WARN("Omitted indirect mesh draw (GS) because of too many object threadgroups (", omitted,
            "); later indirect draws reserve parts for this many");
     }
+    if (d3d11_stats::Enabled() && chunk.split_cmdbuf)
+      d3d11_stats::gpu.Completed(this, false, chunk.split_cmdbuf.gpuStartTime(), chunk.split_cmdbuf.gpuEndTime());
     if (d3d11_stats::Enabled())
       d3d11_stats::gpu.Completed(
           this, chunk.signal_frame_latency_fence_ != ~0ull, chunk.attached_cmdbuf.gpuStartTime(),

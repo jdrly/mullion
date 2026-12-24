@@ -932,6 +932,11 @@ public:
   }
 
   void
+  presentDrawableWithDeadline(MetalDrawable drawable, double deadline) {
+    MTLCommandBuffer_presentDrawableWithDeadline(handle, drawable, deadline);
+  }
+
+  void
   encodeSpatialScale(FXSpatialScaler scaler, Texture color, Texture output, Fence fence) {
     MTLCommandBuffer_encodeSpatialScale(handle, scaler, color, output, fence);
   }

@@ -1550,7 +1550,15 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
-      data->state.layer_props.display_sync_enabled = data->after > 0;
+      data->state.layer_props.display_sync_enabled = data->after > 0 || data->state.pacing.display_sync;
+      if (queue_.SplitsPresents() && encoder_count > encoder_index) {
+        // a debug group ends in the command buffer it began in
+        if (diag::events)
+          groups.Enter(cmdbuf, {});
+        cmdbuf = queue_.SplitForPresent(seqId, cmdbuf);
+        if (diag::events)
+          groups.Enter(cmdbuf, current->event_path ? current->event_path : "");
+      }
       auto t0 = clock::now();
       auto drawable = data->presenter->encodeCommands(
           cmdbuf, data->backbuffer, data->state,
@@ -1565,10 +1573,16 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       auto t1 = clock::now();
       currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
       // without a layer, the frame goes to the window through GDI once the command buffer completes
-      if (drawable && data->after > 0)
-        cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
-      else if (drawable)
-        cmdbuf.presentDrawable(drawable);
+      if (drawable) {
+        gw2::PresentThrough(cmdbuf, drawable, data->after, data->state.pacing.deadline);
+      } else if (data->state.pacing.relay_fences && data->presenter->lostDrawable()) {
+        // later passes wait for the present's fences in place of what the present waited for
+        auto encoder = cmdbuf.blitCommandEncoder();
+        metal_encoder_count++;
+        data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
+        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
+        encoder.endEncoding();
+      }
       data->~PresentData();
       break;
     }

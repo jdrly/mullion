@@ -128,7 +128,7 @@ Presenter::changeGammaRamp(const MullionGammaRamp *gamma_ramp) {
 }
 
 Presenter::PresentState
-Presenter::synchronizeLayerProperties() {
+Presenter::synchronizeLayerProperties(const gw2::PresentPacing &pacing) {
   uint64_t display_setting_version = 0;
 
   WMTQueryDisplaySettingForLayer(
@@ -173,7 +173,7 @@ Presenter::synchronizeLayerProperties() {
   if (final_colorspace == WMTColorSpaceHDR_scRGB)
     metadata.edr_scale *= 0.8;
 
-  return {metadata, layer_props_, final_colorspace, gamma_lut_texture_, present_blit_, present_scale_};
+  return {metadata, layer_props_, final_colorspace, gamma_lut_texture_, present_blit_, present_scale_, pacing};
 }
 
 template <typename CommandBuffer, typename Encoder>
@@ -193,6 +193,13 @@ Presenter::encodeCommands(
   layer_.setColorSpace(state.colorspace);
 
   auto drawable = layer_ ? layer_.nextDrawable() : WMT::MetalDrawable{};
+  if (layer_ && state.pacing.relay_fences && drawables_.Asked(bool(drawable))) {
+    if (drawables_.Lost())
+      WARN("Present: the layer gave no drawable (it timed out, or its drawable size is 0); its frames are dropped");
+    else
+      Logger::info(str::format("Present: the layer gives drawables again, after ", drawables_.Missed(),
+                            " dropped frames"));
+  }
   if (layer_ && !drawable) {
     if (present_times_)
       present_times_->NoDrawable();

@@ -137,6 +137,9 @@ public:
 private:
   CommandQueue *queue;
   WMT::Reference<WMT::CommandBuffer> attached_cmdbuf;
+  // the chunk's work before its present, committed before attached_cmdbuf (SplitForPresent); null for most chunks.
+  // the timestamp readback names it, so it goes after the readback does
+  WMT::Reference<WMT::CommandBuffer> split_cmdbuf;
   
   CommandList<ArgumentEncodingContext> list_enc;
   AllocationRefTracking ref_tracker;
@@ -154,6 +157,7 @@ public:
     list_enc.reset();
     ref_tracker.clear();
     attached_cmdbuf = nullptr;
+    split_cmdbuf = nullptr;
   }
 };
 
@@ -193,6 +197,8 @@ private:
   mullion::thread encodeThread;
   mullion::thread finishThread;
   WMT::Device device;
+  // MULLION_PRESENT_SPLIT=1: the present pass gets a command buffer of its own (SplitForPresent)
+  const bool present_split_;
   WMT::Reference<WMT::CommandQueue> commandQueue;
 
   obj_handle_t shared_event_listener;
@@ -290,6 +296,16 @@ public:
 
   */
   void CommitCurrentChunk();
+
+  bool
+  SplitsPresents() const {
+    return present_split_;
+  }
+
+  // of the encode thread, before chunk `seq`'s present pass: commits what the chunk has encoded into `cmdbuf`, so the
+  // GPU works on it while nextDrawable blocks, and returns the command buffer the rest goes in. The queue's order and
+  // the passes' fences keep the present behind the work. Returns `cmdbuf` where it can't split
+  WMT::CommandBuffer SplitForPresent(uint64_t seq, WMT::CommandBuffer cmdbuf);
 
   WMTSampleBufferAttachmentInfo ProfilePass(EncoderData *pass, diag::ProfileBuffer *&buffer);
 

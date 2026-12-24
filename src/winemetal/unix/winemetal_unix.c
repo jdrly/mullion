@@ -1732,6 +1732,14 @@ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static NTSTATUS
+_MTLCommandBuffer_presentDrawableWithDeadline(void *obj) {
+  struct unixcall_generic_obj_obj_double_noret *params = obj;
+  [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
+                                                 atTime:CACurrentMediaTime() + params->arg1];
+  return STATUS_SUCCESS;
+}
+
 #ifdef NDEBUG
 static inline unsigned
 emulated_family(void) {
@@ -8362,6 +8370,7 @@ const void *__wine_unix_call_funcs[] = {
     &_MetalView_isOccluded,
     &_MetalView_waitUntilVisible,
     &_WMTSetThreadQoS,
+    &_MTLCommandBuffer_presentDrawableWithDeadline,
 };
 
 #ifndef MULLION_NATIVE
@@ -8589,6 +8598,7 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MetalView_isOccluded,
     &_MetalView_waitUntilVisible,
     &_WMTSetThreadQoS,
+    &_MTLCommandBuffer_presentDrawableWithDeadline,
 };
 _Static_assert(sizeof(__wine_unix_call_wow64_funcs) / sizeof(__wine_unix_call_wow64_funcs[0]) == WMTUnixCallCount,
                "32-bit bridge call count");
