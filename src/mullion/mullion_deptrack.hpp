@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include "util_bit.hpp"
+#include "winemetal.h"
 
 namespace mullion {
 
@@ -22,6 +23,13 @@ constexpr auto kAllLaneMask = ~0ull >> (64 /* uint64_t */ - kLane);
 constexpr auto kParity = 4; // can also use 3, although power of 2 is nice
 constexpr auto kParityLane = kParity * kLane;
 
+// how far back a tracker keeps a dependency under MULLION_DEPENDENCY_COMPRESSION=1, where the legacy policy keeps kLane
+// ids; what is older the checkpoints cover (FenceLocalityCheck::collectCompressed). a checkpoint comes every
+// kCheckpointStride ids at least
+constexpr auto kCompressedHorizon = 2 * kLane;
+constexpr auto kCheckpointStride = kLane - 1;
+
+static_assert(kCompressedHorizon < kParityLane);
 static_assert(kLog2Lane <= 6);
 static_assert(kLane > 1);
 
@@ -163,6 +171,14 @@ public:
     return laneMask() == 0;
   }
 
+  uint32_t
+  count() const {
+    uint32_t ret = 0;
+    for (int i = 0; i < kParity; i++)
+      ret += __builtin_popcountll(storage_[i]);
+    return ret;
+  }
+
   template <typename Fn>
   void
   forEach(Fn &&fn) {
@@ -228,23 +244,32 @@ public:
     storage_[cursor] = 0;
   };
 
+  // the accesses less than `horizon` ids before `id_before`. a horizon past Sz can hold more of them than the ring
+  // does: where the ring is full of them, every id between the horizon and the oldest one it has is given too, as each
+  // may have been an access that a later one took the place of
   template <typename Fn>
   size_t
-  enumerate(EncoderId id_before, Fn &&fn) {
+  enumerate(EncoderId id_before, EncoderId horizon, Fn &&fn) {
     size_t count = 0;
-    assert(id_before > Sz);
+    EncoderId oldest = id_before;
+    assert(id_before > Sz && id_before > horizon);
     for (size_t i = 0; i < Sz; i++) {
       auto c = storage_[(cursor + Sz - i) % Sz];
       if (c >= id_before) {
         assert(c - id_before <= Forward);
         continue;
       }
-      if (c > (id_before - Sz)) {
+      if (c > (id_before - horizon)) {
         fn(c);
+        oldest = c;
         count++;
         continue;
       }
-      break;
+      return count;
+    }
+    if (horizon > Sz) {
+      for (auto c = id_before - horizon + 1; c < oldest; c++, count++)
+        fn(c);
     }
     return count;
   }
@@ -265,15 +290,28 @@ struct EncoderBarrierState {
   uint64_t reserved                         : 56;
 };
 
+// `horizon` is the context's (FenceLocalityCheck::horizon): kLane, or kCompressedHorizon
 class GenericAccessTracker {
 public:
-  void accessShared(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
-  void accessExclusive(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
+  void accessShared(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, EncoderId horizon = kLane
+  );
+  void accessExclusive(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav, EncoderId horizon = kLane
+  );
 
-  void accessSharedPreRaster(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
-  void accessExclusivePreRaster(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
-  void accessSharedFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
-  void accessExclusiveFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
+  void accessSharedPreRaster(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, EncoderId horizon = kLane
+  );
+  void accessExclusivePreRaster(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav, EncoderId horizon = kLane
+  );
+  void accessSharedFragment(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, EncoderId horizon = kLane
+  );
+  void accessExclusiveFragment(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav, EncoderId horizon = kLane
+  );
 
 private:
   /**
@@ -293,8 +331,66 @@ class FenceLocalityCheck {
 public:
   FenceSet collectAndSimplifyWaits(FenceSet strong_fences, EncoderId id, bool implicit_pre_raster_wait = false);
 
+  // MULLION_DEPENDENCY_COMPRESSION=1. chosen before the first encoder and never changed after it
+  void
+  setCompressed(bool compressed) {
+    compressed_ = compressed;
+  }
+
+  bool
+  compressed() const {
+    return compressed_;
+  }
+
+  EncoderId
+  horizon() const {
+    return compressed_ ? kCompressedHorizon : kLane;
+  }
+
 private:
+  FenceSet collectLegacy(FenceSet strong_fences, EncoderId id, bool implicit_pre_raster_wait);
+  FenceSet collectCompressed(FenceSet strong_fences, EncoderId id, bool implicit_pre_raster_wait);
+
   std::array<FenceSet, kParityLane> summary_;
+
+  bool compressed_ = false;
+  // of the compressed policy: the encoder each summary is of, the first encoder, the latest checkpoint, and the encoder
+  // up to which all have finished once that checkpoint has
+  std::array<EncoderId, kParityLane> summary_ids_{};
+  EncoderId first_ = 0;
+  EncoderId checkpoint_ = 0;
+  EncoderId covered_ = 0;
+};
+
+// the fences an encoder waits for or updates: a render pass does so once for each of its two stages' sets together
+inline uint32_t
+EmittedFences(const FenceSet &set, const FenceSet *vertex_set = nullptr) {
+  return vertex_set ? set.unionOf(*vertex_set).count() : set.count();
+}
+
+constexpr WMTRenderStages kAllRenderStages = WMTRenderStages(
+    WMTRenderStageVertex | WMTRenderStageFragment | WMTRenderStageTile | WMTRenderStageObject | WMTRenderStageMesh
+);
+
+// the stages a render pass waits before and updates after, for a fence `stages` need. MULLION_RENDER_FENCE_ALL_STAGES=1
+// widens each to the whole pass: it holds back no stage alone and lets none go early. that took the hangs from Metal 4
+// on my DXMT fork (its ADR 0025), where the narrow stages left passes unordered
+class RenderFenceStages {
+public:
+  constexpr RenderFenceStages(bool all = false) : all_(all) {}
+
+  constexpr WMTRenderStages
+  operator()(WMTRenderStages stages) const {
+    return all_ ? kAllRenderStages : stages;
+  }
+
+  constexpr bool
+  all() const {
+    return all_;
+  }
+
+private:
+  bool all_;
 };
 
 } // namespace mullion
