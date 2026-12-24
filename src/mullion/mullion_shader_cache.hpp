@@ -13,6 +13,7 @@
 
 namespace mullion {
 
+// what D3D12's pipeline archives are named by. the shader store has ShaderCacheVersion
 constexpr int kMullionShaderCacheVersion = AIRCONV_VERSION;
 
 inline auto
@@ -49,6 +50,11 @@ PixelShaderOutputFormats(
 // with MULLION_SHADER_CACHE=0
 std::string ShaderCacheDirectory();
 
+// the version the shader store is opened with, which names its file and its table: AIRCONV_VERSION in the top 16 bits,
+// and below it 48 bits of SHA-1 over the converter's codegen id (MULLION_CODEGEN_ID, tools/codegen_id.py) and the
+// macOS version. another converter, LLVM, Metal compiler or macOS finds none of what this one stored
+uint64_t ShaderCacheVersion();
+
 // what SM50Initialize reports of a shader, which a pipeline reads before any of its functions is converted
 struct ShaderReflection {
   MTL_SHADER_REFLECTION reflection{};
@@ -79,7 +85,7 @@ public:
   // the reflection of the shader with this SHA-1, as an earlier pipeline or an earlier process stored it: with it and
   // the shader's converted functions, a pipeline is made without its bytecode being parsed at all. false when there
   // is none, and when what is stored is not a whole record. it is kept in the cache's table, which belongs to one
-  // AIRCONV_VERSION: a change to what SM50Initialize reports raises that version
+  // ShaderCacheVersion: a change to what SM50Initialize reports changes it
   bool getReflection(const Sha1Digest &shader, ShaderReflection &reflection);
   void setReflection(const Sha1Digest &shader, const ShaderReflection &reflection);
 

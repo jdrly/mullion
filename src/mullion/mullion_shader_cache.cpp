@@ -1,6 +1,10 @@
 #include "mullion_shader_cache.hpp"
+#include "log/log.hpp"
 #include "util_env.hpp"
 #include "util_string.hpp"
+#include <mullion_codegen.h>
+
+static_assert(sizeof(MULLION_CODEGEN_ID) == 65, "tools/codegen_id.py writes 64 hex digits");
 
 namespace mullion {
 
@@ -26,6 +30,27 @@ ShaderCacheDirectory() {
     return path.ends_with('/') ? path : path + "/";
   // Mullion's shaders differ from stock DXMT's at the same AIRCONV_VERSION, so the caches never share a directory
   return str::format("mullion/", env::getExeName(), "/");
+}
+
+uint64_t
+ShaderCacheVersion() {
+  static const uint64_t version = [] {
+    uint64_t macos[3] = {};
+    WMTGetOSVersion(&macos[0], &macos[1], &macos[2]);
+    Sha1HashState h;
+    h.update(MULLION_CODEGEN_ID, sizeof(MULLION_CODEGEN_ID));
+    h.update(macos);
+    auto digest = h.final();
+    // the store removes the files of lower versions (cache.c), so a raised AIRCONV_VERSION has to sort above every
+    // hash of the one before it
+    uint64_t version = AIRCONV_VERSION;
+    for (int i = 0; i < 6; i++)
+      version = version << 8 | digest.data[i];
+    Logger::info(str::format("shader cache: codegen ", std::string(MULLION_CODEGEN_ID, 12), ", macOS ", macos[0], ".",
+                             macos[1], ".", macos[2], ", version ", version));
+    return version;
+  }();
+  return version;
 }
 
 ShaderReflection
@@ -174,8 +199,8 @@ ShaderCache::ShaderCache(WMTMetalVersion metal_version) {
   if (path.empty())
     return;
   path += str::format("shaders_", (unsigned int)metal_version, ".db");
-  scache_writer_ = WMT::CacheWriter::alloc_init(path.c_str(), kMullionShaderCacheVersion);
-  scache_reader_ = WMT::CacheReader::alloc_init(path.c_str(), kMullionShaderCacheVersion);
+  scache_writer_ = WMT::CacheWriter::alloc_init(path.c_str(), ShaderCacheVersion());
+  scache_reader_ = WMT::CacheReader::alloc_init(path.c_str(), ShaderCacheVersion());
 }
 
 } // namespace mullion
