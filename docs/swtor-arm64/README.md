@@ -43,6 +43,9 @@ its variables too. The three options above are lines of the configuration, not v
 `.github/workflows/swtor-arm64.yml` is `gw2.yml` with Direct3D 12 on, for pull requests into `swtor-arm64` and pushes
 to it. It uses the scripts in `.github/gw2/` and the same pins. `gw2.yml` is unchanged and never runs here.
 
+A push builds on `xcode-27` with Xcode 27.2. A pull request builds on `macos-26` with that image's newest Xcode, because
+my fork's `xcode-27` jobs often get no runner. The `toolchain:` line of `VERSION` names the Xcode that built it.
+
 A run keeps its build for 7 days as the artifact `mullion-swtor-arm64-<commit>`. A push also publishes
 `mullion-swtor-arm64-<commit>.tar.xz` and its `.sha256` on the pre-release `swtor-arm64-builds`, which keeps the 30
 newest and is never marked latest. The archive has the layout of `gw2-on-mac`'s, with `d3d12.dll` and `d3d12core.dll`
