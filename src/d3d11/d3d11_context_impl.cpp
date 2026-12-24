@@ -6488,7 +6488,7 @@ public:
     Desc.DepthFormat = attached_planes_ & 1 ? state_.OutputMerger.DSV->pixelFormat() : WMTPixelFormatInvalid;
     Desc.StencilFormat = attached_planes_ & 2 ? state_.OutputMerger.DSV->pixelFormat() : WMTPixelFormatInvalid;
     Desc.DepthUnorm24 = false;
-    if (PS && PS->reflection().PixelShader.DepthOutput && state_.OutputMerger.DSV) {
+    if (PS && PS->reflection().PixelShader.DepthOutput && (attached_planes_ & 1)) {
       D3D11_DEPTH_STENCIL_VIEW_DESC dsv;
       state_.OutputMerger.DSV->GetDesc(&dsv);
       Desc.DepthUnorm24 = DepthBiasFormatOf(dsv.Format) == DepthBiasFormat::Unorm24;

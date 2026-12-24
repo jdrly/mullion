@@ -67,8 +67,9 @@ main() {
     auto context = defer ? deferred.Get() : immediate.Get();
     D3D11_TEXTURE2D_DESC desc{kWidth, 1, 1, 1, DXGI_FORMAT_R32_UINT, {1, 0}, D3D11_USAGE_DEFAULT,
                               D3D11_BIND_RENDER_TARGET};
-    ComPtr<ID3D11Texture2D> color, depth, color_read, depth_read;
+    ComPtr<ID3D11Texture2D> color, color_copy, depth, color_read, depth_read;
     CHECK(device->CreateTexture2D(&desc, nullptr, &color));
+    CHECK(device->CreateTexture2D(&desc, nullptr, &color_copy));
     desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
     desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
     CHECK(device->CreateTexture2D(&desc, nullptr, &depth));
@@ -131,9 +132,10 @@ main() {
     step("%s: draws that use depth, stencil or neither in turn", defer ? "deferred" : "immediate");
     begin();
     context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, .5f, 7);
-    // the pass that takes the clear; what comes after the copy starts without either plane
+    // the pass that takes the clear; what comes after the copy starts without either plane. a staging
+    // copy wouldn't do that in a command list
     draw(disabled.Get(), 9, 0, 0, kWidth);
-    context->CopyResource(color_read.Get(), color.Get());
+    context->CopyResource(color_copy.Get(), color.Get());
     draw(disabled.Get(), 1, 0, 0, kWidth);
     draw(depth_only.Get(), 2, .25f, 1, kWidth);
     draw(stencil_only.Get(), 3, 0, 2, kWidth);
