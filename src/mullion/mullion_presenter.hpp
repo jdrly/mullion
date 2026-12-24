@@ -4,6 +4,7 @@
 #include "dxgi.h"
 #include "mullion_command.hpp"
 #include "mullion_d3d11_stats.hpp"
+#include "mullion_gw2_pace.hpp"
 #include "rc/util_rc.hpp"
 #include "thread.hpp"
 #include "winemetal.h"
@@ -83,9 +84,10 @@ public:
     WMTColorSpace colorspace;
     WMT::Reference<WMT::Texture> gamma_lut;
     WMT::Reference<WMT::RenderPipelineState> blit, scale;
+    gw2::PresentPacing pacing;
   };
 
-  PresentState synchronizeLayerProperties();
+  PresentState synchronizeLayerProperties(const gw2::PresentPacing &pacing = {});
 
   // where a MetalFX scaler upscales `input` to: the layer's size on screen, in pixels, so a frame is shown at the
   // display's (in fullscreen) or the window's resolution. false while the layer has no size, or one smaller than the
@@ -112,6 +114,13 @@ public:
       std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id = 0,
       unsigned *encoder_count = nullptr
   );
+
+  // of the encode thread: the last present that relays its fences (PresentPacing) got no drawable, so nothing was
+  // encoded for it
+  bool
+  lostDrawable() const {
+    return drawables_.Lost();
+  }
 
   // draws the oldest frame encoded without a layer, at least `after` seconds after the previous one (as
   // presentDrawableAfterMinimumDuration does); call it once that frame's command buffer has completed. without a
@@ -170,6 +179,7 @@ private:
   WMT::Reference<WMT::PresentStatistics> statistics_ = WMT::MakePresentStatistics();
   // the frames encoded
   uint64_t frames_ = 0;
+  gw2::DrawableRun drawables_;
   std::unique_ptr<d3d11_stats::PresentTimes> present_times_;
   std::deque<WindowFrame> window_frames_;
   std::chrono::steady_clock::time_point window_last_draw_;

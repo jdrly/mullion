@@ -11,6 +11,7 @@
 #include "d3d11_context.hpp"
 #include "mullion_context.hpp"
 #include "mullion_d3d11_stats.hpp"
+#include "mullion_gw2_pace.hpp"
 #include "mullion_hud_state.hpp"
 #include "mullion_statistics.hpp"
 #include "mullion_presenter.hpp"
@@ -81,6 +82,20 @@ GetMonitorFormatBpp(DXGI_FORMAT Format) {
     Logger::warn(str::format("GetMonitorFormatBpp: Unknown format: ", Format));
     return 32;
   }
+}
+
+static const gw2::BackgroundSettings &
+BackgroundSettings() {
+  static const auto settings = [] {
+    auto policy = env::getEnvVar("MULLION_BG_POLICY");
+    auto parsed = gw2::BackgroundSettings::Parse(
+        env::getEnvVar("MULLION_BG_FPS"), env::getEnvVar("MULLION_BG_FPS_MINIMIZED"), policy
+    );
+    if (!parsed.policy_known)
+      WARN("Present: MULLION_BG_POLICY=", policy, " is neither focus nor occlusion; focus is used");
+    return parsed;
+  }();
+  return settings;
 }
 
 class ModeSetGuard {
@@ -160,13 +175,12 @@ public:
 
     preferred_max_frame_rate =
         Config::getInstance().getOption<int>("d3d11.preferredMaxFrameRate", 0);
-    wsi::WsiMode current_mode;
-    if (wsi::getCurrentDisplayMode(monitor_, &current_mode) &&
-        current_mode.refreshRate.denominator != 0 &&
-        current_mode.refreshRate.numerator != 0) {
-      init_refresh_rate_ = (double)current_mode.refreshRate.numerator /
-                           (double)current_mode.refreshRate.denominator;
-    }
+    init_refresh_rate_ = DisplayModeRate(monitor_);
+    if (bool split = pDevice->GetMullionDevice().queue().SplitsPresents(); split || pace_.any() || steady_sleep_)
+      Logger::info(str::format(
+          "Present: MULLION_PACE=", pace_.pace, " MULLION_DISPLAY_SYNC=", pace_.display_sync,
+          " MULLION_STEADY_SLEEP=", steady_sleep_, " MULLION_PRESENT_SPLIT=", split
+      ));
 
     handle_alt_tab_ = Config::getInstance().getOption<bool>("dxgi.handleAltTab", false);
 
@@ -416,6 +430,11 @@ public:
 
     *pDisplayMode = selected_mode;
     init_refresh_rate_ = double(selected_mode.RefreshRate.Numerator) / double(selected_mode.RefreshRate.Denominator);
+    if (pace_.pace) {
+      screen_refresh_rate_ = -1;
+      if (!gw2::KnownRate(init_refresh_rate_))
+        init_refresh_rate_ = DisplayModeRate(output_desc.Monitor);
+    }
     return S_OK;
   }
 
@@ -428,6 +447,10 @@ public:
       return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
 
     init_refresh_rate_ = DBL_MAX;
+    if (pace_.pace) {
+      init_refresh_rate_ = DisplayModeRate(hMonitor);
+      screen_refresh_rate_ = -1;
+    }
     return S_OK;
   }
 
@@ -657,14 +680,22 @@ public:
     return S_OK;
   }
 
+  // the refresh rate of the mode the monitor is in, DBL_MAX where unknown
+  static double
+  DisplayModeRate(HMONITOR monitor) {
+    wsi::WsiMode mode;
+    if (!wsi::getCurrentDisplayMode(monitor, &mode) || !mode.refreshRate.numerator || !mode.refreshRate.denominator)
+      return DBL_MAX;
+    return (double)mode.refreshRate.numerator / (double)mode.refreshRate.denominator;
+  }
+
   // the layer's size on screen changes after the buffers do (a window going fullscreen is resized by macOS after
   // ResizeBuffers, which saw its earlier size): the scaler follows it, so the frame is upscaled to what it is shown
   // at. frames already queued keep the scaler and texture they were given
   // a sync interval's duration of the display mode's refreshes, as the screen shows it (PaceToScreen)
   double
   PacedDuration(double duration) {
-    if (screen_refresh_rate_ < 0)
-      screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
+    FindScreenRefreshRate();
     double paced = PaceToScreen(duration, screen_refresh_rate_);
     if (paced != duration && (paced_[0] != duration || paced_[1] != screen_refresh_rate_)) {
       paced_[0] = duration;
@@ -675,6 +706,89 @@ public:
       ));
     }
     return paced;
+  }
+
+  void
+  FindScreenRefreshRate() {
+    if (screen_refresh_rate_ < 0)
+      screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
+  }
+
+  // a sync interval is of the display mode's refreshes, shown on the screen's
+  double
+  FrameDuration(UINT SyncInterval) {
+    return std::max(preferred_max_frame_rate ? SyncInterval * 1.0 / preferred_max_frame_rate
+                                             : PacedDuration(SyncInterval / init_refresh_rate_),
+                    preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
+  }
+
+  // MULLION_PACE and MULLION_DISPLAY_SYNC: how a frame that Metal shows is paced
+  gw2::FramePacing
+  PaceFrame(UINT SyncInterval) {
+    FindScreenRefreshRate();
+    auto pacing = gw2::Pace(
+        pace_, {SyncInterval, init_refresh_rate_, screen_refresh_rate_, preferred_max_frame_rate,
+                FrameDuration(SyncInterval)}
+    );
+    auto line = std::format(
+        "Present: paced as {}, interval {}, cap {}, mode {:.2f} Hz, screen {:.2f} Hz: minimum duration {:.2f} ms, "
+        "limiter {:.2f} ms, deadline {:.2f} ms",
+        pacing.mode, SyncInterval, preferred_max_frame_rate,
+        gw2::KnownRate(init_refresh_rate_) ? init_refresh_rate_ : 0, screen_refresh_rate_, pacing.after * 1000,
+        pacing.limiter * 1000, pacing.present.deadline * 1000
+    );
+    if (line != pacing_logged_)
+      Logger::info(pacing_logged_ = std::move(line));
+    return pacing;
+  }
+
+  // sleeps for the ns that `step` answers for the time it is given. MULLION_STEADY_SLEEP=1: the time left is taken
+  // from QueryPerformanceCounter and slept as a duration, so a clock that is set back can't make the sleep longer
+  template <typename Step>
+  void
+  SleepBy(Step &&step) {
+    using std::chrono::nanoseconds;
+    if (steady_sleep_) {
+      auto now = std::chrono::duration_cast<nanoseconds>(d3d11_stats::steady::now().time_since_epoch());
+      if (auto left = step(now.count()); left > 0)
+        std::this_thread::sleep_for(nanoseconds(left));
+    } else {
+      auto now = clock::now();
+      if (auto left = step(std::chrono::duration_cast<nanoseconds>(now.time_since_epoch()).count()); left > 0)
+        std::this_thread::sleep_until(now + std::chrono::duration_cast<clock::duration>(nanoseconds(left)));
+    }
+  }
+
+  // MULLION_BG_FPS and MULLION_BG_FPS_MINIMIZED: true while the window's presents are held to one of them. macOS paces
+  // no window it doesn't show, so a game in the background renders as fast as it can and the Mac runs hot
+  bool
+  ThrottleBackground(bool minimized, bool occluded) {
+    auto &settings = BackgroundSettings();
+    if (!settings.any() || !hWnd)
+      return false;
+    auto process_of = [](HWND window) {
+      DWORD process = 0;
+      if (window)
+        GetWindowThreadProcessId(window, &process);
+      return process;
+    };
+    const DWORD foreground = process_of(GetForegroundWindow());
+    auto limit = gw2::LimitInBackground(
+        settings, minimized, occluded, foreground, GetCurrentProcessId(), [&](DWORD process) {
+          return process_of(GetAncestor(hWnd, GA_ROOT)) == process ||
+                 process_of(GetAncestor(hWnd, GA_ROOTOWNER)) == process;
+        }
+    );
+    SleepBy([&](int64_t now) {
+      if (throttle_.Change(limit, now))
+        Logger::info(
+            limit.fps ? str::format("Present: ", gw2::ReasonText(limit.reason), ", so at most ", limit.fps,
+                                    " frames a second (foreground process ", foreground, ")")
+                      : std::string("Present: no longer limited as in the background")
+        );
+      return throttle_.Step(now);
+    });
+    return limit.fps;
   }
 
   void
@@ -908,6 +1022,15 @@ public:
     if (presentation_count_ % 16 == 0)
       FollowLayerSize();
 
+    // the sleeps come before the device's lock, which other threads wait for
+    const bool throttled = ThrottleBackground(window_minimized, window_occluded);
+    gw2::FramePacing pacing;
+    const bool paced = pace_.any() && native_view_ && !window_occluded && hr == S_OK;
+    if (paced) {
+      pacing = PaceFrame(SyncInterval);
+      SleepBy([&](int64_t now) { return cadence_.Step(now, int64_t(pacing.limiter * 1e9)); });
+    }
+
     if (should_exit_fs)
       SetFullscreenState(FALSE, nullptr);
 
@@ -955,20 +1078,17 @@ public:
       return hr;
     }
 
-    // a sync interval is of the display mode's refreshes, shown on the screen's
-    double vsync_duration =
-        std::max(preferred_max_frame_rate ? SyncInterval * 1.0 / preferred_max_frame_rate
-                                          : PacedDuration(SyncInterval / init_refresh_rate_),
-                 preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
+    if (!paced)
+      pacing.after = pacing.shown = FrameDuration(SyncInterval);
+    const double vsync_duration = pacing.after;
     uint32_t occluded_wait_ms = 0;
     if (window_occluded) {
-      if (screen_refresh_rate_ < 0)
-        screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
+      FindScreenRefreshRate();
       occluded_wait_ms = occludedPresentIntervalMs(screen_refresh_rate_ > 0 ? screen_refresh_rate_ : init_refresh_rate_);
     }
 
     // no refresh of the screen paces a frame that is not shown
-    const Shown shown_for{presented, SyncInterval, window_occluded || !hWnd ? 0 : vsync_duration, ScreenRefreshRate()};
+    const Shown shown_for{presented, SyncInterval, window_occluded || !hWnd ? 0 : pacing.shown, ScreenRefreshRate()};
 
     auto &cmd_queue = device_->GetMullionDevice().queue();
     auto chunk = cmd_queue.CurrentChunk();
@@ -989,7 +1109,7 @@ public:
         this, vsync_duration, shown_for, backbuffer = backbuffers_[0]->texture(), eye,
         sync_state = SyncFrame(++presentation_count_),
         upscaled = upscaled_backbuffer_->texture(),
-        scaler = this->metalfx_scaler, state = presenter->synchronizeLayerProperties(),
+        scaler = this->metalfx_scaler, state = presenter->synchronizeLayerProperties(pacing.present),
         occluded = window_occluded
       ](ArgumentEncodingContext &ctx) mutable {
         if (!occluded) {
@@ -1012,7 +1132,7 @@ public:
       });
     } else {
       chunk->emitcc([
-        this, vsync_duration, shown_for, state = presenter->synchronizeLayerProperties(),
+        this, vsync_duration, shown_for, state = presenter->synchronizeLayerProperties(pacing.present),
         sync_state = SyncFrame(++presentation_count_),
         backbuffer = backbuffers_[0]->texture(), eye,
         occluded = window_occluded
@@ -1047,6 +1167,8 @@ public:
       waitWindowVisible(hWnd, native_view_, occluded_wait_ms);
       hitches_.Reset();
     }
+    if (throttled)
+      hitches_.Reset();
     if (diag::profile) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
       diag::LatencyPresented(present_semaphore_);
@@ -1345,6 +1467,14 @@ private:
   // change comes with ResizeBuffers); below 0 until then
   double screen_refresh_rate_ = -1;
   double paced_[2]{};
+  const gw2::PaceSwitches pace_{
+      .pace = d3d11_stats::EnvSwitch("MULLION_PACE"), .display_sync = d3d11_stats::EnvSwitch("MULLION_DISPLAY_SYNC")
+  };
+  const bool steady_sleep_ = d3d11_stats::EnvSwitch("MULLION_STEADY_SLEEP");
+  // of the thread that presents
+  gw2::Cadence cadence_;
+  gw2::BackgroundThrottle throttle_;
+  std::string pacing_logged_;
   // of the thread that presents, under the device's lock but for the wait after a Present
   d3d11_stats::HitchTimer hitches_;
   // of the encode thread
