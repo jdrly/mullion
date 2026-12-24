@@ -128,7 +128,7 @@ jobs:
     needs: [lint]
     # Lint runs for pull requests only; !cancelled() lets this job run when Lint is skipped on push
     if: ${{ !cancelled() && (github.event_name == 'push' || (needs.lint.result == 'success' && needs.lint.outputs.build == 'true')) }}
-    runs-on: xcode-27
+    runs-on: ${{ github.event_name == 'push' && 'xcode-27' || 'macos-26' }}
     timeout-minutes: 120
     outputs:
       date: ${{ steps.stage.outputs.date }}
@@ -142,9 +142,13 @@ jobs:
           persist-credentials: false
       - name: Select Xcode
         run: |
-          sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
-          # airconv's and the command library's .metal sources need it; Xcode 26 and later ship without it
-          xcrun -f metal >/dev/null 2>&1 || { echo "Downloading the Metal toolchain"; xcodebuild -downloadComponent MetalToolchain; }
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
+            # airconv's and the command library's .metal sources need it; Xcode 26 and later ship without it
+            xcrun -f metal >/dev/null 2>&1 || { echo "Downloading the Metal toolchain"; xcodebuild -downloadComponent MetalToolchain; }
+          else
+            .github/select-xcode.sh
+          fi
       - name: Install meson
         run: pip3 install --break-system-packages "meson==$MESON_VERSION" "ninja==$NINJA_VERSION"
       - name: Script syntax
@@ -225,6 +229,7 @@ jobs:
         id: ccache
         run: PATH="$PATH:$PWD/toolchains/llvm-mingw/bin" .github/swtor/ccache.zsh setup x86_64 build-win64.txt
       - name: Restore the compiler cache
+        id: restore-ccache
         if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -245,8 +250,11 @@ jobs:
         run: |
           { echo '### Compiler cache'; echo '```'; .github/swtor/ccache.zsh stats; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # a different Xcode cannot use the push's cache. seed that pull request once per toolchain
       - name: Save the compiler cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/swtor-on-mac'
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/swtor-on-mac') ||
+          (github.event_name == 'pull_request' && !steps.restore-ccache.outputs.cache-matched-key)
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ steps.ccache.outputs.key }}

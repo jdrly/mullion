@@ -985,8 +985,10 @@ changed.
   `|| { echo ::error::…; exit 1; }`. Finally, it diffs the pull request against its merge-base with the base commit
   (`git diff --name-only -z --no-renames`) and sets `build=false` when every changed path matches `*.md` or `docs/*`
   (falling back to `build=true` if the diff cannot be computed).
-- **Build x86_64 (macOS)** (`build-macos`, `xcode-27`, Xcode 27.2): runs on every non-ignored push, and on a pull
-  request only after `Lint` succeeds with `build=true`. The release build the app installs, `meson setup --cross-file
+- **Build x86_64 (macOS)** (`build-macos`). I keep every non-ignored push on `xcode-27` with Xcode 27.2 for
+  publication. To avoid waiting for that runner on pull requests, I use `macos-26` after `Lint` succeeds with
+  `build=true`. On that runner `.github/select-xcode.sh` selects the newest Xcode, requires macOS SDK 26.4 or
+  later and installs the Metal toolchain if missing. Both jobs use the same release settings, `meson setup --cross-file
   build-win64.txt -Denable_d3d12=true -Denable_nvapi=false -Denable_nvngx=false --buildtype release --strip`, with
   llvm-mingw for the DLLs, 3Shain's Wine `v8.16-3shain` for Wine's files and LLVM 15.0.7 built without assertions. It
   checks out the whole history, so `git describe` finds upstream's last `v` tag. Stage signs `winemetal.so` ad hoc and
@@ -1032,7 +1034,9 @@ changed.
 
   The build checks also compute the converter's codegen id again from the checkout (`tools/codegen_id.py`,
   [caches.md](caches.md)) and require it in `d3d11.dll` and `d3d12core.dll`, which key the shader cache on it, and in
-  `VERSION`. The fifth break is a converter change the build's id doesn't follow: the id of the checkout with one
+  `VERSION`. I include the Metal compiler version in the id, so a pull request can have a different id from
+  the published build of the same tree. For example, I published `4e3ece09bd25` for `376c6dae` with Xcode 27.2
+  (run 51449387220). The fifth break is a converter change the build's id doesn't follow: the id of the checkout with one
   comment more in `src/airconv/dxbc_converter.cpp`, against this build. Both DLLs and `VERSION` have to fail.
 
   The host breaks. Every `tests/breaks/host_<test>[.<n>].patch` is a break of the host test `host_<test>`, and the
@@ -1192,8 +1196,10 @@ minutes to build; push nothing else while that runs. GitHub lets a pull request'
 old cache isn't used.
 
 **Compiler cache and shared host cache.** `build-macos` compiles through pinned `ccache` (`.github/swtor/ccache.zsh setup x86_64 build-win64.txt`):
-a pull request restores the newest cache of its toolchain (`ccache-x86_64-<id>-`), while a push to `swtor-on-mac`
-always compiles through an empty cache and saves it under its commit so published builds are compiled fresh. Locally,
+I start each push to `swtor-on-mac` with an empty compiler cache and save it under the commit. On pull requests
+I restore only a matching toolchain (`ccache-x86_64-<id>-`). The id includes the Xcode version and build and
+Apple clang's version. If neither the pull request nor the base has a matching cache, I save one for later
+runs of that pull request. Locally,
 `.github/swtor/ccache.zsh local` shares `${MULLION_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/mullion}/ccache` across
 worktrees (`CCACHE_MAXSIZE=10G`, `CCACHE_BASEDIR=$PWD`, `CCACHE_NOHASHDIR=true`, `CCACHE_SLOPPINESS=time_macros`,
 bypassed when `CCACHE_DISABLE` is set or `MULLION_NO_CCACHE=1`; `meson.build` defines no precompiled headers),
