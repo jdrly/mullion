@@ -49,7 +49,7 @@ public:
   void
   ParkBuffer(BufferBacking &&backing) {
     for (auto &evicted : buffers_.Park(std::move(backing)))
-      Remove(evicted.buffer, std::move(evicted.memory));
+      Remove(evicted.buffer, evicted.memory);
   }
 
   // makes the changes since the last commit take effect: right before a command buffer that may rely on them commits
@@ -70,7 +70,7 @@ private:
     ResidentBuffers(DeviceResidency &residency) : residency(residency) {}
     ~ResidentBuffers() {
       for (auto &backing : Drain())
-        residency.Remove(backing.buffer, std::move(backing.memory));
+        residency.Remove(backing.buffer, backing.memory);
       residency.Commit();
     }
   };

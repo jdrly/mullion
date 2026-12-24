@@ -203,7 +203,7 @@ private:
   uint64_t capacity_ = 0;
 
   std::shared_ptr<DeviceResidency> residency_;
-  // what free removes from the set, unless it parks obj_
+  // what free removes from the set, or null where it parks obj_
   WMT::Reference<WMT::Allocation> resident_;
 };
 

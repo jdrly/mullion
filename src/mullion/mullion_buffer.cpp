@@ -126,6 +126,8 @@ BufferAllocation::BufferAllocation(
 void
 BufferAllocation::free() {
   if (residency_ && capacity_) {
+    // they retain obj_, which may leave the pool, and its memory go, before this allocation does
+    cached_view_.clear();
     info_.length = capacity_;
     residency_->ParkBuffer({std::move(memory_), std::move(obj_), info_});
   } else if (residency_) {
@@ -139,7 +141,8 @@ BufferAllocation::enter(const std::shared_ptr<DeviceResidency> &residency, WMT::
   // a buffer from the pool has not left the set
   if (residency && allocation && !residency_) {
     residency_ = residency;
-    resident_ = allocation;
+    if (!capacity_)
+      resident_ = allocation;
     residency_->Add(allocation);
   }
   return this;

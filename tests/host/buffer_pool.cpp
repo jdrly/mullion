@@ -40,6 +40,7 @@ struct Object {
   uint64_t length = 0, address = 0;
   void *memory = nullptr;
   bool owned = false;
+  obj_handle_t parent = 0; // a view's buffer, which it retains
 };
 static constexpr obj_handle_t kDevice = 1, kSet = 2, kHeap = 3;
 static std::mutex fake;
@@ -66,16 +67,23 @@ NSObject_retain(obj_handle_t object) {
   EXPECT(objects.count(object));
   objects[object].references++;
 }
-void
-NSObject_release(obj_handle_t object) {
-  std::lock_guard lock(fake);
+static void
+Release(obj_handle_t object) {
   EXPECT(objects.count(object));
   if (--objects[object].references)
     return;
   EXPECT(!members.count(object));
   if (objects[object].owned)
     std::free(objects[object].memory);
+  auto parent = objects[object].parent;
   objects.erase(object);
+  if (parent)
+    Release(parent);
+}
+void
+NSObject_release(obj_handle_t object) {
+  std::lock_guard lock(fake);
+  Release(object);
 }
 obj_handle_t
 MTLDevice_newBuffer(obj_handle_t, WMTBufferInfo *info) {
@@ -108,7 +116,8 @@ MTLBuffer_newTexture(obj_handle_t buffer, WMTTextureInfo *info, uint64_t offset,
   std::lock_guard lock(fake);
   EXPECT(offset + bytes <= objects[buffer].length);
   view_width = info->width, view_bytes = bytes;
-  return Make();
+  objects[buffer].references++;
+  return Make({.parent = buffer});
 }
 bool
 MTLDevice_supportsFamily(obj_handle_t, WMTGPUFamily) {
@@ -368,6 +377,16 @@ Cap() {
   residency->Commit();
   EXPECT(!objects.count(handles[1]) && objects.count(handles[2]) && members.size() == fit);
 
+  // one no commit has added yet goes at once, its host memory after it
+  allocations.clear();
+  auto early = Allocate(residency, 256, Flag::CpuPlaced);
+  handles[0] = early->buffer().handle;
+  early = nullptr;
+  for (size_t i = 0; i < fit; i++)
+    allocations.push_back(Allocate(residency, BufferPool::kMaxCapacity, Flag::CpuWriteCombined));
+  allocations.clear();
+  EXPECT(!objects.count(handles[0]));
+
   // small ones are bounded by their count
   allocations.clear();
   constexpr size_t most = BufferPool::kMaxBytes / BufferPool::kMinCharge;
@@ -382,11 +401,14 @@ Cap() {
 static void
 Teardown() {
   auto residency = Residency();
-  auto last = Allocate(residency, 1000, Flag::CpuPlaced);
+  auto buffer = std::make_unique<Buffer>(1000, Device(), residency);
+  auto last = buffer->allocate(Flag::CpuPlaced);
+  EXPECT(buffer->view(buffer->createView({.format = WMTPixelFormatR32Uint}), last.ptr()));
+  buffer = nullptr;
   Allocate(residency, 1000, Flag::CpuPlaced);
   Allocate(residency, 5000, Flag::GpuPrivate);
   residency.reset();
-  EXPECT(Count() == 4);
+  EXPECT(Count() == 5);
   last = nullptr;
   ExpectNothingLeft();
 }
