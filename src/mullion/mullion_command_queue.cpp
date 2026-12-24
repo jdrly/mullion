@@ -110,7 +110,7 @@ CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
   }
   const uint32_t count = pass->type == EncoderType::Render ? WMTRenderTimestampSamples : WMTTimestampSamplesPerStage;
   if (buffer.samples.empty() || count > timestamp_samples.limit - buffer.samples.back().used)
-    buffer.samples.push_back({timestamp_samples.Take(device, false)});
+    buffer.samples.push_back({timestamp_samples.Take(device, false, bool(metal4_))});
   auto &samples = buffer.samples.back();
   uint32_t first = ~0u;
   WMTSampleBufferAttachmentInfo attachment{};
@@ -131,6 +131,7 @@ CommandQueue::CommandQueue(WMT::Device device, std::shared_ptr<DeviceResidency> 
     finishThread([this]() { this->WaitForFinishThread(); }),
     device(device),
     residency_(std::move(residency)),
+    metal4_(Metal4Queue::Create(device, residency_)),
     commandQueue(device.newCommandQueue(kCommandChunkCount)),
     shared_event_listener(SharedEventListener_create()),
     event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
@@ -244,13 +245,16 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
 
   capture_state.frame(device, chunk.frame_);
 
-  auto cmdbuf = commandQueue.commandBuffer();
-  chunk.attached_cmdbuf = cmdbuf;
-  if (chunk.resource_initializer_event_id) {
-    cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
-  }
+  WMT::CommandBuffer cmdbuf;
   auto began = profile_ ? diag::Now() : 0;
-  chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx, encoding_cancelled_);
+  if (metal4_) {
+    // commits what it encodes
+    Metal4Encoding encoding(*metal4_, chunk.submissions);
+    chunk.encode(encoding, initializer.event(), argument_encoding_ctx, encoding_cancelled_);
+  } else {
+    cmdbuf = commandQueue.commandBuffer();
+    chunk.encode(cmdbuf, initializer.event(), argument_encoding_ctx, encoding_cancelled_);
+  }
   if (encoding_cancelled_ || stopped.load(std::memory_order_acquire))
     return;
   if (profile_)
@@ -261,11 +265,15 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     buffer.committed = diag::Now();
     buffer.timestamps = chunk.readback.timestamp ? chunk.readback.timestamp->count() : 0;
   }
-  FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle);
-  // after the encoding, which makes allocations too
-  residency_->Commit();
-  cmdbuf.commit();
-  heartbeat::Submitted();
+  if (cmdbuf) {
+    chunk.submissions.cmdbufs.push_back({WMT::Reference<WMT::CommandBuffer>(cmdbuf)});
+    // after the encoding, which makes allocations too
+    residency_->Commit();
+    cmdbuf.commit();
+    heartbeat::Submitted();
+  }
+  FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu has committed %llu command buffers", this, seq,
+               chunk.frame_, uint64_t(chunk.submissions.cmdbufs.size()));
 
   ready_for_commit.fetch_add(1, std::memory_order_release);
   ready_for_commit.notify_one();
@@ -305,24 +313,35 @@ CommandQueue::WaitForFinishThread() {
     if (stopped.load())
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
-    if (profile_ || chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
-      chunk.attached_cmdbuf.waitUntilCompleted();
-    }
+    if (metal4_)
+      metal4_->Wait(chunk.submissions, event, chunk.chunk_event_id);
+    else
+      for (auto &submission : chunk.submissions.cmdbufs)
+        submission.visit([](auto &cmdbuf) { cmdbuf.waitUntilCompleted(); });
     auto completed = profile_ ? diag::Now() : 0;
-    FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu completes, status %llu", this, internal_seq,
-           uint64_t(chunk.attached_cmdbuf.status()));
-    if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
-      ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
-      // the first: Metal fails the command buffers after a fault too
-      static bool dumped;
-      if (!std::exchange(dumped, true))
-        WMTFlightDump("a command buffer error");
-    }
-    if (auto logs = chunk.attached_cmdbuf.logs()) {
-      for (auto &log : logs.elements()) {
-        ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
-      }
-    }
+    GpuSpan gpu;
+    bool failed = false;
+    for (auto &submission : chunk.submissions.cmdbufs)
+      submission.visit([&](auto &cmdbuf) {
+        const auto status = cmdbuf.status();
+        FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu completes, status %llu", this, internal_seq, uint64_t(status));
+        gpu.Add(cmdbuf.gpuStartTime(), cmdbuf.gpuEndTime());
+        if (status == WMTCommandBufferStatusError) {
+          failed = true;
+          ERR("Device error at frame ", chunk.frame_, ": ", cmdbuf.error().description().getUTF8String());
+          // the first: Metal fails the command buffers after a fault too
+          static std::atomic_flag dumped;
+          if (!dumped.test_and_set())
+            WMTFlightDump("a command buffer error");
+        }
+        // Metal 4 has none
+        if constexpr (requires { cmdbuf.logs(); })
+          if (auto logs = cmdbuf.logs())
+            for (auto &log : logs.elements())
+              ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
+      });
+    if (chunk.readback.timestamp && !failed)
+      chunk.readback.timestamp->Completed(gpu);
 
     if (profile_) {
       auto &buffer = profile_->buffers[internal_seq % kCommandChunkCount];
@@ -333,9 +352,11 @@ CommandQueue::WaitForFinishThread() {
         auto &clock = clocks.emplace_back(samples.used, ~uint64_t(0));
         if (samples.buffer)
           samples.buffer.resolveCounterRange(0, samples.used, clock.data(), clock.size() * sizeof(uint64_t));
+        if (metal4_)
+          for (auto &time : clock)
+            time = TimestampNanoseconds(time, metal4_->timestampFrequency());
       }
-      auto lines = diag::Line("cmdbuf", profile_->id, internal_seq, buffer.committed, completed,
-                              chunk.attached_cmdbuf.gpuStartTime(), chunk.attached_cmdbuf.gpuEndTime(),
+      auto lines = diag::Line("cmdbuf", profile_->id, internal_seq, buffer.committed, completed, gpu.start, gpu.end,
                               buffer.submitted, buffer.passes.size(), buffer.presents, buffer.timestamps);
       lines += diag::Line("calibration", profile_->id, internal_seq, buffer.cpu_begin, buffer.gpu_begin, cpu_end, gpu_end);
       for (auto &pass : buffer.passes) {

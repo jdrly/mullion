@@ -12,11 +12,36 @@ My decisions are in [`adr/`](adr/README.md).
 - The build and its workflow, and the shader cache's version, both below.
 - A swap chain on another process's window, as Steam's web helper makes one, gets no Metal view and presents through
   GDI. `winemac.drv` returns no data for such a window, and upstream reads through that `NULL`.
-- A Direct3D 11 timestamp query reads its command buffer's GPU time, below.
+- Direct3D 11 runs on a Metal 4 command queue and presents through a Metal 3 one, below. Upstream uses Metal 3 for
+  both.
+- A Direct3D 11 timestamp query reads its command buffers' GPU time, below.
 - A Direct3D 11 device keeps its memory resident in one `MTLResidencySet`, below.
 - Only `MULLION_*` variables and `mullion.conf` configure it. Upstream also reads the `DXMT_*` names and `dxmt.conf`.
 
 There are no switches of my own ([ADR 0002](adr/0002-no-gw2-switches.md)).
+
+## Direct3D 11 on Metal 4
+
+Every Direct3D 11 queue has an `MTL4CommandQueue` where macOS and the GPU have Metal 4 (macOS 26, Apple silicon).
+Nothing turns it on or off. Without Metal 4, or if Metal makes no queue or event, the log has a warning and Direct3D 11
+stays on Metal 3. Both record through the same code (`ArgumentEncodingContext::flushCommands`), and the bridge replays
+the commands into Metal 4 encoders as it does for Direct3D 12.
+
+- **Presents go through Metal 3.** macOS shows frames unevenly, and the pointer over them, when a Metal 4 command
+  buffer presents them. So the present pass is in a Metal 3 command buffer that waits for the frame's Metal 4 work.
+- **The next frame doesn't wait for the present.** The Metal 4 queue waits only before the first pass that writes a back
+  buffer a present may still read, for up to 8 back buffers. A ninth takes the first one's place, and the queue then
+  waits right after that present.
+- **A present that fails can't block the queue.** Without a drawable its command buffer still signals. After a GPU
+  error the thread that finishes chunks signals what is missing.
+- **MetalFX runs in Metal 3 command buffers too**, and the queue waits for each. My upscaled swap chains and the
+  temporal scaler are both made for Metal 3.
+- **Render, clear and resolve passes wait before all stages and update their fences after all of them.** With the fences
+  of single stages, Metal 4 hung an M2 in my DXMT fork. Vertex work can overlap the previous pass less than on Metal 3.
+- A Metal 4 command buffer can't signal or wait for an event inside, so a chunk has one more command buffer for each.
+  All of them are kept until the GPU is done with the chunk.
+
+The classes are in `src/mullion/mullion_metal4.hpp`, and `tests/host/metal4.cpp` runs them against a faked Metal.
 
 ## Direct3D 11 timestamps
 
@@ -25,27 +50,30 @@ every timestamp, makes the whole queue wait around it and samples a counter, and
 of its own. Here neither ends a pass, commits or adds a barrier:
 
 - A timestamp query is a mark in the chunk being recorded. One that ends before the chunk's first encoder reads when
-  the GPU started the chunk's command buffer, a later one when the GPU finished it. The values never go backwards,
-  also from one command buffer to the next.
+  the GPU started the chunk's command buffers, a later one when the GPU finished them. The values never go backwards,
+  also from one chunk to the next. Command buffers with nothing to run have no GPU time and don't count. If a chunk
+  fails or has no GPU time at all, its timestamps fail.
 - A disjoint query is ready with the next event, at the latest the one that ends its chunk, so never after the
   timestamps before it.
 - Queries in a command list do the same when the list is executed.
 - A chunk with timestamps and no encoder gets one small blit, since Metal may give an empty command buffer no GPU time.
 
-So two timestamps in one chunk measure the whole command buffer or read the same value. A game's own GPU timers
-see whole command buffers, not single passes; `MULLION_DIAG=profile` still times every pass. I deleted upstream's
+So two timestamps in one chunk measure the whole chunk or read the same value. A game's own GPU timers
+see whole chunks, not single passes; `MULLION_DIAG=profile` still times every pass. I deleted upstream's
 option `d3d11.timestampQueries`: with it off, a query that ended never became ready.
 
 ## Direct3D 11 residency
 
 Upstream names every buffer and texture a pass reaches through an argument buffer with `useResource`, once per encoder.
-Here a device has one `MTLResidencySet`, attached to its queue, and no encoder names anything. It is the class
+Here a device has one `MTLResidencySet`, attached to its queues, and no encoder names anything. It is the class
 Direct3D 12 uses too (`src/mullion/mullion_residency.hpp`).
 
 - A buffer or texture is in the set from its creation until its last reference goes, which the last chunk using it
   holds until the GPU has completed it. The Metal object lives on until the set's commit that takes it out.
 - Changes are committed right before a command buffer is, and only when there are any.
-- Fences and barriers between passes are what they were. Residency never ordered anything.
+- Residency never ordered anything: fences and barriers between passes still do.
+- A Metal 4 command buffer has a small set of its own for what isn't in the device's: pipelines, visibility buffers,
+  the bytes passes set, and the source buffers of copies, which a command list allocates outside the device's set.
 - Without a residency set, creating the device fails, as it does in Direct3D 12. Every macOS this build runs on has
   them.
 

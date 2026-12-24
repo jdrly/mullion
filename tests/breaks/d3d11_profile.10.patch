@@ -8,5 +8,5 @@
 -  const uint32_t count = pass->type == EncoderType::Render ? WMTRenderTimestampSamples : WMTTimestampSamplesPerStage;
 +  const uint32_t count = WMTTimestampSamplesPerStage;
    if (buffer.samples.empty() || count > timestamp_samples.limit - buffer.samples.back().used)
-     buffer.samples.push_back({timestamp_samples.Take(device, false)});
+     buffer.samples.push_back({timestamp_samples.Take(device, false, bool(metal4_))});
    auto &samples = buffer.samples.back();

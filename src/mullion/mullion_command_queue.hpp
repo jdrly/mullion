@@ -27,6 +27,7 @@
 #include "mullion_context.hpp"
 #include "mullion_diag.hpp"
 #include "mullion_counter.hpp"
+#include "mullion_metal4.hpp"
 #include "mullion_query.hpp"
 #include "mullion_residency.hpp"
 #include "mullion_resource_initializer.hpp"
@@ -107,8 +108,10 @@ public:
     list_enc.emit(std::forward<F>(func), allocate_cpu_heap(list_enc.calculateCommandSize<F>(), 16));
   }
 
+  // `initialized` is the event of the resources' first contents
+  template <typename CommandBuffer>
   void
-  encode(WMT::CommandBuffer cmdbuf, ArgumentEncodingContext &enc, const bool &cancelled) {
+  encode(CommandBuffer &cmdbuf, WMT::Event initialized, ArgumentEncodingContext &enc, const bool &cancelled) {
     enc.$$setEncodingContext(
       chunk_id,
       frame_
@@ -116,10 +119,12 @@ public:
     auto& statistics = enc.currentFrameStatistics();
     auto t0 = clock::now();
     list_enc.execute(enc);
+    // a Metal 4 queue waits as it is told to, so not for a chunk it doesn't get
     if (cancelled)
       return;
-    attached_cmdbuf = cmdbuf;
     auto t1 = clock::now();
+    if (resource_initializer_event_id)
+      cmdbuf.encodeWaitForEvent(initialized, resource_initializer_event_id);
     readback = diag::profile ? enc.flushCommands<true>(cmdbuf, chunk_id, chunk_event_id)
                             : enc.flushCommands<false>(cmdbuf, chunk_id, chunk_event_id);
     auto t2 = clock::now();
@@ -137,7 +142,7 @@ public:
 
 private:
   CommandQueue *queue;
-  WMT::Reference<WMT::CommandBuffer> attached_cmdbuf;
+  Submissions submissions;
   
   CommandList<ArgumentEncodingContext> list_enc;
   AllocationRefTracking ref_tracker;
@@ -154,7 +159,7 @@ public:
     readback = {};
     list_enc.reset();
     ref_tracker.clear();
-    attached_cmdbuf = nullptr;
+    submissions.clear();
   }
 };
 
@@ -195,6 +200,8 @@ private:
   mullion::thread finishThread;
   WMT::Device device;
   std::shared_ptr<DeviceResidency> residency_;
+  // null without Metal 4. the chunks go to it, and commandQueue has only what Metal 4 hands to Metal 3
+  std::unique_ptr<Metal4Queue> metal4_;
   WMT::Reference<WMT::CommandQueue> commandQueue;
 
   obj_handle_t shared_event_listener;
@@ -292,6 +299,12 @@ public:
 
   */
   void CommitCurrentChunk();
+
+  // of the encode thread
+  WMT::CommandBuffer
+  Metal3CommandBuffer() {
+    return commandQueue.commandBuffer();
+  }
 
   WMTSampleBufferAttachmentInfo ProfilePass(EncoderData *pass, diag::ProfileBuffer *&buffer);
 

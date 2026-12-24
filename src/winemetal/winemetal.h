@@ -2856,6 +2856,7 @@ struct WMTMetal4Feedback {
   obj_handle_t error;
   uint64_t gpu_start, gpu_end;
 };
+// `residency`: the set that has the application's resources; none where the queue has it attached
 WINEMETAL_API obj_handle_t MTL4CommandBuffer_new(
     obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value, obj_handle_t residency,
     struct WMTMetal4BindingCounts bindings
