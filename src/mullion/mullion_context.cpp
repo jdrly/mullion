@@ -1551,6 +1551,14 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
       data->state.layer_props.display_sync_enabled = data->after > 0;
+      if (queue_.SplitsPresents() && encoder_count > encoder_index) {
+        // a debug group ends in the command buffer it began in
+        if (diag::events)
+          groups.Enter(cmdbuf, {});
+        cmdbuf = queue_.SplitForPresent(seqId, cmdbuf);
+        if (diag::events)
+          groups.Enter(cmdbuf, current->event_path ? current->event_path : "");
+      }
       auto t0 = clock::now();
       auto drawable = data->presenter->encodeCommands(
           cmdbuf, data->backbuffer, data->state,
