@@ -27,6 +27,7 @@
 #include "d3d11_annotation.hpp"
 #include "mullion_geometry.hpp"
 #include "d3d11_context.hpp"
+#include "d3d11_context_impl.hpp"
 #include "d3d11_device_child.hpp"
 #include "d3d11_enumerable.hpp"
 #include "d3d11_interfaces.hpp"
@@ -1364,27 +1365,19 @@ public:
     if (!pDstResource)
       return;
 
+    if (UpdateMappedBuffer(pDstResource, pDstBox, pSrcData, CopyFlags))
+      return;
+
     BlitObject Dst(device, pDstResource);
 
     if (Dst.Dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
       // Windows leaves a staging buffer as it was (Wine's test_staging_buffers); a dynamic one is updated
       if (Dst.BufferDesc.Usage == D3D11_USAGE_STAGING)
         return;
-      uint32_t copy_offset = 0;
-      uint32_t copy_len = Dst.BufferDesc.ByteWidth;
-      if (pDstBox) {
-        if (pDstBox->right <= pDstBox->left) {
-          return;
-        }
-        copy_offset = pDstBox->left;
-        copy_len = pDstBox->right - copy_offset;
-      }
-      // D3D11.3 5.3.4.3.1 drops partial constant updates without flags or full-constant alignment.
-      constexpr UINT constant_bytes = sizeof(float) * D3D11_COMMONSHADER_CONSTANT_BUFFER_COMPONENTS;
-      if ((Dst.BufferDesc.BindFlags & D3D11_BIND_CONSTANT_BUFFER) &&
-          ((copy_offset % constant_bytes) || (copy_len % constant_bytes) ||
-           ((copy_offset || copy_len != Dst.BufferDesc.ByteWidth) &&
-            !(CopyFlags & (D3D11_COPY_DISCARD | D3D11_COPY_NO_OVERWRITE)))))
+      const auto [path, copy_offset, copy_len] = PlanBufferUpdate(
+          Dst.BufferDesc.ByteWidth, pDstBox, Dst.BufferDesc.BindFlags, CopyFlags
+      );
+      if (path == update::Path::Drop)
         return;
       UINT buffer_len = 0;
       UINT unused_bind_flag = 0;
@@ -1392,13 +1385,13 @@ public:
         // renamed or written in order with the commands: nothing on it goes before the open render pass after this
         WrittenInPass(GetResourceCommon(pDstResource));
         D3D11_MAPPED_SUBRESOURCE mapped;
-        if ((CopyFlags & D3D11_COPY_DISCARD) || (copy_len == buffer_len && copy_offset == 0)) {
+        if (path == update::Path::Discard) {
           MapResource(pDstResource, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
           auto [allocation, sub] = GetDynamicBufferAllocation(dynamic);
           allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
           return;
         }
-        if (CopyFlags & D3D11_COPY_NO_OVERWRITE) {
+        if (path == update::Path::NoOverwrite) {
           MapResource(pDstResource, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped);
           auto [allocation, sub] = GetDynamicBufferAllocation(dynamic);
           allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
@@ -3986,6 +3979,64 @@ public:
         for (const auto &[slot, entry] : stage.SRVs)
           if (entry.SRV->resource_.ptr() == resource)
             stage.SRVs.set_dirty(slot);
+    }
+  }
+
+  // both contexts' states hold the command queue: only a deferred context's records into a list, on any thread, where a
+  // chunk's sequence id and a dynamic buffer's current name say nothing of when the list runs
+  static constexpr bool kIsImmediate = !requires(ContextInternalState &state) { state.current_cmdlist; };
+  static_assert(kIsImmediate == std::is_same_v<mutex_t, d3d11_device_mutex>);
+
+  static_assert(update::kNoOverwrite == D3D11_COPY_NO_OVERWRITE && update::kDiscard == D3D11_COPY_DISCARD);
+
+  static update::Buffer
+  PlanBufferUpdate(UINT size, const D3D11_BOX *box, UINT bind_flags, UINT copy_flags) {
+    return update::PlanBuffer(
+        size, box ? box->left : 0, box ? box->right : size, bind_flags & D3D11_BIND_CONSTANT_BUFFER, copy_flags
+    );
+  }
+
+  static bool
+  MapsFast() {
+    static const bool fast = env::getEnvVar("MULLION_MAP_FAST") == "1";
+    return fast;
+  }
+
+  // MULLION_MAP_FAST (off unless 1, read once): an update of a buffer the CPU renames, on the immediate context, in one
+  // call: what UpdateSubresource1 does through a map, without the resource's description, a second lookup and the map's
+  // dispatch. false where it is not such an update, which has then done nothing
+  bool
+  UpdateMappedBuffer(ID3D11Resource *pResource, const D3D11_BOX *pBox, const void *pSrcData, UINT CopyFlags) {
+    if constexpr (kIsImmediate) {
+      if (!MapsFast())
+        return false;
+      UINT size = 0, bind_flags = 0;
+      auto dynamic = GetDynamicBuffer(pResource, &size, &bind_flags);
+      if (!dynamic || (pBox && pBox->right > size))
+        return false;
+      auto plan = PlanBufferUpdate(size, pBox, bind_flags, CopyFlags);
+      if (plan.path == update::Path::Drop)
+        return true;
+      if (plan.path == update::Path::Copy)
+        return false;
+      auto resource = GetResourceCommon(pResource);
+      WrittenInPass(resource);
+      update::WriteDynamic(
+          *dynamic, plan, pSrcData,
+          [&](uint32_t next) {
+            DirtyBindingsOf(resource, bind_flags);
+            EmitST([allocation = dynamic->immediateName(), next](ArgumentEncodingContext &enc) {
+              allocation->useSuballocation(next);
+            });
+          },
+          [&] {
+            D3D11_MAPPED_SUBRESOURCE mapped;
+            return SUCCEEDED(MapResource(pResource, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped));
+          }
+      );
+      return true;
+    } else {
+      return false;
     }
   }
 
