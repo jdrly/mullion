@@ -1,6 +1,6 @@
-// contract: the scheduler D3D11 compiles pipelines on has one worker per core from the start and never more, each below
-// normal priority and in the compile QoS class; a task that waits for another runs again once that one is done; and
-// destroying the scheduler finishes the tasks under way, which may still submit, and drops the queued ones
+// contract: the scheduler D3D11 compiles pipelines on has one worker per core but one from the start and never more,
+// each below normal priority and in the compile QoS class; a task that waits for another runs again once that one is
+// done; and destroying the scheduler finishes the tasks under way, which may still submit, and drops the queued ones
 // (mullion_tasks.hpp)
 #include "util_win32_compat.h"
 #include <atomic>
@@ -71,16 +71,16 @@ Soon(Condition condition) {
   return false;
 }
 
-static const unsigned kCores = std::max(1u, std::thread::hardware_concurrency());
+static const unsigned kWorkers = std::max(2u, std::thread::hardware_concurrency()) - 1;
 
 static void
-OneWorkerPerCore() {
+LeavesOneCore() {
   std::atomic<unsigned> running{0}, most{0};
   std::atomic_bool open{false};
-  std::vector<Work> works(kCores * 4);
+  std::vector<Work> works(kWorkers * 4);
   Scheduler scheduler;
   // before anything is submitted
-  EXPECT(Soon([] { return compile_class == kCores; }));
+  EXPECT(Soon([] { return compile_class == kWorkers; }));
   for (auto &work : works) {
     work.run = [&](Work *self) {
       unsigned now = ++running;
@@ -92,14 +92,14 @@ OneWorkerPerCore() {
     };
     scheduler.submit(&work);
   }
-  EXPECT(Soon([&] { return running == kCores; }));
+  EXPECT(Soon([&] { return running == kWorkers; }));
   open = true;
   open.notify_all();
   for (auto &work : works)
     EXPECT(Soon([&] { return work.done.load(); }));
-  EXPECT(most == kCores);
-  EXPECT(below_normal == kCores && !other_priority);
-  EXPECT(compile_class == kCores && !other_class);
+  EXPECT(most == kWorkers);
+  EXPECT(below_normal == kWorkers && !other_priority);
+  EXPECT(compile_class == kWorkers && !other_class);
 }
 
 static void
@@ -128,13 +128,13 @@ static void
 Shutdown() {
   std::atomic<unsigned> started{0}, finished{0};
   std::atomic_bool open{false};
-  std::vector<Work> under_way(kCores), queued(kCores * 4), late(kCores);
+  std::vector<Work> under_way(kWorkers), queued(kWorkers * 4), late(kWorkers);
   for (auto &work : queued)
     work.run = [](Work *self) { return self; };
   for (auto &work : late)
     work.run = [](Work *self) { return self; };
   auto scheduler = std::make_unique<Scheduler>();
-  for (unsigned i = 0; i < kCores; i++) {
+  for (unsigned i = 0; i < kWorkers; i++) {
     under_way[i].run = [&, i, to = scheduler.get()](Work *self) {
       started++;
       open.wait(false);
@@ -146,13 +146,13 @@ Shutdown() {
     };
     scheduler->submit(&under_way[i]);
   }
-  EXPECT(Soon([&] { return started == kCores; }));
+  EXPECT(Soon([&] { return started == kWorkers; }));
   for (auto &work : queued)
     scheduler->submit(&work);
   open = true;
   open.notify_all();
   scheduler.reset();
-  EXPECT(finished == kCores);
+  EXPECT(finished == kWorkers);
   for (auto &work : under_way)
     EXPECT(work.done && work.runs == 1);
   for (auto &work : queued)
@@ -163,7 +163,7 @@ Shutdown() {
 
 int
 main() {
-  OneWorkerPerCore();
+  LeavesOneCore();
   Dependencies();
   Shutdown();
   // one that never had a task

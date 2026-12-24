@@ -40,9 +40,10 @@ private:
   std::atomic_bool destroyed = false;
 };
 
-// one worker per core, made with the scheduler: the D3D12 compile pool's shape (d3d12_deferred_pipeline.hpp)
+// one worker per core but one, made with the scheduler: the D3D12 compile pool's shape (d3d12_deferred_pipeline.hpp).
+// the core left over goes to the threads that create and draw
 template <typename Task> task_scheduler<Task>::task_scheduler() {
-  auto count = std::max<uint32_t>(1, mullion::thread::hardware_concurrency());
+  auto count = std::max<uint32_t>(2, mullion::thread::hardware_concurrency()) - 1;
   workers_.reserve(count);
   for (uint32_t i = 0; i < count; i++) {
     workers_.emplace_back([this]() { worker_func(); });
