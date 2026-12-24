@@ -4105,9 +4105,13 @@ public:
     if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)
       return -1;
     auto &om = state_.OutputMerger;
-    if (om.NumRTVs != 1 || !om.RTVs[0] || !state_.Rasterizer.NumViewports)
+    if (!om.NumRTVs || !om.RTVs[0] || !state_.Rasterizer.NumViewports)
       return -1;
-    if (state_.ShaderStages[PipelineStage::Geometry].Shader || state_.ShaderStages[PipelineStage::Hull].Shader)
+    for (unsigned i = 1; i < om.NumRTVs; i++)
+      if (om.RTVs[i])
+        return -1;
+    if (!state_.ShaderStages[PipelineStage::Vertex].Shader || state_.ShaderStages[PipelineStage::Geometry].Shader ||
+        state_.ShaderStages[PipelineStage::Hull].Shader)
       return -1;
     auto PS = GetManagedShader<PipelineStage::Pixel>();
     if (!PS)
