@@ -1,0 +1,52 @@
+# Mullion for SWTOR on the arm64 engine
+
+`swtor-arm64` builds Mullion with Direct3D 12 for Star Wars: The Old Republic on athei's Mach9, the arm64 engine. It
+started from `gw2-on-mac` at `08d5d969`, whose Direct3D 11 work it has, and not from `swtor-on-mac`, my x86_64 branch
+with switches of its own. AI agents write the changes, and nothing from here goes to upstream Mullion or DXMT.
+
+A change that isn't about SWTOR or Direct3D 12 goes to `gw2-on-mac` and comes here with a merge.
+[`docs/gw2/README.md`](../gw2/README.md) describes what both have, and its decisions hold here too.
+
+## What differs from gw2-on-mac
+
+**Direct3D 12 is built**, for 64-bit processes. `src/meson.build` leaves it out of an x86 tree, since its descriptor
+handles need 64 bits, so `i386-windows/` has only the Direct3D 10 and 11 files. `swtor_RC2.exe` is a 64-bit program.
+
+**`swtor_RC2.exe` has a built-in profile** (`src/util/config/config.cpp`). No other program gets it, which
+`tests/host/app_profiles.cpp` checks:
+
+| Option | Why it is `False` |
+|---|---|
+| `d3d12.metal4` | Direct3D 12 stays on Metal 3 until testers on an M2 and M3 have run it on Metal 4 |
+| `d3d12.raytracing` | The client doesn't need ray tracing, and the device then reports feature level 12_1 |
+| `d3d12.reportUMA` | Told of shared memory, the client keeps setting residency priorities, which Mullion ignores |
+
+A line in `mullion.conf` or `MULLION_CONFIG` wins over the profile, and upstream's variables `MULLION_D3D12_METAL4`,
+`MULLION_D3D12_RAYTRACING` and `MULLION_D3D12_UMA` win over both. To try Metal 4: `MULLION_D3D12_METAL4=1`.
+
+**What Direct3D 12 caches outlives a restart, and not the converter that made it.** Upstream's base named the GPU by an
+ID macOS gives anew at every start, so each restart lost every converted shader. It is named by its model now, upstream's
+`86f1be23`. Pipeline archives and libraries have `ShaderCacheVersion()` in place of `AIRCONV_VERSION`, so where
+`docs/gw2/README.md` says the archives are still named by `AIRCONV_VERSION`, that is `gw2-on-mac`.
+
+**A frame held behind a fence gives its latency count back** when it gets no command buffer, which can happen on
+Metal 4 once the device is lost.
+
+## No switches of my own
+
+[ADR 0002](../gw2/adr/0002-no-gw2-switches.md) holds: the built files read no `MULLION_*` variable that upstream's
+`f75e0684` doesn't have, and `.github/gw2/switches.py` fails the build otherwise. With Direct3D 12 built, that covers
+its variables too. The three options above are lines of the configuration, not variables.
+
+## The build
+
+`.github/workflows/swtor-arm64.yml` is `gw2.yml` with Direct3D 12 on, for pull requests into `swtor-arm64` and pushes
+to it. It uses the scripts in `.github/gw2/` and the same pins. `gw2.yml` is unchanged and never runs here.
+
+A run keeps its build for 7 days as the artifact `mullion-swtor-arm64-<commit>`. A push also publishes
+`mullion-swtor-arm64-<commit>.tar.xz` and its `.sha256` on the pre-release `swtor-arm64-builds`, which keeps the 30
+newest and is never marked latest. The archive has the layout of `gw2-on-mac`'s, with `d3d12.dll` and `d3d12core.dll`
+added to `aarch64-windows/`. `.github/swtor-arm64/check-build.py` has the exact list.
+
+No runner has the game or the engine: CI says the files are whole and linked against the engine's, not that the game
+starts with them.
