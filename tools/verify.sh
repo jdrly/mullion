@@ -676,7 +676,14 @@ build_one_cpp_test() {
   local log="$TMP_DIR/logs/$name.build.log"
   mkdir -p "$obj_dir" "$TMP_DIR/bin" "$TMP_DIR/logs"
 
-  local cxx="${CXX:-c++}"
+  # GCC has no __cdecl on Linux, which src/util/log/log.hpp uses; clang does
+  local cxx="${CXX:-}"
+  if [ -z "$cxx" ]; then
+    cxx=c++
+    if command -v clang++ >/dev/null 2>&1; then
+      cxx=clang++
+    fi
+  fi
   local cc_bin="${CC:-cc}"
   local srcs=() cflags=() cxxflags=() ldflags=()
 

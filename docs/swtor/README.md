@@ -1008,10 +1008,10 @@ changed.
 
   `host_tessellator` takes about 200 s on the runner, which is arm64 and runs the x86_64 host tests under Rosetta; the
   others take about 18 s together. It runs only when the pull request changes what it compiles or how (`src/airconv`,
-  `libs/DXBCParser`, `tests/tessellator.hpp`, `tests/reference`, `tests/host`, `tests/meson.build`, `meson.build`,
-  `meson.options`, `build-win64.txt`), one of its breaks or the workflow, or when the step can't tell; its three breaks
-  run only when it does, about 200 s each. `host_dxbc_hash` skips itself there:
-  it needs directories of real shaders (`MULLION_HASHED`). `host_mutate` never runs there: it tests upstream's mutation
+  `libs/DXBCParser`, `tests/tessellator.hpp`, `tests/reference`, `tests/host/tessellator.cpp`, `tests/host/metal`,
+  `tests/host/meson.build`, `tests/meson.build`, `meson.build`, `meson.options`, `build-win64.txt`), one of its breaks
+  or the workflow, or when the step can't tell; its three breaks run only when it does. `host_dxbc_hash` skips itself
+  there: it needs directories of real shaders (`MULLION_HASHED`). `host_mutate` never runs there: it tests upstream's mutation
   and test-runner tools, not the driver, and its `test_runner_schedule` needs two short processes to overlap under
   `tests/run.py`'s admission, which reads the machine's real memory pressure; on the runner they once ran one after the
   other.
@@ -1044,7 +1044,9 @@ changed.
   `host_guard_static_ranges` too, named in the step. One test is left out: `host_metal4_parts` runs Metal 4 command
   buffers on the GPU, which the runner has none of, so it skips there and the step leaves its breaks out with a line;
   they are run on the rented M1, with and without Metal's validation ([gate.md § 2b](gate.md#2b-what-validation-cant-see-an-argument-table-slot-nobody-bound)).
-  The breaks below also have to fail at a line the step names.
+  The breaks below, and `host_tessellator`'s, also have to fail at a line the step names. The step sets
+  `MULLION_FAIL_FAST=1` for the breaks only, which ends `host_tessellator` at its first failure; without it, as in the
+  step that runs the host tests, that test checks every patch and counts what is wrong.
 
   `host_layer_apply` runs the bridge's layer setters (`src/winemetal/unix/layer.c`) on a `CAMetalLayer` without a
   device while the test's main thread is held for 2 s without its run loop. Its four breaks put `dispatch_sync` back
@@ -1178,11 +1180,11 @@ changed.
   skipped; succeeds on a docs-only pull request when `Lint` passes and `Build x86_64 (macOS)` and `Publish` were
   skipped, and otherwise requires `Lint`, `Build x86_64 (macOS)` and `Publish` to succeed.
 
-**Runner time.** One run at a time for each branch (`swtor-<ref>`): a run in progress is never cancelled, and GitHub
-keeps one more of that branch waiting, which a newer push to the same branch replaces. Another pull request's push
-never drops a run, and nothing drops a push run of `swtor-on-mac` but a later push to it. With three pull requests
-open that is up to four runs at once, about 8 minutes each with warm caches, measured before the step ran every host
-break; `host_tessellator`'s three breaks add about 10 minutes when they run. A push run's Publish waits in
+**Runner time.** One run at a time for each branch (`swtor-<ref>`): a new push to a pull request cancels that pull
+request's older run, in progress or waiting. A push run of `swtor-on-mac` in progress is never cancelled; GitHub keeps
+one more waiting, which only a later push to `swtor-on-mac` replaces. Another pull request's push never drops a run.
+With three pull requests open that is up to four runs at once, about 8 minutes each with warm caches, measured before the step ran every host
+break; `host_tessellator` adds about 4 minutes when it runs. A push run's Publish waits in
 `swtor-publish`, one for the whole repository, so two uploads never overlap. No schedule, no manual trigger. Toolchain caches are saved only on a miss. On a miss LLVM takes about 25
 minutes to build; push nothing else while that runs. GitHub lets a pull request's run read only its own caches and
 `swtor-on-mac`'s, so after a toolchain change LLVM builds twice: once in that pull request, once in the first push to
