@@ -6782,6 +6782,14 @@ public:
     return SM50_INDEX_BUFFER_FORMAT_NONE;
   }
 
+  // MULLION_SKIP_REBIND (off unless 1, read once): a draw whose shaders or states changed back to the pipeline the
+  // pass has bound does not bind it again
+  static bool
+  SkipsRebinds() {
+    static const bool skips = env::getEnvVar("MULLION_SKIP_REBIND") == "1";
+    return skips;
+  }
+
   // the pipelines the context took last, by their description's hash, in front of the device's cache: a draw that
   // changes shaders or states among a few finds its pipeline without the cache's lock and table. the device keeps
   // every pipeline it makes, and its description, for as long as it lives
@@ -6968,6 +6976,9 @@ public:
         enc.currentRenderEncoder()->statistics_separate_rasterization = false;
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline, enc.pipelineStatisticsActive()); // may block
+      if (SkipsRebinds() && GraphicsPipeline.PipelineState &&
+          enc.currentRenderEncoder()->last_pso.handle == GraphicsPipeline.PipelineState.handle)
+        return;
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
