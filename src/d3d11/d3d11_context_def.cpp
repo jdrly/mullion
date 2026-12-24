@@ -3,6 +3,7 @@
 #include "d3d11_context_impl.cpp"
 #include "mullion_buffer.hpp"
 #include "mullion_command_queue.hpp"
+#include "mullion_d3d11_stats.hpp"
 #include "mullion_dynamic.hpp"
 #include <unordered_set>
 
@@ -158,6 +159,9 @@ public:
       DeferredContextBase(pDevice, ctx_state, mutex),
       ctx_state({pDevice->GetMullionDevice().queue(), {}}),
       context_flag(ContextFlags) {
+    disjoint_at_once_ = d3d11_stats::DisjointAnswersAtOnce(
+        d3d11_stats::EnvSwitch("MULLION_GETDATA_SKIP_FLUSH"), TimestampQueriesSampled()
+    );
     BeginCommandList();
   }
 
@@ -390,7 +394,9 @@ public:
     switch (desc.Query) {
     case D3D11_QUERY_EVENT:
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
-      promote_flush = true;
+      // the list's execution ends it as the immediate context's End does, which then needs no flush either
+      if (desc.Query != D3D11_QUERY_TIMESTAMP_DISJOINT || !disjoint_at_once_)
+        promote_flush = true;
       ctx_state.current_cmdlist->ended_queries.push_back(static_cast<MTLD3D11Query *>(pAsync));
       break;
     case D3D11_QUERY_TIMESTAMP: {
@@ -594,6 +600,7 @@ private:
   null_mutex mutex;
   std::atomic<uint32_t> refcount = 0;
   UINT context_flag;
+  bool disjoint_at_once_;
 };
 
 Com<MTLD3D11DeviceContextBase>

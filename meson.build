@@ -165,7 +165,9 @@ case $v in *-dirty) [ -n "$2" ] || { echo "$v"; exit; }
 
 # the converter's codegen id, which keys the shader cache (tools/codegen_id.py, docs/gw2/README.md): computed on every
 # build from the converter's sources, its LLVM and the Metal compiler, and rewritten only when it changes. the build's
-# output prints it. every tree needs native_llvm_path for it, the 32-bit one too, which links no LLVM
+# output prints it. every tree needs native_llvm_path for it, the 32-bit one too, which links no LLVM.
+# src/mullion/meson.build lists it and mullion_version among its library's sources, which puts both headers before its
+# compiles
 codegen_llvm_path = get_option('native_llvm_path')
 mullion_codegen = custom_target('mullion_codegen',
   output: 'mullion_codegen.h',
@@ -175,8 +177,6 @@ mullion_codegen = custom_target('mullion_codegen',
             meson.project_source_root()],
   build_always_stale: true,
 )
-# src/mullion/meson.build lists mullion_version among its library's sources, which puts both headers before its compiles
-mullion_version = [mullion_version, mullion_codegen]
 
 if mullion_crossbuild
   wine_builtin_dll = get_option('wine_builtin_dll')
