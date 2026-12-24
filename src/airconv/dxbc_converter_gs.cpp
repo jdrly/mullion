@@ -61,7 +61,7 @@ get_vertex_primitive_count_in_warp(D3D10_SB_PRIMITIVE primitive, bool strip, uin
 static bool
 gs_packing_skipped() {
   static const bool skipped = [] {
-    auto names = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
+    auto names = getenv("MULLION_AIRCONV_SKIP");
     return names && strstr(names, "gs-packing");
   }();
   return skipped;

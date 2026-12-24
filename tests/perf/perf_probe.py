@@ -40,7 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import run as tests  # noqa: E402  (tests/run.py: the builds, the Wine, its prefix)
 
 # the variables a run is recorded with
-RECORDED = ("MULLION_", "DXMT_", "MTL_", "WINE", "PROBE_")
+RECORDED = ("MULLION_", "MTL_", "WINE", "PROBE_")
 
 
 def probe_machine(exe, build):

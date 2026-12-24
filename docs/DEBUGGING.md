@@ -54,13 +54,12 @@ The options are listed in [`mullion.conf`](../mullion.conf) and read by
 [`config.cpp`](../src/util/config/config.cpp) in this order:
 
 1. the file `MULLION_CONFIG_FILE` names, or else `mullion.conf` in the process's working directory, which is usually
-   but not always the executable's directory, or `dxmt.conf` there when `mullion.conf` cannot be opened
+   but not always the executable's directory
 2. `MULLION_CONFIG`, which holds `option=value` pairs and replaces values from the file
 3. Mullion's built-in settings for known applications, for the options neither of the first two set
 
-A section of the file applies to the executable whose file name it names. The `DXMT_` names of variables still work,
-but empty and unset values are not treated the same way everywhere, so an investigation of an override records both
-names.
+A section of the file applies to the executable whose file name it names. Empty and unset variables
+are not treated the same way everywhere, so an investigation of an override records which one it was.
 
 Changing an option is a comparison: it shows that the option changes the result, not that it fixes the defect. The
 options a run used belong in its record, above all those that change generated shaders, such as
