@@ -34,7 +34,7 @@ constexpr uint32_t kRecipeCap = 16384;
 constexpr uint32_t kPageRecipes = 64;
 constexpr uint32_t kPages = kRecipeCap / kPageRecipes;
 // raised with any change to a page's layout or to what a recipe's fields mean
-constexpr uint32_t kRecipeSchema = 1;
+constexpr uint32_t kRecipeSchema = 2;
 
 constexpr uint32_t kMaxTargets = 8;   // D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT
 constexpr uint32_t kMaxElements = 32; // D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT
@@ -92,6 +92,32 @@ struct Recipe {
 
   bool operator==(const Recipe &) const = default;
 };
+
+// whether a recipe holds all that a pipeline of `desc` (MTL_GRAPHICS_PIPELINE_DESC) is made of. a pass-through geometry
+// shader's pipeline is drawn as a plain one and still has the shader in its key, so one made of its recipe would never
+// be found
+template <typename Desc>
+bool
+Recordable(const Desc &desc) {
+  return desc.VertexShader && !desc.HullShader && !desc.DomainShader && !desc.GeometryShader && !desc.SOLayout;
+}
+
+// whether what a pipeline looks up in tables, shifts by or gives Metal is within its range. the digest of a stored page
+// tells damage and not intent: anyone who can write the file can make one
+inline bool
+Valid(const Recipe &recipe) {
+  if (recipe.layout)
+    for (auto &e : *recipe.layout)
+      if (e.index >= 32 || e.slot >= 32 || e.step_function > 1) // a register, D3D11_INPUT_CLASSIFICATION
+        return false;
+  for (auto &t : recipe.blends)
+    if (t.blend > 1 || t.logic > 1 || t.source >= 20 || t.destination >= 20 || t.source_alpha >= 20 ||
+        t.destination_alpha >= 20 || t.operation >= 6 || t.operation_alpha >= 6 || t.logic_operation > 15 ||
+        t.write_mask >= 16) // D3D11_BLEND, D3D11_BLEND_OP, D3D11_LOGIC_OP
+      return false;
+  return recipe.alpha_to_coverage <= 1 && recipe.independent_blend <= 1 &&
+         recipe.topology_class <= 3; // WMTPrimitiveTopologyClassTriangle
+}
 
 namespace detail {
 
@@ -265,25 +291,13 @@ public:
   // a stored page. false when it is not a whole page of this stamp: its recipes are then gone, and its place is free
   bool
   Load(uint32_t page, std::span<const uint8_t> bytes) {
-    constexpr size_t kDigest = sizeof(Sha1Digest);
-    if (page >= kPages || bytes.size() < kDigest)
-      return false;
-    auto body = bytes.first(bytes.size() - kDigest);
-    if (std::memcmp(Sha1HashState::compute(body.data(), body.size()).data, bytes.data() + body.size(), kDigest))
-      return false;
-    detail::Reader reader(body);
-    uint32_t magic = 0, schema = 0, index = 0, session = 0, count = 0;
-    Stamp stamp;
-    if (!detail::All(
-            reader, magic, schema, index, stamp.version, stamp.metal_version, stamp.shader_flags, session, count
-        ) ||
-        magic != kMagic || schema != kRecipeSchema || index != page || stamp.version != stamp_.version ||
-        stamp.metal_version != stamp_.metal_version || stamp.shader_flags != stamp_.shader_flags ||
-        count > kPageRecipes)
+    uint32_t session = 0, count = 0;
+    detail::Reader reader(bytes);
+    if (page >= kPages || !Open(reader, kMagic, page, session, count) || count > kPageRecipes)
       return false;
     std::vector<Entry> entries(count);
     for (auto &entry : entries)
-      if (!detail::Identity(reader, entry.recipe) || !Rest(reader, entry))
+      if (!detail::Identity(reader, entry.recipe) || !Rest(reader, entry) || !Valid(entry.recipe))
         return false;
     if (!reader.bytes.empty())
       return false;
@@ -306,12 +320,33 @@ public:
     return true;
   }
 
-  // after the pages: what is used from here on is of a new session
-  void
+  // the stored list of the shaders whose last recipe went (TakeUnused). false when it is not a whole one of this stamp
+  bool
+  LoadUnused(std::span<const uint8_t> bytes) {
+    uint32_t session = 0, count = 0;
+    detail::Reader reader(bytes);
+    // a session gives up each recipe it began with once at most
+    if (!Open(reader, kUnusedMagic, 0, session, count) || count > 2 * kRecipeCap ||
+        reader.bytes.size() != count * sizeof(Sha1Digest))
+      return false;
+    unused_.resize(count);
+    for (auto &shader : unused_)
+      reader(shader);
+    return true;
+  }
+
+  // after the pages and the list: what is used from here on is of a new session. returns the shaders to delete, those
+  // an earlier session's recipes were the last of. they stay stored until then, because that session could still make a
+  // pipeline of them, and no longer had the bytecode of one it did not store itself
+  std::vector<Sha1Digest>
   Begin() {
     session_++;
     // the free places are found from the first on
     free_ = 0;
+    auto unused = std::exchange(unused_, {});
+    unused_changed_ = !unused.empty();
+    std::erase_if(unused, [&](auto &shader) { return shaders_.contains(shader); });
+    return unused;
   }
 
   // the recipes to make ahead: at most `most`, those used most recently and then most often, in the order a session
@@ -333,11 +368,13 @@ public:
     return plan;
   }
 
-  // this session used the recipe, `ms` after it began. false when it is not kept: the book is full of recipes this
-  // session used. a new recipe takes the place of the one used longest ago, and least; `unused` gets the shaders no
-  // recipe is of any more
+  // this session used the recipe, `ms` after it began. false when it is not kept: it is not Valid, which would cost its
+  // page's others their place too, or the book is full of recipes this session used. a new recipe takes the place of
+  // the one used longest ago, and least
   bool
-  Used(const Recipe &recipe, uint32_t ms, std::vector<Sha1Digest> &unused) {
+  Used(const Recipe &recipe, uint32_t ms) {
+    if (!Valid(recipe))
+      return false;
     auto key = RecipeKey(recipe);
     if (auto found = slots_.find(key); found != slots_.end()) {
       auto &entry = *entries_[found->second];
@@ -349,13 +386,11 @@ public:
       dirty_[found->second / kPageRecipes] = true;
       return true;
     }
-    auto slot = Free(unused);
+    auto slot = Free();
     if (!slot)
       return false;
     Put(*slot, key, {recipe, {session_, 1, ms}});
     dirty_[*slot / kPageRecipes] = true;
-    // one that went may have been of the same shaders
-    std::erase_if(unused, [&](auto &shader) { return shaders_.contains(shader); });
     return true;
   }
 
@@ -369,6 +404,20 @@ public:
     return changed;
   }
 
+  // the list of the shaders whose last recipe went this session, if it changed since it was last taken. stored before
+  // the pages: should those not be, the next session finds the recipes and deletes nothing
+  std::optional<std::vector<uint8_t>>
+  TakeUnused() {
+    if (!std::exchange(unused_changed_, false))
+      return {};
+    // a recipe since may be of one
+    std::erase_if(unused_, [&](auto &shader) { return shaders_.contains(shader); });
+    auto writer = Header(kUnusedMagic, 0, unused_.size());
+    for (auto &shader : unused_)
+      writer(shader);
+    return Sealed(std::move(writer));
+  }
+
   size_t
   size() const {
     return slots_.size();
@@ -380,7 +429,8 @@ public:
   }
 
 private:
-  static constexpr uint32_t kMagic = 0x50434552; // "RECP"
+  static constexpr uint32_t kMagic = 0x50434552;       // "RECP"
+  static constexpr uint32_t kUnusedMagic = 0x44534e55; // "UNSD"
 
   struct Entry {
     Recipe recipe;
@@ -396,6 +446,43 @@ private:
     );
   }
 
+  // what is stored begins with whose it is and ends with a digest of all before it
+  detail::Writer
+  Header(uint32_t magic, uint32_t page, uint32_t count) const {
+    detail::Writer writer;
+    detail::All(
+        writer, magic, kRecipeSchema, page, stamp_.version, stamp_.metal_version, stamp_.shader_flags, session_, count
+    );
+    return writer;
+  }
+
+  static std::vector<uint8_t>
+  Sealed(detail::Writer &&writer) {
+    writer(Sha1HashState::compute(writer.bytes.data(), writer.bytes.size()));
+    return std::move(writer.bytes);
+  }
+
+  // leaves `reader` at what is between the two. false when it is not whole, or another's
+  bool
+  Open(detail::Reader &reader, uint32_t magic, uint32_t page, uint32_t &session, uint32_t &count) const {
+    constexpr size_t kDigest = sizeof(Sha1Digest);
+    auto bytes = reader.bytes;
+    if (bytes.size() < kDigest)
+      return false;
+    reader.bytes = bytes.first(bytes.size() - kDigest);
+    if (std::memcmp(
+            Sha1HashState::compute(bytes.data(), bytes.size() - kDigest).data, bytes.last(kDigest).data(), kDigest
+        ))
+      return false;
+    uint32_t its_magic = 0, schema = 0, index = 0;
+    Stamp stamp;
+    return detail::All(
+               reader, its_magic, schema, index, stamp.version, stamp.metal_version, stamp.shader_flags, session, count
+           ) &&
+           its_magic == magic && schema == kRecipeSchema && index == page && stamp.version == stamp_.version &&
+           stamp.metal_version == stamp_.metal_version && stamp.shader_flags == stamp_.shader_flags;
+  }
+
   std::vector<uint8_t>
   Encode(uint32_t page) const {
     size_t begin = std::min<size_t>(page * kPageRecipes, entries_.size());
@@ -403,17 +490,13 @@ private:
     uint32_t count = 0;
     for (size_t i = begin; i < end; i++)
       count += entries_[i].has_value();
-    detail::Writer writer;
-    detail::All(
-        writer, kMagic, kRecipeSchema, page, stamp_.version, stamp_.metal_version, stamp_.shader_flags, session_, count
-    );
+    auto writer = Header(kMagic, page, count);
     for (size_t i = begin; i < end; i++)
       if (entries_[i]) {
         detail::Identity(writer, entries_[i]->recipe);
         Rest(writer, *entries_[i]);
       }
-    writer(Sha1HashState::compute(writer.bytes.data(), writer.bytes.size()));
-    return std::move(writer.bytes);
+    return Sealed(std::move(writer));
   }
 
   void
@@ -426,7 +509,7 @@ private:
   }
 
   std::optional<size_t>
-  Free(std::vector<Sha1Digest> &unused) {
+  Free() {
     while (free_ < entries_.size() && entries_[free_])
       free_++;
     if (free_ < entries_.size())
@@ -443,19 +526,20 @@ private:
       return {};
     auto &recipe = entries_[last]->recipe;
     slots_.erase(RecipeKey(recipe));
-    Unuse(recipe.vertex, unused);
+    Unuse(recipe.vertex);
     if (recipe.pixel)
-      Unuse(*recipe.pixel, unused);
+      Unuse(*recipe.pixel);
     return last;
   }
 
   void
-  Unuse(const Sha1Digest &shader, std::vector<Sha1Digest> &unused) {
+  Unuse(const Sha1Digest &shader) {
     auto found = shaders_.find(shader);
     if (--found->second)
       return;
     shaders_.erase(found);
-    unused.push_back(shader);
+    unused_.push_back(shader);
+    unused_changed_ = true;
   }
 
   Stamp stamp_;
@@ -467,6 +551,9 @@ private:
   // how many recipes are of each shader
   std::unordered_map<Sha1Digest, uint32_t> shaders_;
   std::array<bool, kPages> dirty_{};
+  // those whose last recipe went
+  std::vector<Sha1Digest> unused_;
+  bool unused_changed_ = false;
 };
 
 } // namespace mullion::warm

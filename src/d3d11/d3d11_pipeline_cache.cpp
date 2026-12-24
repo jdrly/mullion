@@ -181,7 +181,12 @@ public:
         damaged += !book_.Load(page, {reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()});
     if (damaged)
       WARN("MULLION_WARM: ", damaged, " damaged pages of recipes are left out");
-    book_.Begin();
+    if (auto bytes = Read(UnusedKey()); !bytes.empty())
+      book_.LoadUnused({reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()});
+    // before any shader is read or stored: what is known to be stored stays so for the process
+    for (auto &shader : book_.Begin())
+      if (writer_)
+        writer_.set(ShaderKey(shader), {});
   }
 
   std::vector<warm::Recipe>
@@ -220,19 +225,15 @@ public:
 
   void
   Used(const warm::Recipe &recipe, uint32_t ms) {
-    std::vector<Sha1Digest> unused;
     std::lock_guard<mullion::mutex> lock(mutex_);
-    book_.Used(recipe, ms, unused);
-    for (auto &shader : unused) {
-      stored_.erase(shader);
-      if (writer_)
-        writer_.set(ShaderKey(shader), {});
-    }
+    book_.Used(recipe, ms);
   }
 
   void
   Save() {
     std::lock_guard<mullion::mutex> lock(mutex_);
+    if (auto bytes = book_.TakeUnused())
+      Write(UnusedKey(), bytes->data(), bytes->size());
     for (auto &[page, bytes] : book_.TakeChanged())
       Write(PageKey(page), bytes.data(), bytes.size());
   }
@@ -243,15 +244,23 @@ private:
     uint32_t metal_version, shader_flags, page;
     Sha1Digest shader;
   };
+  // a key is its bytes, so none may be padding
+  static_assert(sizeof(Key) == 4 + 3 * sizeof(uint32_t) + sizeof(Sha1Digest));
 
   Key
   PageKey(uint32_t page) const {
     return {{'P', 'A', 'G', 'E'}, stamp_.metal_version, stamp_.shader_flags, page, {}};
   }
 
-  static Key
-  ShaderKey(const Sha1Digest &shader) {
-    return {{'D', 'X', 'B', 'C'}, 0, 0, 0, shader};
+  Key
+  UnusedKey() const {
+    return {{'U', 'N', 'S', 'D'}, stamp_.metal_version, stamp_.shader_flags, 0, {}};
+  }
+
+  // of this store alone: another's recipes do not tell whether these need it
+  Key
+  ShaderKey(const Sha1Digest &shader) const {
+    return {{'D', 'X', 'B', 'C'}, stamp_.metal_version, stamp_.shader_flags, 0, shader};
   }
 
   std::string
@@ -308,7 +317,7 @@ BlendDescOf(const warm::Recipe &recipe) {
   return desc;
 }
 
-// a recipe without the variants of its shaders. only for a pipeline of a vertex and at most a pixel shader
+// a recipe without the variants of its shaders. only for a pipeline that is warm::Recordable
 static warm::Recipe
 RecipeOf(const MTL_GRAPHICS_PIPELINE_DESC &desc) {
   // names every member, so that one more does not compile until recipes have it (and kRecipeSchema is raised)
@@ -700,16 +709,17 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       if (warm_stop_.load())
         return;
       auto pool = WMT::MakeAutoreleasePool();
+      // asked first, so that a shader nothing is made of is not made either
+      if (warm_mode_ == warm::Mode::cache && !(IsConverted(recipe.vertex, recipe.vertex_variant) &&
+                                               (!recipe.pixel || IsConverted(*recipe.pixel, recipe.pixel_variant)))) {
+        unconverted++;
+        continue;
+      }
       auto vertex = WarmShader(store, recipe.vertex);
       auto pixel = recipe.pixel ? WarmShader(store, *recipe.pixel) : nullptr;
       auto blend = warm_blends_.at(BlendDescOf(recipe));
       if (!vertex || (recipe.pixel && !pixel) || !blend) {
         lost++;
-        continue;
-      }
-      if (warm_mode_ == warm::Mode::cache && (!vertex->find_cached_variant(recipe.vertex_variant) ||
-                                              (pixel && !pixel->find_cached_variant(recipe.pixel_variant)))) {
-        unconverted++;
         continue;
       }
       ManagedInputLayout layout = nullptr;
@@ -737,6 +747,13 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
             unconverted, " not converted, ", lost, " without their shaders"
         )
     );
+  }
+
+  // whether the shader cache has the shader's variant (CachedSM50Shader::update_cached_variant)
+  bool
+  IsConverted(const Sha1Digest &sha1, const Sha1Digest &variant) {
+    auto reader = scache_.getReader();
+    return reader && reader.get(std::make_pair(sha1, variant));
   }
 
   CachedSM50Shader *
@@ -1007,7 +1024,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (it == input_layouts.end()) {
       uint32_t input_slot_mask = 0;
       for (auto &element : buffer) {
-        input_slot_mask |= (1 << element.Slot);
+        input_slot_mask |= 1u << element.Slot;
       }
       auto layout = std::make_unique<CachedInputLayout>(std::vector(buffer), input_slot_mask);
       it = input_layouts.emplace(std::move(buffer), std::move(layout)).first;
@@ -1058,7 +1075,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
     auto iter = pipelines_.find(*pDesc);
     *ppPipeline = iter != pipelines_.end() ? iter->second.get() : MakeGraphicsPipeline(pDesc, task_lane::normal);
-    if (warm_mode_ == warm::Mode::off)
+    if (warm_mode_ == warm::Mode::off || !warm::Recordable(*pDesc))
       return;
     auto pipeline = static_cast<DemandedGraphicsPipeline *>(*ppPipeline);
     if (pipeline->used_ms)
