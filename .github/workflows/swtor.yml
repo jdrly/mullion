@@ -6,8 +6,8 @@
 #
 # runner time: GitHub has blocked two of my forks for wasted compute, so: one run at a time for each
 # branch, a pull request's cancelled by a newer push to it; no schedule; nothing but this one build; caches
-# saved only on a miss; a push run builds and uploads but doesn't repeat the tests, the control or
-# the warnings check that the pull request's run of the same tree passed.
+# saved only on a miss; a pull request runs the host breaks its changes can reach, and what runs on Linux runs there.
+# a push run tests everything before it publishes: two pull requests that pass alone can still break each other.
 name: SWTOR
 
 on:
@@ -32,6 +32,8 @@ concurrency:
 env:
   # the PR's own commit, not GitHub's merge commit, so the artifact and VERSION name it
   COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+  # empty on a push, for which .github/swtor/breaks.py then leaves nothing out
+  BASE: ${{ github.event.pull_request.base.sha }}
   XCODE_VERSION: "27.2"
   # meson.build's -mmacosx-version-min for the native side, which LLVM is linked into
   MACOSX_DEPLOYMENT_TARGET: "15.0"
@@ -96,12 +98,14 @@ jobs:
               }
               exit bad
             }' .github/workflows/swtor.yml
+      # .github/swtor/breaks.py chooses which host breaks run, and where: that none is left out on both platforms, what
+      # a changed file selects, and that a break nobody notices is reported
+      - name: The break runner's tests
+        run: python3 -I -B .github/swtor/breaks_test.py
       # pull_request has no paths-ignore so the required Build x86_64 check still reports success on docs-only PRs;
       # skip the macOS runner when every changed file (including rename sources via --no-renames) is *.md or docs/*
       - name: Check changed paths
         id: paths
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           if { git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch -q origin "$BASE"; } \
             && mb=$(git merge-base "$BASE" HEAD) \
@@ -123,6 +127,35 @@ jobs:
           fi
           echo "build=$build" >>"$GITHUB_OUTPUT"
 
+  # the host tests that need neither macOS nor the converter's LLVM (tools/verify.sh's portable list), and their breaks
+  host-linux:
+    name: Host tests (Linux)
+    needs: [lint]
+    if: ${{ !cancelled() && (github.event_name == 'push' || (needs.lint.result == 'success' && needs.lint.outputs.build == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      selected: ${{ steps.breaks.outputs.selected }}
+      ran: ${{ steps.breaks.outputs.ran }}
+    env:
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      # the image's Python 3.12 doesn't wait for a thread whose join() a signal interrupted, which fails host_lock
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Portable host tests
+        run: tools/verify.sh --tests portable --jobs 4
+      - name: Their breaks
+        id: breaks
+        run: python3 -I -B .github/swtor/breaks.py run linux --jobs 4 --base "$BASE"
+
   build-macos:
     name: Build x86_64 (macOS)
     needs: [lint]
@@ -132,6 +165,7 @@ jobs:
     timeout-minutes: 120
     outputs:
       date: ${{ steps.stage.outputs.date }}
+      ran: ${{ steps.breaks.outputs.ran }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -312,11 +346,7 @@ jobs:
 
       # tests/host/meson.build gives host_tessellator and host_texel_forms 300 s each under Rosetta
       - name: Host tests
-        id: host
-        if: github.event_name == 'pull_request'
         timeout-minutes: 15
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           export PATH="$PATH:$PWD/toolchains/llvm-mingw/bin"
           meson configure build -Denable_tests=true
@@ -325,29 +355,17 @@ jobs:
           # reads the machine's real memory pressure; on this runner they ran one after the other (run
           # 43498464580)
           skip=(--exclude host_mutate)
-          # host_tessellator takes about 200 s here (x86_64 under Rosetta), the other ten before
-          # host_layer_apply about 18 s, and host_layer_apply holds its main thread for 2 s twice: it runs
-          # when the pull request changes what it compiles or how, or one of its breaks, or when that can't be
-          # told; its breaks run with it (next step). all of src/airconv, so that a header it comes to include
-          # there can't slip past. of tests/host only its own files and meson.build, which says how it's compiled:
-          # a file there it comes to include has to be added here
-          if git fetch -q origin "$BASE" && git diff --quiet "$BASE" HEAD -- \
-            src/airconv libs/DXBCParser tests/tessellator.hpp tests/reference tests/host/tessellator.cpp \
-            tests/host/metal tests/host/meson.build tests/meson.build \
-            'tests/breaks/host_tessellator*' meson.build meson.options build-win64.txt .github/workflows/swtor.yml; then
-            skip+=(--exclude host_tessellator)
-            echo "tessellator=left-out" >>"$GITHUB_OUTPUT"
-            echo "host_tessellator left out: nothing it compiles changed since $BASE" | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
+          # a pull request leaves out the tests host-linux runs, and host_tessellator and host_texel_forms, minutes
+          # each under Rosetta, unless it changes what they are built from. a push leaves nothing out
+          left=$(python3 -I -B .github/swtor/breaks.py left-out --base "$BASE")
+          for t in $left; do skip+=(--exclude "$t"); done
+          echo "Host tests left out here: ${left//$'\n'/ }" | tee -a "$GITHUB_STEP_SUMMARY"
           # builds only what the host tests need, not the Windows test programs
           meson test -C build 'host_*' "${skip[@]}" --print-errorlogs
 
-      # each host break rebuilds and runs only its own test; host_tessellator's three run only when host_tessellator ran
       - name: The checks fail on a broken copy
-        if: github.event_name == 'pull_request'
+        id: breaks
         timeout-minutes: 30
-        env:
-          TESSELLATOR: ${{ steps.host.outputs.tessellator }}
         run: |
           export PATH="$PATH:$PWD/toolchains/llvm-mingw/bin"
           # Rc's move assignment without its self-move guard, in the checkout after staging:
@@ -413,153 +431,8 @@ jobs:
           grep -q '^FAIL  x86_64-unix/winemetal\.so: no ad hoc signature that verifies' "$RUNNER_TEMP/broken.txt"
           grep -qE '^FAIL  x86_64-windows/d3d12core\.dll: internal metallib at 0x[0-9a-f]+: container 2\.9 ' "$RUNNER_TEMP/broken.txt"
           grep -qE '^FAIL  x86_64-windows/d3d12core\.dll: internal metallib at 0x[0-9a-f]+: [0-9]+ of [0-9]+ functions AIR 2\.7 Metal 3\.2, 1 AIR 2\.9 Metal 3\.2$' "$RUNNER_TEMP/broken.txt"
-          # every host break: tests/breaks/host_<test>[.<n>].patch, found by its name, against host_<test>, so a new
-          # one runs without a line here; and the converter's d3d12_bounds_guarded{,.2}.patch against
-          # host_guard_static_ranges. each has to apply, and its test has to build and fail on it: meson's own count
-          # of failed tests, as a build that fails, a timeout, a skip or a test meson doesn't know is no failure of
-          # the test. host_tessellator's only when that test ran. the cases below also have to fail at their line
-          missed=()
-          ran=0
-          for p in tests/breaks/host_*.patch tests/breaks/d3d12_bounds_guarded.patch tests/breaks/d3d12_bounds_guarded.2.patch; do
-            name=$(basename "$p" .patch)
-            if [[ $name == d3d12_bounds_guarded* ]]; then
-              test=host_guard_static_ranges
-            elif [[ $name =~ ^(host_[a-z0-9_]+)(\.[0-9]+)?$ ]]; then
-              test=${BASH_REMATCH[1]}
-            else
-              missed+=("$p: not tests/breaks/host_<test>[.<n>].patch")
-              continue
-            fi
-            if [[ $test == host_tessellator && $TESSELLATOR == left-out ]]; then
-              echo "$p left out with host_tessellator"
-              continue
-            fi
-            # host_metal4_parts runs Metal 4 command buffers, which the runner has no GPU for: it skips here, and
-            # its breaks fail on the rented M1 (private ticket 54)
-            if [[ $test == host_metal4_parts ]]; then
-              echo "$p left out: host_metal4_parts needs Metal 4"
-              continue
-            fi
-            if ! git apply "$p"; then
-              missed+=("$p: doesn't apply")
-              continue
-            fi
-            # MULLION_FAIL_FAST ends host_tessellator at its first failure, not after every patch it has
-            MULLION_FAIL_FAST=1 meson test -C build "$test" --print-errorlogs >"$RUNNER_TEMP/$name.txt" 2>&1 || true
-            git apply -R "$p"
-            cat "$RUNNER_TEMP/$name.txt"
-            ran=$((ran + 1))
-            # lines: what it has to fail at, all of them; x: each a whole line
-            x=
-            case $name in
-              # MULLION_LAYER_WAIT=0 waiting for the main thread again, a change compared only with the layer,
-              # STATS' mainWaitMaxMs not reset, and it leaving out a change still waiting: at the call that waited,
-              # the size that landed last, the call after the wait was taken, and the wait so far
-              host_layer_apply) lines=('failed: returned >= 0 && returned < 100') ;;
-              host_layer_apply.2) lines=('failed: CGSizeEqualToSize(layer.drawableSize, CGSizeMake(800, 600))') ;;
-              host_layer_apply.3) lines=('failed: after == 0') ;;
-              host_layer_apply.4) lines=('failed: waiting >= 1000 && waiting < 10000') ;;
-              # MULLION_D3D12_GUARD_STATIC_RANGES leaving a static range's SRVs, UAVs or constant buffers unchecked,
-              # at the guarded output; and the shader cache's key leaving out the compile flags
-              d3d12_bounds_guarded* | host_guard_static_ranges)
-                lines=('FAILED: static ranges with the flag convert as volatile ranges do') ;;
-              host_compile_key) lines=("FAILED: the guard's flag alone gives another key") ;;
-              # the bridge leaving out WMTTextureInfo.uncompressed; MULLION_TEX_MSAA_COMPRESSION=auto ignoring the
-              # GPU family, or a resolve target's type group
-              host_texture_compression) lines=('failed: uncompressed = 1 turns compression off') ;;
-              host_compression) lines=('failed: auto keeps it on Apple10') ;;
-              host_compression.2) lines=('failed: another group keeps compression') ;;
-              # MULLION_D3D12_CHECK_RANGES with a range's end as offset + size, which wraps, a footprint of one slice
-              # whatever its depth, a view's end as address + size, the bridge's Metal 4 length from an offset as
-              # length - offset, which wraps past the end, a buffer made or released keeping the ranges, a root view's
-              # bound past 32 bits, a table at its heap's end counted as in it, a command list's found buffer outliving
-              # one, a table's span cut to its last range, an ExecuteIndirect's last command counted as a whole
-              # stride, a shader check's word counted as its value instead of what it added, and a device's words not
-              # read when it ends
-              host_ranges) lines=('  Size 18446744073709551608 240') x=x ;;
-              host_ranges.2) lines=('failed: a 3D footprint') ;;
-              host_ranges.3) lines=('  Size 18446744073709551360 256') x=x ;;
-              host_ranges.4) lines=('failed: nothing past its end, not a length that wraps') ;;
-              host_ranges.5) lines=('failed: a buffer made or released forgets every range') ;;
-              host_ranges.6) lines=('failed: a root view in a buffer of 5 GiB is bound at 4 GiB') ;;
-              host_ranges.7) lines=("failed: a table at a heap's end is in no heap") ;;
-              host_ranges.8) lines=('failed: a buffer released or made forgets the buffer found') ;;
-              host_ranges.9) lines=("failed: a range placed before another doesn't shorten the table") ;;
-              host_ranges.10) lines=('failed: four commands of stride 32 and 12 bytes of arguments take 108') ;;
-              host_ranges.11) lines=('  ShaderStaticRange=2 ShaderRootView=5 ShaderDescriptorIndex=1') x=x ;;
-              host_ranges.12) lines=('  ShaderRootView=2') x=x ;;
-              # the window lines with an activation alone written as d9mt's visibility line, what the watch said
-              # last following only the lines it wrote, and an activation line clearing the count of lines left out
-              host_window_lines) lines=("failed: an activation alone isn't a visibility line for the report") ;;
-              host_window_lines.2) lines=('failed: the report reads the 11 left out') ;;
-              host_window_lines.3) lines=('failed: the report reads the 2 left out after an activation line') ;;
-              # the nextDrawable line's threshold at 5000 ms, and HITCH's drawableMs given the encoding time
-              host_window_lines.4) lines=('failed: a call of 50 ms has a nextDrawable line') ;;
-              host_hitch.2) lines=("failed: drawableMs is the bridge's 1149.3 ms in nextDrawable, not the encoding's") ;;
-              # MULLION_PRESENT_THREAD's frame textures with a texture the presenter's thread holds drawn into at the cap, a
-              # presenter's stop waiting for its thread, and a Present that never waits for the thread
-              host_present_frames) lines=('failed: at the cap a texture the thread holds is never drawn into') ;;
-              host_present_frames.2) lines=("failed: stopping doesn't wait for a thread that waits for a drawable") ;;
-              host_present_frames.3) lines=('failed: two frames ahead: a Present waits for the thread to show one') ;;
-              # SM50_SHADER_FLAG_CHECK_ROOT_RANGES leaving a root CBV, SRV or UAV unchecked, at that view; and a failed
-              # check's load reading a root SRV's start instead of the lock table, at the trace of the loads
-              host_check_root_ranges) lines=('FAILED: a root CBV is checked with the flag') ;;
-              host_check_root_ranges.2) lines=('FAILED: a root SRV is checked with the flag') ;;
-              host_check_root_ranges.3) lines=('FAILED: a root UAV is checked with the flag') ;;
-              host_check_root_ranges.[4-7])
-                lines=('FAILED: every load past a root SRV reads the lock table with the flag') ;;
-              # and no descriptor index clamped, or a constant buffer's, an SRV's or a UAV's through a table, at that
-              # kind, or a texture's, a sampler's or a UAV counter's, at the table they go through
-              host_check_root_ranges.8)
-                lines=("FAILED: a constant buffer's descriptor index is clamped with the flag"
-                       "FAILED: an SRV's descriptor index is clamped with the flag"
-                       "FAILED: a UAV's descriptor index is clamped with the flag"
-                       'FAILED: every descriptor load through the resource table is clamped with the flag'
-                       'FAILED: every descriptor load through the sampler table is clamped with the flag') ;;
-              host_check_root_ranges.9)
-                lines=("FAILED: a constant buffer's descriptor index is clamped with the flag") ;;
-              host_check_root_ranges.10) lines=("FAILED: an SRV's descriptor index is clamped with the flag") ;;
-              host_check_root_ranges.11) lines=("FAILED: a UAV's descriptor index is clamped with the flag") ;;
-              host_check_root_ranges.1[24])
-                lines=('FAILED: every descriptor load through the resource table is clamped with the flag') ;;
-              host_check_root_ranges.13)
-                lines=('FAILED: every descriptor load through the sampler table is clamped with the flag') ;;
-              # and a failed check left uncounted at a constant buffer's row, a raw load, a load of several units, a
-              # load at a constant offset or a store, at the root views' count; a clamp or a static range's checks
-              # uncounted, at that kind's; each check counted where it fails instead of once at the return, every
-              # check counted, failed or not, or a check counted where it passes, at the one atomic no passing check
-              # reaches (private ticket 33)
-              host_check_root_ranges.1[5-9])
-                lines=('FAILED: every check of a root view counts where it fails') ;;
-              host_check_root_ranges.20) lines=("FAILED: a descriptor index's clamps count where they clamp") ;;
-              host_check_root_ranges.21)
-                lines=("FAILED: every check of a static range counts where it fails, as a root view's do") ;;
-              host_check_root_ranges.2[234])
-                lines=("FAILED: a root view's checks count in one atomic, which no check that passes reaches") ;;
-              # #7's fixes undone: a pixel shader's unhandled dcl_input_ps_siv or dcl_input_ps_sgv copying v1 from an
-              # argument never chosen, and a DXIL typed resource of doubles converted instead of refused
-              host_converter_fixes) lines=('FAILED: an unhandled dcl_input_ps_siv converts and adds no argument') ;;
-              host_converter_fixes.2) lines=('FAILED: an unhandled dcl_input_ps_sgv converts and adds no argument') ;;
-              host_converter_fixes.3) lines=('FAILED: a DXIL typed SRV of doubles is refused as unsupported') ;;
-              # a group of the tessellator's workloads with more primitives than the mesh has, or as many workloads as
-              # a SIMD group has lanes; and a zip's triangles turned otherwise than the reference's
-              host_tessellator) lines=(': primitives in a group: ') ;;
-              host_tessellator.2) lines=(': workloads in a group: 32, want 31') ;;
-              host_tessellator.3) lines=(': primitives of a group: ') ;;
-              *) lines=() ;;
-            esac
-            if ! grep -qE '^Fail: +1 *$' "$RUNNER_TEMP/$name.txt"; then
-              missed+=("$p: $test didn't fail on it")
-            else
-              for l in "${lines[@]}"; do
-                grep -q${x}F -- "$l" "$RUNNER_TEMP/$name.txt" || missed+=("$p: $test failed, but not at: $l")
-              done
-            fi
-          done
-          for m in "${missed[@]}"; do echo "::error::$m"; done
-          # exit, not a bare [[ ]]: this runner's /bin/bash is 3.2, whose -e doesn't stop on a false [[ ]]
-          if [[ ${#missed[@]} != 0 || -n $(git status --porcelain -- src tools) ]]; then exit 1; fi
-          echo "$ran host breaks, each failed its test"
+          # the host breaks that need macOS: .github/swtor/breaks.py applies each, and its test has to build and fail on it
+          python3 -I -B .github/swtor/breaks.py run macos --build build --base "$BASE"
           # a converter change the build's codegen id doesn't follow: this build against the id of the tree with one
           # comment more in src/airconv. both DLLs and VERSION have to fail
           cv=src/airconv/dxbc_converter.cpp
@@ -575,11 +448,10 @@ jobs:
             grep -qxF "FAIL  x86_64-windows/$f: carries the codegen id ${changed:0:12}" "$RUNNER_TEMP/codegen.txt"
           done
           grep -qxF "FAIL  VERSION: codegen ${changed:0:12}" "$RUNNER_TEMP/codegen.txt"
-          echo "all five checks failed on their break, and $ran host breaks failed their tests"
+          echo "all five checks failed on their break"
 
       # last, so that a run that only adds a warning still shows everything above
       - name: No new warnings
-        if: github.event_name == 'pull_request'
         run: .github/swtor/warnings.zsh build.log .github/swtor/warnings-x86_64.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -596,12 +468,12 @@ jobs:
   # uploads nothing and waits in its branch's group, so it never replaces a push's waiting Publish
   publish:
     name: Publish
-    needs: [lint, build-macos]
+    needs: [lint, host-linux, build-macos]
     concurrency:
       group: ${{ github.event_name == 'push' && 'swtor-publish' || format('swtor-publish-{0}', github.ref) }}
       cancel-in-progress: false
     # Lint runs for pull requests only
-    if: ${{ !cancelled() && needs.build-macos.result == 'success' && needs.lint.result != 'failure' }}
+    if: ${{ !cancelled() && needs.host-linux.result == 'success' && needs.build-macos.result == 'success' && needs.lint.result != 'failure' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -615,6 +487,17 @@ jobs:
       # one thread: xz's output then doesn't depend on the runner's cores
       XZ_OPT: -T1
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          sparse-checkout: .github/swtor
+          persist-credentials: false
+      # what the two jobs say they ran, together, against what host-linux selected for both: on a push, every break
+      - name: No break was left out on both platforms
+        env:
+          SELECTED: ${{ needs.host-linux.outputs.selected }}
+          RAN: ${{ needs.host-linux.outputs.ran }} ${{ needs.build-macos.outputs.ran }}
+        run: python3 -I -B .github/swtor/breaks.py covered --selected "$SELECTED" --ran "$RAN"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: mullion-swtor-${{ env.COMMIT }}
@@ -705,33 +588,34 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Required status check for branch protection on swtor-on-mac: passes without running macOS on docs-only PRs,
-  # and fails closed whenever Lint, Build x86_64 (macOS) or Publish fails or is cancelled
+  # and fails closed whenever Lint, Host tests (Linux), Build x86_64 (macOS) or Publish fails or is cancelled
   build-gate:
     name: Build x86_64
-    needs: [lint, build-macos, publish]
+    needs: [lint, host-linux, build-macos, publish]
     if: ${{ always() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
       LINT_RESULT: ${{ needs.lint.result }}
       NEEDS_BUILD: ${{ needs.lint.outputs.build }}
+      LINUX_RESULT: ${{ needs.host-linux.result }}
       MACOS_RESULT: ${{ needs.build-macos.result }}
       PUBLISH_RESULT: ${{ needs.publish.result }}
     steps:
       - name: Check required jobs
         run: |
-          echo "lint=$LINT_RESULT needs_build=$NEEDS_BUILD build-macos=$MACOS_RESULT publish=$PUBLISH_RESULT"
+          echo "lint=$LINT_RESULT needs_build=$NEEDS_BUILD host-linux=$LINUX_RESULT build-macos=$MACOS_RESULT publish=$PUBLISH_RESULT"
           if [[ $LINT_RESULT != success ]]; then
             echo "::error::Lint did not succeed ($LINT_RESULT)"
             exit 1
           fi
-          if [[ $NEEDS_BUILD == false && $MACOS_RESULT == skipped && $PUBLISH_RESULT == skipped ]]; then
-            echo "Docs-only pull request: macOS build skipped."
+          if [[ $NEEDS_BUILD == false && $LINUX_RESULT == skipped && $MACOS_RESULT == skipped && $PUBLISH_RESULT == skipped ]]; then
+            echo "Docs-only pull request: host tests and macOS build skipped."
             exit 0
           fi
-          if [[ $NEEDS_BUILD == true && $MACOS_RESULT == success && $PUBLISH_RESULT == success ]]; then
-            echo "Build x86_64 (macOS) and Publish succeeded."
+          if [[ $NEEDS_BUILD == true && $LINUX_RESULT == success && $MACOS_RESULT == success && $PUBLISH_RESULT == success ]]; then
+            echo "Host tests (Linux), Build x86_64 (macOS) and Publish succeeded."
             exit 0
           fi
-          echo "::error::Required jobs did not succeed (lint=$LINT_RESULT, needs_build=$NEEDS_BUILD, build-macos=$MACOS_RESULT, publish=$PUBLISH_RESULT)"
+          echo "::error::Required jobs did not succeed (lint=$LINT_RESULT, needs_build=$NEEDS_BUILD, host-linux=$LINUX_RESULT, build-macos=$MACOS_RESULT, publish=$PUBLISH_RESULT)"
           exit 1

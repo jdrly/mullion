@@ -8,21 +8,27 @@ BASE_REF="origin/swtor-on-mac"
 BASE_EXPLICIT=0
 DRY_RUN=0
 MESON_DIR=""
+TESTS=""
+LIST_PORTABLE=0
 JOBS="${MULLION_VERIFY_JOBS:-}"
 SCOPES=()
 
 usage() {
   cat <<'EOF'
 usage: tools/verify.sh [--scope auto|<area>[,<area>...]|full] [--base <ref>] [--dry-run] [--jobs <n>] [--meson <dir>]
+       tools/verify.sh --tests portable|<test>[,<test>...] [--dry-run] [--jobs <n>]
+       tools/verify.sh --list-portable
 
 areas:
   auto     classify git diff against --base (+ unstaged/staged/untracked) into touched areas (default)
   docs     fast markdown/docs check (<1 s, skips all builds)
-  ci       actionlint, zsh -n, bash -n, shellcheck -S warning, py_compile, bash 3.2 build-macos check
+  ci       actionlint, zsh -n, bash -n, shellcheck -S warning, py_compile, the break runner's tests, bash 3.2 build-macos check
   airconv  High-path codegen warning, host_codegen_id, host_denorm (+ meson converter tests on macOS)
   d3d12    applicable portable host C/C++ tests via shared ccache (+ Mac-run notice for GPU/Metal paths)
   tests    touched host/unit tests via shared ccache (transitive header graph, falls back to full host suite)
   full     ci + airconv + all portable host C/C++ and Python tests (+ --meson host tests if given)
+
+--tests runs only the named portable host tests, or all of them, and fails on one it would otherwise skip.
 EOF
 }
 
@@ -80,6 +86,15 @@ while [ "$#" -gt 0 ]; do
       BASE_EXPLICIT=1
       shift
       ;;
+    --tests)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { printf 'verify.sh: --tests requires an argument\n' >&2; exit 2; }
+      TESTS="$2"
+      shift 2
+      ;;
+    --list-portable)
+      LIST_PORTABLE=1
+      shift
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -114,7 +129,11 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if [ "${#SCOPES[@]}" -eq 0 ]; then
+if [ -n "$TESTS" ] && [ "${#SCOPES[@]}" -gt 0 ]; then
+  printf 'verify.sh: --tests and --scope exclude each other\n' >&2
+  exit 2
+fi
+if [ -z "$TESTS" ] && [ "${#SCOPES[@]}" -eq 0 ]; then
   SCOPES=(auto)
 fi
 
@@ -170,6 +189,11 @@ ALL_PY_TESTS=(
   host_admission
   host_frames
 )
+
+if [ "$LIST_PORTABLE" -eq 1 ]; then
+  printf '%s\n' "${ALL_CPP_TESTS[@]}" "${ALL_PY_TESTS[@]}"
+  exit 0
+fi
 
 CHANGED_FILES=()
 collect_changed_files() {
@@ -275,7 +299,7 @@ classify_auto() {
   fi
 }
 
-for s in "${SCOPES[@]}"; do
+for s in ${SCOPES[@]+"${SCOPES[@]}"}; do
   case "$s" in
     auto) classify_auto ;;
     docs) AREA_DOCS=1 ;;
@@ -296,6 +320,35 @@ fi
 
 SELECTED_CPP=()
 SELECTED_PY=()
+
+select_named_tests() {
+  if [ "$TESTS" = portable ]; then
+    SELECTED_CPP=("${ALL_CPP_TESTS[@]}")
+    SELECTED_PY=("${ALL_PY_TESTS[@]}")
+    return 0
+  fi
+  local names=() name t found
+  IFS=, read -r -a names <<<"$TESTS"
+  for name in "${names[@]}"; do
+    found=0
+    for t in "${ALL_CPP_TESTS[@]}"; do
+      if [ "$t" = "$name" ]; then
+        SELECTED_CPP+=("$t")
+        found=1
+      fi
+    done
+    for t in "${ALL_PY_TESTS[@]}"; do
+      if [ "$t" = "$name" ]; then
+        SELECTED_PY+=("$t")
+        found=1
+      fi
+    done
+    if [ "$found" -eq 0 ]; then
+      printf 'verify.sh: no portable host test %s\n' "$name" >&2
+      exit 2
+    fi
+  done
+}
 
 select_tests() {
   if [ "$AREA_FULL" -eq 1 ]; then
@@ -458,7 +511,11 @@ PY
   fi
 }
 
-select_tests
+if [ -n "$TESTS" ]; then
+  select_named_tests
+else
+  select_tests
+fi
 
 active_areas() {
   local out=""
@@ -493,7 +550,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     printf 'dry-run: docs-only check (skips all builds and tests)\n'
   fi
   if [ "$AREA_CI" -eq 1 ]; then
-    printf 'dry-run: ci checks: actionlint, zsh -n .github/swtor/*.zsh, bash -n tools/*.sh, shellcheck -S warning tools/*.sh, py_compile, bash 3.2 build-macos check\n'
+    printf 'dry-run: ci checks: actionlint, zsh -n .github/swtor/*.zsh, bash -n tools/*.sh, shellcheck -S warning tools/*.sh, py_compile, breaks_test.py, bash 3.2 build-macos check\n'
   fi
   if [ "${#SELECTED_PY[@]}" -gt 0 ]; then
     printf 'dry-run: python host tests (%s): %s\n' "${#SELECTED_PY[@]}" "${SELECTED_PY[*]}"
@@ -566,7 +623,7 @@ run_ci_checks() {
     fi
   fi
 
-  local py_files=(.github/swtor/check-build.py)
+  local py_files=(.github/swtor/check-build.py .github/swtor/breaks.py .github/swtor/breaks_test.py)
   local pyf
   for pyf in tools/*.py; do
     if [ -e "$pyf" ]; then
@@ -582,6 +639,10 @@ for idx, path in enumerate(sys.argv[2:]):
     py_compile.compile(path, cfile=os.path.join(out_dir, f"{idx}.pyc"), doraise=True)
 PY
   printf 'PASS py_compile %s\n' "${py_files[*]}"
+
+  python3 -I -B .github/swtor/breaks_test.py >"$TMP_DIR/breaks_test.log" 2>&1 ||
+    { cat "$TMP_DIR/breaks_test.log" >&2; exit 1; }
+  printf 'PASS .github/swtor/breaks_test.py\n'
 
   awk '/^  build-macos:$/ { on = 1; seen = 1; next } /^  [a-z0-9_-]+:$/ { on = 0 }
     on && /^[[:space:]]*(run:[[:space:]]*)?(\[\[|\(\()/ && !/(\]\]|\)\))[[:space:]]*\|\|/ {
@@ -867,6 +928,10 @@ run_cpp_tests() {
   done
   printf 'PASS host C/C++ tests: %s passed, %s failed, %s skipped\n' "$passed" "$failed" "${#skipped[@]}"
   [ "$failed" -eq 0 ] || exit 1
+  if [ -n "$TESTS" ] && [ "${#skipped[@]}" -gt 0 ]; then
+    printf 'FAIL --tests: a named test was skipped\n' >&2
+    exit 1
+  fi
 }
 
 run_one_py_test() {

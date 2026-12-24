@@ -974,8 +974,12 @@ past a buffer and 4 texels past a texture. Both run on the rented M1 under Metal
 `.github/workflows/swtor.yml`, workflow `SWTOR`. It runs for a pull request into `swtor-on-mac` and for a push to
 `swtor-on-mac`. On a push, a change to Markdown files or `docs/` alone starts no run (`paths-ignore`). On a pull
 request, there is no `paths-ignore` filter so the required `Build x86_64` check still reports for branch protection;
-instead, `Lint` checks the changed paths and skips the macOS build and `Publish` when only Markdown files or `docs/`
-changed.
+instead, `Lint` checks the changed paths and skips the host tests, the macOS build and `Publish` when only Markdown
+files or `docs/` changed.
+
+A pull request runs the host tests, without the two slowest when its changes can't reach them, and the host breaks its
+changes can reach. A push runs every host test and every host break before `Publish` uploads anything. My pull requests are tested as they were pushed, not merged
+into `swtor-on-mac`, so two of them can each pass and still break each other. The push is the first run that sees both.
 
 **Jobs.**
 
@@ -984,7 +988,13 @@ changed.
   `/bin/bash` is 3.2, whose `-e` doesn't stop the step when one of them is false, so each check there ends in
   `|| { echo ::error::…; exit 1; }`. Finally, it diffs the pull request against its merge-base with the base commit
   (`git diff --name-only -z --no-renames`) and sets `build=false` when every changed path matches `*.md` or `docs/*`
-  (falling back to `build=true` if the diff cannot be computed).
+  (falling back to `build=true` if the diff cannot be computed). It also runs the break runner's tests,
+  `.github/swtor/breaks_test.py` (below, the host breaks).
+- **Host tests (Linux)** (`host-linux`, `ubuntu-24.04`, clang, on every run that builds): the 31 host tests that need
+  neither macOS nor the converter's LLVM, `tools/verify.sh --tests portable`, which fails on a test it can't run
+  instead of skipping it, and their breaks, four at a time. `ALL_CPP_TESTS` and `ALL_PY_TESTS` in `tools/verify.sh` are
+  the list; a host test that isn't in it runs on macOS. It uses Python 3.14, as the macOS runner does: with the image's
+  3.12, `tests/run.py` leaves its mark on the lock when a signal interrupts a `join()`, and `host_lock` fails.
 - **Build x86_64 (macOS)** (`build-macos`). I keep every non-ignored push on `xcode-27` with Xcode 27.2 for
   publication. To avoid waiting for that runner on pull requests, I use `macos-26` after `Lint` succeeds with
   `build=true`. On that runner `.github/select-xcode.sh` selects the newest Xcode, requires macOS SDK 26.4 or
@@ -995,12 +1005,10 @@ changed.
   adds `VERSION`, `SOURCE` and the licences (§ Releases). `.github/swtor/check-build.py` then checks the staged files
   on every run, the push's included, since the push's build is the one that ships: exactly the archive's 18 files;
   `winemetal.so` without LLVM assertion text, built for macOS 15.0 (`minos`), with an ad hoc signature that `codesign`
-  verifies; and the internal Metal library (below). The job uploads `mullion-swtor-<commit>` (7 days). For a pull
-  request it also runs the host tests in `tests/host` (`meson test 'host_*'`; `host_tessellator` and `host_mutate`
-  below), breaks five checks on purpose and requires each to fail, runs each host test on every break of it in
-  `tests/breaks/` and requires it to fail (below, the host breaks), and fails on a compiler warning that
-  `.github/swtor/warnings-x86_64.txt` doesn't list. A push run builds, checks and uploads only: the pull request's run
-  of the same tree has already passed the rest.
+  verifies; and the internal Metal library (below). The job then runs the host tests in `tests/host`
+  (`meson test 'host_*'`; what it leaves out is below), breaks five checks on purpose and requires each to fail, runs
+  the host breaks that need macOS and requires each to fail its test (below, the host breaks), and fails on a compiler
+  warning that `.github/swtor/warnings-x86_64.txt` doesn't list. Last, it uploads `mullion-swtor-<commit>` (7 days).
 
   The third break guards the bridge's availability checks. The build targets macOS 15.0, so clang warns
   (`-Wunguarded-availability-new`) wherever `src/winemetal/unix/winemetal_unix.c` uses Metal API that a newer macOS
@@ -1008,11 +1016,11 @@ changed.
   `sparseResidencyInTiles`' macOS 26.4 check to 26.0, adds a use of a macOS 26.0 type outside any check, recompiles
   that one file and requires the warnings check to name both.
 
-  `host_tessellator` takes about 200 s on the runner, which is arm64 and runs the x86_64 host tests under Rosetta; the
-  others take about 18 s together. It runs only when the pull request changes what it compiles or how (`src/airconv`,
-  `libs/DXBCParser`, `tests/tessellator.hpp`, `tests/reference`, `tests/host/tessellator.cpp`, `tests/host/metal`,
-  `tests/host/meson.build`, `tests/meson.build`, `meson.build`, `meson.options`, `build-win64.txt`), one of its breaks
-  or the workflow, or when the step can't tell; its three breaks run only when it does. `host_dxbc_hash` skips itself
+  A push runs every host test here except `host_mutate`, the portable ones too, built with Apple's clang and libc++ as
+  the bridge is. A pull request leaves out the portable ones, which `Host tests (Linux)` runs. It also leaves out
+  `host_tessellator` and `host_texel_forms`, unless one of their breaks is selected (below): the runner is arm64 and
+  runs the x86_64 host tests under Rosetta, where the two took 295 s and 159 s side by side in run 51491236959, and the
+  others at most 16 s each. `host_dxbc_hash` skips itself
   there: it needs directories of real shaders (`MULLION_HASHED`). `host_mutate` never runs there: it tests upstream's mutation
   and test-runner tools, not the driver, and its `test_runner_schedule` needs two short processes to overlap under
   `tests/run.py`'s admission, which reads the machine's real memory pressure; on the runner they once ran one after the
@@ -1039,18 +1047,35 @@ changed.
   (run 51449387220). The fifth break is a converter change the build's id doesn't follow: the id of the checkout with one
   comment more in `src/airconv/dxbc_converter.cpp`, against this build. Both DLLs and `VERSION` have to fail.
 
-  The host breaks. Every `tests/breaks/host_<test>[.<n>].patch` is a break of the host test `host_<test>`, and the
-  step finds them by name, upstream's and the fork's: it applies each, rebuilds and runs only that test, reverts the
-  patch, and requires meson to count the test as failed. A break that doesn't apply, a test that doesn't build, a
-  timeout, a skip, a test meson doesn't know and a patch named otherwise each fail the step. A new break needs no
-  line in the workflow: the file in `tests/breaks/` is enough, and a break its test doesn't notice fails the pull
-  request. The converter's `tests/breaks/d3d12_bounds_guarded.patch` and `.2.patch` run against
-  `host_guard_static_ranges` too, named in the step. One test is left out: `host_metal4_parts` runs Metal 4 command
-  buffers on the GPU, which the runner has none of, so it skips there and the step leaves its breaks out with a line;
-  they are run on the rented M1, with and without Metal's validation ([gate.md § 2b](gate.md#2b-what-validation-cant-see-an-argument-table-slot-nobody-bound)).
-  The breaks below, and `host_tessellator`'s, also have to fail at a line the step names. The step sets
-  `MULLION_FAIL_FAST=1` for the breaks only, which ends `host_tessellator` at its first failure; without it, as in the
-  step that runs the host tests, that test checks every patch and counts what is wrong.
+  The host breaks. Every `tests/breaks/host_<test>[.<n>].patch` is a break of the host test `host_<test>`, upstream's
+  and the fork's, and the converter's `tests/breaks/d3d12_bounds_guarded.patch` and `.2.patch` are breaks of
+  `host_guard_static_ranges`. `.github/swtor/breaks.py` finds them by name, applies each, builds and runs only its test,
+  takes the patch back, and requires the test to have failed. A break that doesn't apply, a test that doesn't build, a
+  timeout, a skip and a patch named otherwise each fail the job. A new break needs no line anywhere: the file in
+  `tests/breaks/` is enough, and a break its test doesn't notice fails the run. Most of the breaks below also have to
+  fail at a line that `breaks.py` names (`LINES`). The runner sets `MULLION_FAIL_FAST=1`, which ends `host_tessellator`
+  at its first failure; without it, as in the step that runs the host tests, that test checks every patch and counts
+  what is wrong.
+
+  - *Where they run.* The breaks of a portable test run on Linux, each in one of four copies of the checkout, and all
+    others on macOS in the build's own checkout, through meson: 80 and 46 today. `breaks.py check` prints the count.
+    Before either job runs a break, it requires every break file to belong to one of the two, so a patch for a test
+    nobody knows fails both jobs. Each job then names the breaks that ran and failed their test, and `Publish` starts
+    only if the two lists together hold every selected break. One test is left out by name: `host_metal4_parts` runs
+    Metal 4 command buffers on the GPU, which the runners have none of, so its four breaks are run on the rented M1,
+    with and without Metal's validation ([gate.md § 2b](gate.md#2b-what-validation-cant-see-an-argument-table-slot-nobody-bound)).
+  - *Which ones.* A push runs all of them. A pull request runs those its changed files (`--no-renames`, since its
+    merge-base) can reach: the patch itself, a file it patches, a file its test is built from or is given in
+    `tests/host/meson.build`, or a header one of those includes. For a test that has the converter that is any file in
+    `src/airconv` and `libs`, and the headers those include from elsewhere. Five more always run, so that I see the
+    runner catch a break on both platforms every time: `host_ranges`, `host_cache_prepare`, `host_codegen_id`,
+    `host_layer_apply.2` and `host_texture_compression`. All of them run when the changed files can't be told, and
+    when one of them says how a break is built or run: `.github/` (except Markdown), `tools/verify.sh`, any
+    `meson.build`, `meson.options`, `build-win64.txt` or a submodule.
+  - *The runner's own controls.* `breaks_test.py` plants a patch for a test that doesn't exist, a misnamed one, a test
+    gone from `tests/host/meson.build` and a break missing from both jobs' lists, and requires each to be refused. It
+    plants a break that changes nothing, one that doesn't build, one that fails at another line and one that doesn't
+    apply, and requires each to be reported. It also checks what planted changes select.
 
   `host_layer_apply` runs the bridge's layer setters (`src/winemetal/unix/layer.c`) on a `CAMetalLayer` without a
   device while the test's main thread is held for 2 s without its run loop. Its four breaks put `dispatch_sync` back
@@ -1176,20 +1201,21 @@ changed.
   dumps than the 16 reasons the cap remembers, and 20 dumps the file couldn't take to leave the first 8 still to
   write. Its breaks: `tests/breaks/host_flight_cap.patch` writes every dump, `.2` leaves out a reason's first dump
   after the 8th, `.3` counts a dump before the file has taken it.
-- **Publish** (`ubuntu-24.04`, after `Lint` and `Build x86_64 (macOS)`): packs the artifact into `mullion-swtor-<commit>.tar.xz` and
+- **Publish** (`ubuntu-24.04`, after `Lint`, `Host tests (Linux)` and `Build x86_64 (macOS)` succeed; a push has no
+  `Lint`): requires every selected host break to have run (above), packs the artifact into `mullion-swtor-<commit>.tar.xz` and
   checks that it unpacks to the same files, hash for hash. Only for a push to `swtor-on-mac` does it upload the archive
   (§ Releases). It is the only job with `contents: write`.
 - **Build x86_64** (`build-gate`, `ubuntu-24.04`, pull requests only): the required status check gate for branch
   protection on `swtor-on-mac`. Runs with `always()` so a failed or cancelled upstream job reports failure rather than
-  skipped; succeeds on a docs-only pull request when `Lint` passes and `Build x86_64 (macOS)` and `Publish` were
-  skipped, and otherwise requires `Lint`, `Build x86_64 (macOS)` and `Publish` to succeed.
+  skipped; succeeds on a docs-only pull request when `Lint` passes and `Host tests (Linux)`, `Build x86_64 (macOS)` and
+  `Publish` were skipped, and otherwise requires all four to succeed.
 
 **Runner time.** One run at a time for each branch (`swtor-<ref>`): a new push to a pull request cancels that pull
 request's older run, in progress or waiting. A push run of `swtor-on-mac` in progress is never cancelled; GitHub keeps
 one more waiting, which only a later push to `swtor-on-mac` replaces. Another pull request's push never drops a run.
-With three pull requests open that is up to four runs at once, about 8 minutes each with warm caches, measured before the step ran every host
-break; `host_tessellator` adds about 4 minutes when it runs. A push run's Publish waits in
-`swtor-publish`, one for the whole repository, so two uploads never overlap. No schedule, no manual trigger. Toolchain caches are saved only on a miss. On a miss LLVM takes about 25
+A push run takes as long as every test and every break, so when I merge three pull requests while one runs, only the
+last one's commit is built and published after it. With three pull requests open that is up to four runs at once, with
+one macOS job each. A push run's Publish waits in `swtor-publish`, one for the whole repository, so two uploads never overlap. No schedule, no manual trigger. Toolchain caches are saved only on a miss. On a miss LLVM takes about 25
 minutes to build; push nothing else while that runs. GitHub lets a pull request's run read only its own caches and
 `swtor-on-mac`'s, so after a toolchain change LLVM builds twice: once in that pull request, once in the first push to
 `swtor-on-mac`. When `.github/swtor/toolchain.zsh` builds LLVM differently, raise `LLVM_BUILD` in the workflow so the
@@ -1208,7 +1234,7 @@ downloads (`downloads/<sha256>/`), unpacked/built toolchains (`deps/wine-*`, `de
 bare git mirrors (`mirrors/*.git`, preserving unchanged file mtimes on submodule re-apply via `git read-tree --reset -u`)
 under atomic `mkdir` locks. For fast local verification, `tools/verify.sh --scope auto|docs|ci|airconv|d3d12|tests|full`
 classifies the diff against `origin/swtor-on-mac` and runs only the touched checks and portable host tests via shared
-`ccache`.
+`ccache`; `--tests <test>[,<test>...]` runs the named ones.
 
 **Warnings.** The step prints every distinct warning of the build. When a change removes a warning or has to keep a new
 one, copy that list into `.github/swtor/warnings-x86_64.txt` in the same pull request.
