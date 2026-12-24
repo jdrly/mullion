@@ -1,6 +1,7 @@
 #include "mullion_diag.hpp"
 #include "mullion_window.hpp"
 #include "d3d11_swapchain.hpp"
+#include "d3d11_subsample.hpp"
 #include "com/com_guid.hpp"
 #include "config/config.hpp"
 #include "d3d11_private.h"
@@ -109,7 +110,7 @@ public:
   MTLD3D11SwapChain(
       IDXGIFactory1 *pFactory, MTLD3D11Device *pDevice, IMTLDXGIDevice *pDXGIDevice,
        HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
-      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc
+      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc, bool upscales_scene
   ) :
       MTLDXGISubObject(pDevice),
       factory_(pFactory),
@@ -118,6 +119,7 @@ public:
       desc_(*pDesc),
       device_context_(pDevice->GetImmediateContextPrivate()),
       hWnd(hWnd),
+      upscales_scene_(upscales_scene),
       monitor_(wsi::getWindowMonitor(hWnd)),
       hud(WMT::DeveloperHUDProperties::instance()) {
 
@@ -569,6 +571,8 @@ public:
     backbuffers_ = std::move(backbuffers);
     settings_.Resized();
     screen_refresh_rate_ = -1;
+    if (upscales_scene_)
+      UpscaleScenesTo(device_context_, backbuffer_desc_.Width, backbuffer_desc_.Height);
     ApplyLayerProps();
     return S_OK;
   };
@@ -1248,6 +1252,8 @@ private:
   HANDLE present_semaphore_ = nullptr;
   std::unique_ptr<CpuFence> frame_latency_fence_;
   HWND hWnd;
+  // d3d11.metalSpatialUpscale: the context upscales the scene drawn over these buffers' size (d3d11_subsample.hpp)
+  const bool upscales_scene_;
   HMONITOR monitor_;
   Com<IDXGIOutput1> target_;
   wsi::MullionWindowState window_state_;
@@ -1304,22 +1310,22 @@ CreateSwapChain(
     return DXGI_ERROR_INVALID_CALL;
   }
   Com<IDXGISwapChain1> swapchain;
-  // d3d11.metalSpatialUpscale in the config turns it on as the environment variable does, so a
-  // program started by another (a launcher, a game client) follows the config file it reads at start
-  // a composition swap chain shows nothing to upscale
-  if (hWnd && (env::getEnvVar("MULLION_METALFX_SPATIAL_SWAPCHAIN") == "1" ||
-               Config::getInstance().getOption<bool>("d3d11.metalSpatialUpscale", false))) {
-    if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
-      swapchain = Com<IDXGISwapChain1>::transfer(new MTLD3D11SwapChain<true>(
-          pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc
-      ));
-    } else {
-      WARN("MetalFX spatial scaler is not supported on this device");
-    }
+  // the environment variable upscales the whole frame. the config option upscales the 3D scene alone, under a UI drawn
+  // at full size, and leaves a frame that is upscaled whole to that. a composition swap chain shows nothing to upscale
+  bool upscales_frame = hWnd && env::getEnvVar("MULLION_METALFX_SPATIAL_SWAPCHAIN") == "1";
+  bool upscales_scene =
+      hWnd && !upscales_frame && Config::getInstance().getOption<bool>("d3d11.metalSpatialUpscale", false);
+  if ((upscales_frame || upscales_scene) && !pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
+    WARN("MetalFX spatial scaler is not supported on this device");
+    upscales_frame = upscales_scene = false;
   }
-  if (!swapchain)
+  if (upscales_frame)
+    swapchain = Com<IDXGISwapChain1>::transfer(new MTLD3D11SwapChain<true>(
+        pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc, false
+    ));
+  else
     swapchain = Com<IDXGISwapChain1>::transfer(new MTLD3D11SwapChain<false>(
-        pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc
+        pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc, upscales_scene
     ));
   HRESULT hr = swapchain->ResizeBuffers(0, pDesc->Width, pDesc->Height, DXGI_FORMAT_UNKNOWN, pDesc->Flags);
   if (FAILED(hr))
