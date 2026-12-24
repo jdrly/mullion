@@ -3452,6 +3452,20 @@ public:
     ResolveSRVHazard<PipelineStage::Pixel>(pOutputView);
   }
 
+  // whether the call leaves the output merger as it is: it keeps the render targets, none of which is in a slot its
+  // UAVs would take, and the UAVs too, or sets none where none is bound
+  bool
+  KeepsOutputs(
+      UINT NumRTVs, UINT UAVStartSlot, UINT NumUAVs, ID3D11UnorderedAccessView *const *ppUnorderedAccessViews
+  ) {
+    if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
+      return false;
+    if (NumUAVs == D3D11_KEEP_UNORDERED_ACCESS_VIEWS)
+      return true;
+    return UAVStartSlot >= state_.OutputMerger.NumRTVs && !state_.OutputMerger.UAVs.any_bound() &&
+           std::all_of(ppUnorderedAccessViews, ppUnorderedAccessViews + NumUAVs, [](auto view) { return !view; });
+  }
+
   void
   STDMETHODCALLTYPE
   OMSetRenderTargetsAndUnorderedAccessViews(
@@ -3467,6 +3481,8 @@ public:
     if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
       NumRTVs = std::min<UINT>(NumRTVs, std::size(state_.OutputMerger.RTVs));
     if (NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS && !state_.OutputMerger.UAVs.holds(UAVStartSlot, NumUAVs))
+      return;
+    if (KeepsOutputs(NumRTVs, UAVStartSlot, NumUAVs, ppUnorderedAccessViews))
       return;
     if (!ValidateMultiOutput(NumRTVs, ppRenderTargetViews, NumUAVs, ppUnorderedAccessViews))
       return;
@@ -4152,12 +4168,11 @@ public:
   // run where the pass starts on the encoding thread, so encoders are numbered in the order the GPU runs them
   using Prelude = std::vector<std::function<void(ArgumentEncodingContext &)>>;
   std::shared_ptr<Prelude> pass_prelude_;
-  // what the open render pass's draws have used: its targets, and each binding of a stage, vertex and index buffer,
-  // stream output target and argument buffer as a draw takes it (recorded when bindings change, not every draw)
-  std::unordered_set<D3D11ResourceCommon *> pass_used_;
-  // of those, the ones its draws may write: its targets, UAVs and stream output targets
-  std::unordered_set<D3D11ResourceCommon *> pass_written_;
-  D3D11ResourceCommon *pass_index_buffer_ = nullptr;
+  // the open render pass's number: a resource with it, or a later one, in used_in_pass_ is one the pass's draws have
+  // used: its targets, and each binding of a stage, vertex and index buffer, stream output target and argument buffer
+  // as a draw takes it (recorded when bindings change, not every draw). written_in_pass_ is for the ones its draws may
+  // write: its targets, UAVs and stream output targets
+  uint64_t pass_seq_ = 0;
 
   static bool
   HoistsUpdates() {
@@ -4165,43 +4180,36 @@ public:
     return hoists;
   }
 
-  // the resources recorded last, by a few bits of their address, in front of the sets: a draw binds the same ones
-  // again and again, and maps the same constant buffer every time (d3d11_perf_probe draws_map)
-  static constexpr size_t kPassRecent = 16;
-  std::array<D3D11ResourceCommon *, kPassRecent> pass_used_recent_{}, pass_written_recent_{};
+  bool
+  IsInPass(const std::atomic<uint64_t> &pass) const {
+    return pass.load(std::memory_order_relaxed) >= pass_seq_;
+  }
 
-  static size_t
-  RecentSlot(D3D11ResourceCommon *resource) {
-    return (reinterpret_cast<uintptr_t>(resource) >> 6) % kPassRecent;
+  void
+  RaiseToPass(std::atomic<uint64_t> &pass) {
+    auto last = pass.load(std::memory_order_relaxed);
+    while (last < pass_seq_ && !pass.compare_exchange_weak(last, pass_seq_, std::memory_order_relaxed))
+      ;
   }
 
   void
   UsedInPass(D3D11ResourceCommon *resource) {
-    if (!pass_prelude_ || !resource)
-      return;
-    auto &recent = pass_used_recent_[RecentSlot(resource)];
-    if (recent == resource)
-      return;
-    recent = resource;
-    pass_used_.insert(resource);
+    if (pass_prelude_ && resource)
+      RaiseToPass(resource->used_in_pass_);
   }
 
   void
   WrittenInPass(D3D11ResourceCommon *resource) {
     if (!pass_prelude_ || !resource)
       return;
-    auto &recent = pass_written_recent_[RecentSlot(resource)];
-    if (recent == resource)
-      return;
-    recent = resource;
-    UsedInPass(resource);
-    pass_written_.insert(resource);
+    RaiseToPass(resource->used_in_pass_);
+    RaiseToPass(resource->written_in_pass_);
   }
 
   // the prelude of the open render pass, where an upload into `resource` can go instead of ending the pass
   Prelude *
   HoistedUpdate(D3D11ResourceCommon *resource) {
-    if (!pass_prelude_ || !resource || pass_used_.contains(resource))
+    if (!pass_prelude_ || !resource || IsInPass(resource->used_in_pass_))
       return nullptr;
     // what the pass does with it after this is ordered after the prelude's upload too, but nothing else may go
     // before the pass now that it is written
@@ -4213,7 +4221,7 @@ public:
   // before it read the source as it was before the pass too
   Prelude *
   HoistedCopy(D3D11ResourceCommon *destination, D3D11ResourceCommon *source) {
-    if (!source || source == destination || pass_written_.contains(source))
+    if (!source || source == destination || IsInPass(source->written_in_pass_))
       return nullptr;
     return HoistedUpdate(destination);
   }
@@ -4237,7 +4245,7 @@ public:
 
   std::optional<RenamedCopy>
   RenamedCopyDestination(ID3D11Resource *destination, D3D11ResourceCommon *source, uint32_t offset, uint32_t length) {
-    if (!pass_prelude_ || !RenamesCopies() || !source || offset || pass_written_.contains(source) ||
+    if (!pass_prelude_ || !RenamesCopies() || !source || offset || IsInPass(source->written_in_pass_) ||
         source == GetResourceCommon(destination))
       return {};
     UINT buffer_length = 0, bind_flags = 0;
@@ -4344,7 +4352,13 @@ public:
     D3D11ResourceCommon *resource = nullptr;
     bool written = false;
   };
-  std::array<RecentFragmentAccess, kPassRecent> fragment_recent_{};
+  static constexpr size_t kFragmentRecent = 16;
+  std::array<RecentFragmentAccess, kFragmentRecent> fragment_recent_{};
+
+  static size_t
+  RecentSlot(D3D11ResourceCommon *resource) {
+    return (reinterpret_cast<uintptr_t>(resource) >> 6) % kFragmentRecent;
+  }
 
   void
   RecordFragmentAccess() {
@@ -4767,11 +4781,16 @@ public:
     auto &ShaderStage = state_.ShaderStages[Stage];
     for (unsigned slot = StartSlot; slot < StartSlot + NumViews; slot++) {
       auto pView = static_cast<D3D11ShaderResourceView *>(ppShaderResourceViews[slot - StartSlot]);
+      // the slot has it already, or is empty and stays so: most of what an engine that sets every slot again sets. the
+      // set holds a reference to a bound view, so no other view has its address, and unbinding clears the pointer. a
+      // view that overlaps an output is not bound here, and an output bound later unbinds it (ResolveSRVHazard)
+      if (ShaderStage.SRVs.at(slot).RawPointer == pView)
+        continue;
       if (pView && ValidateSRVHazard<Stage>(pView)) {
         bool replaced = false;
+        // BindingSet::bind takes whether the view can overlap an output only for an empty slot
+        ShaderStage.SRVs.unbind(slot);
         auto &entry = ShaderStage.SRVs.bind(slot, {pView}, replaced, !pView->hazardsFree());
-        if (!replaced)
-          continue;
         entry.SRV = pView;
         if (auto buffer = entry.SRV->buffer()) {
           EmitST([=, buffer = std::move(buffer), viewId = pView->viewId(),
@@ -4821,17 +4840,21 @@ public:
     if (EmulatesD3D10())
       return;
 
-    bool was_minmax = false;
-    if constexpr (Stage == PipelineStage::Pixel)
-      was_minmax = PixelMinMaxFiltering();
+    // before the first sampler that changes, if any does
+    std::optional<bool> was_minmax;
     auto &ShaderStage = state_.ShaderStages[Stage];
     for (unsigned Slot = StartSlot; Slot < StartSlot + NumSamplers; Slot++) {
       auto pSampler = static_cast<D3D11SamplerState *>(ppSamplers[Slot - StartSlot]);
+      // as SetShaderResource. the device keeps every sampler state it made (StateObjectCache), so no other has its
+      // address
+      if (ShaderStage.Samplers.at(Slot).RawPointer == pSampler)
+        continue;
+      if constexpr (Stage == PipelineStage::Pixel)
+        if (!was_minmax)
+          was_minmax = PixelMinMaxFiltering();
       if (pSampler) {
         bool replaced = false;
         auto &entry = ShaderStage.Samplers.bind(Slot, {pSampler}, replaced);
-        if (!replaced)
-          continue;
         entry.Sampler = pSampler;
         EmitST([=, sampler = pSampler->sampler()](ArgumentEncodingContext &enc) mutable {
           enc.bindSampler<Stage>(Slot, forward_rc(sampler));
@@ -4846,7 +4869,7 @@ public:
       }
     }
     if constexpr (Stage == PipelineStage::Pixel)
-      if (was_minmax != PixelMinMaxFiltering())
+      if (was_minmax && *was_minmax != PixelMinMaxFiltering())
         InvalidateRenderPipeline();
   }
 
@@ -5855,11 +5878,6 @@ public:
       unrasterized_pass_samples_ = 0;
       ClearFragmentAccess();
       pass_prelude_ = nullptr;
-      pass_used_.clear();
-      pass_written_.clear();
-      pass_used_recent_ = {};
-      pass_written_recent_ = {};
-      pass_index_buffer_ = nullptr;
       break;
     }
     case CommandBufferState::ComputeEncoderActive:
@@ -6086,6 +6104,7 @@ public:
       std::shared_ptr<Prelude> prelude;
       if (HoistsUpdates()) {
         prelude = pass_prelude_ = std::make_shared<Prelude>();
+        pass_seq_ = device->NextPassNumber();
         for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++)
           if (auto &rtv = state_.OutputMerger.RTVs[i])
             WrittenInPass(rtv->resource_.ptr());
@@ -6767,8 +6786,7 @@ public:
     }
     if (pass_prelude_) {
       if constexpr (IndexedDraw)
-        if (auto index = state_.InputAssembler.IndexBuffer.ptr(); index != pass_index_buffer_)
-          UsedInPass(pass_index_buffer_ = index);
+        UsedInPass(state_.InputAssembler.IndexBuffer.ptr());
       if (pArgs)
         UsedInPass(GetResourceCommon(pArgs));
       if (state_.StreamOutput.Targets.any_bound())
