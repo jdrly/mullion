@@ -47,6 +47,11 @@ static obj_handle_t next = 100;
 static std::string ran;
 // which queue runs where both can
 static bool metal4_first = false;
+// the Metal 3 queue runs nothing, as when no drawable is free
+static bool presents_wait = false;
+// an event and the values the GPU gave it
+static obj_handle_t watched = 0;
+static std::vector<uint64_t> signals;
 // what this Metal has
 static bool family = true, queue = true, sets_on_queue = false;
 static int events_left = 1000;
@@ -71,14 +76,17 @@ Advance() {
     order.insert(metal4_first ? order.begin() : order.end(), queue.first);
   for (auto handle : order) {
     auto &steps = queues[handle];
-    if (steps.empty())
+    if (steps.empty() || (presents_wait && handle == kMetal3))
       continue;
     auto step = steps.front();
     EXPECT(Lives(step.object));
     if (step.kind == Step::Wait && events[step.object] < step.value)
       continue;
-    if (step.kind == Step::Signal)
+    if (step.kind == Step::Signal) {
       events[step.object] = step.value;
+      if (step.object == watched)
+        signals.push_back(step.value);
+    }
     if (step.kind == Step::Work && !buffers.at(step.object).fails)
       ran += buffers.at(step.object).work;
     if (step.kind == Step::Done)
@@ -458,6 +466,68 @@ Orders() {
   EXPECT(ran.find("[1]") < ran.find("e") && ran.find("a") < ran.find("[1]") && ran.find("b") < ran.find("d"));
 }
 
+// a frame is one command buffer for its work and one for its present, and one more where the queue waits for the last
+// present before the frame writes what that reads. the queue's event is signalled by the queue, after the chunk's Metal 4
+// work, so it neither waits for a drawable nor goes back when a later chunk is ahead of a present
+static void
+Frames() {
+  auto kinds = [](Submissions &chunk) {
+    std::string kinds;
+    for (auto &submission : chunk.cmdbufs)
+      kinds += submission.handoff ? '3' : '4';
+    return kinds;
+  };
+  for (bool overlaps : {false, true}) {
+    Queue queue;
+    int backs[2]{};
+    Submissions chunks[4];
+    signals.clear();
+    watched = queue.event;
+    ran.clear();
+    for (int i = 0; i < 4; i++) {
+      Metal4Encoding encoding(*queue.metal4, chunks[i]);
+      Encode(encoding, "s");
+      // the texture the last frame presented, or one that no present reads yet
+      if (overlaps || i < 2)
+        Write(queue, encoding, &backs[overlaps ? 0 : i], "b");
+      Present(queue, encoding, &backs[overlaps ? 0 : i % 2], "p");
+      if (i == 3)
+        Encode(encoding, "after");
+      queue.Finish(encoding);
+      EXPECT(kinds(chunks[i]) == std::string(overlaps && i ? "443" : "43") + (i == 3 ? "4" : ""));
+    }
+    for (uint64_t i = 0; i < 4; i++)
+      queue.Wait(chunks[i], i + 1);
+    EXPECT((signals == std::vector<uint64_t>{1, 2, 3, 4}));
+    EXPECT(ran.size() == (overlaps ? 4 : 2) + 4 + 4 + std::string("after").size());
+    watched = 0;
+  }
+  {
+    // a present that has no drawable yet holds up neither the event of its own chunk nor the next one's
+    Queue queue;
+    int back = 0;
+    Submissions chunks[2];
+    signals.clear();
+    watched = queue.event;
+    presents_wait = true;
+    for (auto &chunk : chunks) {
+      Metal4Encoding encoding(*queue.metal4, chunk);
+      Encode(encoding, "s");
+      if (&chunk == chunks)
+        Present(queue, encoding, &back, "p");
+      queue.Finish(encoding);
+    }
+    while (Advance())
+      ;
+    EXPECT((signals == std::vector<uint64_t>{1, 2}));
+    presents_wait = false;
+    for (uint64_t i = 0; i < 2; i++)
+      queue.Wait(chunks[i], i + 1);
+    EXPECT(signals.size() == 2);
+    watched = 0;
+  }
+}
+
 static void
 Groups() {
   Queue queue;
@@ -545,6 +615,7 @@ main() {
   for (bool first : {false, true}) {
     metal4_first = first;
     Orders();
+    Frames();
     Failures();
   }
   Threads();

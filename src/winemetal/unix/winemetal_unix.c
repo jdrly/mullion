@@ -7932,12 +7932,16 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandUpdateFence: {
       struct wmtcmd_blit_fence_op *body = (struct wmtcmd_blit_fence_op *)next;
-      [encoder updateFence:(id<MTLFence>)body->fence afterEncoderStages:MTLStageBlit];
+      [encoder updateFence:(id<MTLFence>)body->fence
+          afterEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure];
+      state->overlaps = true;
       break;
     }
     case WMTBlitCommandWaitForFence: {
       struct wmtcmd_blit_fence_op *body = (struct wmtcmd_blit_fence_op *)next;
-      [encoder waitForFence:(id<MTLFence>)body->fence beforeEncoderStages:MTLStageBlit];
+      // the encoder runs dispatches and acceleration structure builds as well (Metal4CommandBuffer)
+      [encoder waitForFence:(id<MTLFence>)body->fence
+          beforeEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure];
       break;
     }
     case WMTBlitCommandFillBuffer: {

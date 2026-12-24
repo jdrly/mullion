@@ -512,7 +512,7 @@ public:
 
   template <typename Encoder>
   void
-  MarshalGSDispatchArguments(Encoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
+  MarshalGSDispatchArguments(Encoder &encoder, WMT::Buffer commands, uint32_t commands_offset) {
     encoder.setRenderPipelineState(gs_draw_arguments_marshal);
     encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
     encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);
@@ -521,7 +521,7 @@ public:
 
   template <typename Encoder>
   void
-  MarshalDrawAutoArguments(Encoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
+  MarshalDrawAutoArguments(Encoder &encoder, WMT::Buffer commands, uint32_t commands_offset) {
     encoder.setRenderPipelineState(draw_auto_arguments_marshal);
     encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
     encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);
@@ -530,7 +530,7 @@ public:
 
   template <typename Encoder>
   void
-  MarshalTSDispatchArguments(Encoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
+  MarshalTSDispatchArguments(Encoder &encoder, WMT::Buffer commands, uint32_t commands_offset) {
     encoder.setRenderPipelineState(ts_draw_arguments_marshal);
     encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
     encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);

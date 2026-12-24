@@ -1,18 +1,24 @@
 // contract: a clear that a render pass doesn't take whole stays an encoder of its own, before every pass that waits for
-// it, whichever of its planes the pass took (ArgumentEncodingContext::checkEncoderRelation). the function is the
-// library's, and only the bridge and what the context's constructor makes are fakes here: the linker drops the rest
+// it, whichever of its planes the pass took (ArgumentEncodingContext::checkEncoderRelation); and an encoder's commands
+// go to Metal in one call: its waits, its bindings, its marshals, what the pass recorded and its updates, in that order
+// (ArgumentEncodingContext::flushCommands). the functions are the library's, and only the bridge and what they and the
+// context's constructor call are fakes here: the linker drops the rest
 #include <windows.h>
 // mullion_diag.hpp's, which only a Windows compiler knows
 BOOL QueryPerformanceFrequency(LARGE_INTEGER *);
 BOOL QueryPerformanceCounter(LARGE_INTEGER *);
 DWORD GetCurrentThreadId();
 #include "../../src/mullion/mullion_context.cpp"
+#include "mullion_heartbeat.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 #define EXPECT(what)                                                                                                   \
   if (!(what))                                                                                                         \
   std::printf("failed: line %d: %s\n", __LINE__, #what), std::exit(1)
+
+static constexpr obj_handle_t kFences = 1000;
 
 void
 NSObject_retain(obj_handle_t) {}
@@ -27,13 +33,313 @@ MTLDevice_newSamplerState(obj_handle_t, struct WMTSamplerInfo *) {
   return 0;
 }
 obj_handle_t
-MTLDevice_newFence(obj_handle_t) {
-  return 0;
+MTLDevice_newFence(obj_handle_t device) {
+  // the context's, whose device is null here: their handles follow their index in its pool
+  static obj_handle_t fences = 0;
+  return device ? 1 : kFences + fences++ % mullion::kParityLane;
 }
 void
 WMTDiagTimeCalls() {}
+obj_handle_t
+NSString_string(const char *, enum WMTStringEncoding) {
+  return 0;
+}
+
+// an encoder and the calls that gave it commands, each command by what the order is about
+struct Encoder {
+  struct Call {
+    unsigned stream;
+    const wmtcmd_base *head;
+    std::string commands;
+  };
+  bool metal4;
+  std::vector<Call> calls;
+  bool ended = false;
+};
+static std::vector<Encoder> encoders;
+static constexpr uint32_t kRecordedVertices = 7;
+
+static std::string
+Commands(unsigned stream, const wmtcmd_base *head) {
+  std::string line;
+  auto fence = [&](const char *name, obj_handle_t fence) { line += name + std::to_string(fence - kFences) + ' '; };
+  for (auto cmd = head; cmd; cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
+    if (stream == WMTMetal4Render)
+      switch (WMTRenderCommandType(cmd->type)) {
+      case WMTRenderCommandNop:
+        break;
+      case WMTRenderCommandWaitForFence:
+        fence("wait", reinterpret_cast<const wmtcmd_render_fence_op *>(cmd)->fence);
+        break;
+      case WMTRenderCommandUpdateFence:
+        fence("update", reinterpret_cast<const wmtcmd_render_fence_op *>(cmd)->fence);
+        break;
+      case WMTRenderCommandSetVertexBuffer:
+        line += "vs" + std::to_string(reinterpret_cast<const wmtcmd_render_setbuffer *>(cmd)->index) + ' ';
+        break;
+      case WMTRenderCommandSetFragmentBuffer:
+        line += "ps" + std::to_string(reinterpret_cast<const wmtcmd_render_setbuffer *>(cmd)->index) + ' ';
+        break;
+      case WMTRenderCommandSetObjectBuffer:
+        line += "os" + std::to_string(reinterpret_cast<const wmtcmd_render_setbuffer *>(cmd)->index) + ' ';
+        break;
+      case WMTRenderCommandSetMeshBuffer:
+        line += "ms" + std::to_string(reinterpret_cast<const wmtcmd_render_setbuffer *>(cmd)->index) + ' ';
+        break;
+      case WMTRenderCommandSetPSO:
+        line += "pso ";
+        break;
+      case WMTRenderCommandMemoryBarrier:
+        line += "barrier ";
+        break;
+      case WMTRenderCommandDraw: {
+        auto draw = reinterpret_cast<const wmtcmd_render_draw *>(cmd);
+        line += draw->vertex_count == kRecordedVertices ? "draw "
+                : draw->instance_count == 1             ? "marshal "
+                                                        : "nothing ";
+        break;
+      }
+      default:
+        line += "? ";
+      }
+    else if (stream == WMTMetal4Compute)
+      switch (WMTComputeCommandType(cmd->type)) {
+      case WMTComputeCommandNop:
+        break;
+      case WMTComputeCommandWaitForFence:
+        fence("wait", reinterpret_cast<const wmtcmd_compute_fence_op *>(cmd)->fence);
+        break;
+      case WMTComputeCommandUpdateFence:
+        fence("update", reinterpret_cast<const wmtcmd_compute_fence_op *>(cmd)->fence);
+        break;
+      case WMTComputeCommandSetBuffer:
+        line += "cs" + std::to_string(reinterpret_cast<const wmtcmd_compute_setbuffer *>(cmd)->index) + ' ';
+        break;
+      case WMTComputeCommandDispatch:
+        line += "dispatch ";
+        break;
+      default:
+        line += "? ";
+      }
+    else
+      switch (WMTBlitCommandType(cmd->type)) {
+      case WMTBlitCommandNop:
+        break;
+      case WMTBlitCommandWaitForFence:
+        fence("wait", reinterpret_cast<const wmtcmd_blit_fence_op *>(cmd)->fence);
+        break;
+      case WMTBlitCommandUpdateFence:
+        fence("update", reinterpret_cast<const wmtcmd_blit_fence_op *>(cmd)->fence);
+        break;
+      case WMTBlitCommandFillBuffer:
+        line += "fill ";
+        break;
+      default:
+        line += "? ";
+      }
+  }
+  return line;
+}
+
+static obj_handle_t
+Open(bool metal4) {
+  encoders.push_back({metal4, {}});
+  return encoders.size();
+}
+static void
+Record(obj_handle_t encoder, bool metal4, unsigned stream, const wmtcmd_base *head) {
+  auto &open = encoders.at(encoder - 1);
+  EXPECT(open.metal4 == metal4 && !open.ended);
+  open.calls.push_back({stream, head, Commands(stream, head)});
+}
+
+obj_handle_t
+MTLDevice_newMTL4CommandQueue(obj_handle_t) {
+  return 1;
+}
+obj_handle_t
+MTLDevice_newSharedEvent(obj_handle_t) {
+  return 1;
+}
+uint64_t
+MTLDevice_queryTimestampFrequency(obj_handle_t) {
+  return 1;
+}
+obj_handle_t
+MTLDevice_newResidencySet(obj_handle_t, uint64_t, obj_handle_t *) {
+  return 1;
+}
+obj_handle_t
+MTLDevice_newBuffer(obj_handle_t, struct WMTBufferInfo *info) {
+  info->gpu_address = 0;
+  return 1;
+}
+void
+MTLCommandQueue_addResidencySet(obj_handle_t, obj_handle_t) {}
+void
+MTLResidencySet_addAllocations(obj_handle_t, const obj_handle_t *, uint64_t) {}
+void
+MTLResidencySet_removeAllocations(obj_handle_t, const obj_handle_t *, uint64_t) {}
+void
+MTLResidencySet_commit(obj_handle_t) {}
+void
+MTLResidencySet_requestResidency(obj_handle_t) {}
+void
+MTL4CommandQueue_event(obj_handle_t, obj_handle_t, uint64_t, bool) {}
+// no Metal 3 command buffer, so a present ends with the encoder that passes its fences on
+obj_handle_t
+MTLCommandQueue_commandBuffer(obj_handle_t) {
+  return 0;
+}
+void
+MTLCommandBuffer_encodeSignalEvent(obj_handle_t, obj_handle_t, uint64_t) {}
+obj_handle_t
+MTL4CommandBuffer_new(
+    obj_handle_t, obj_handle_t, obj_handle_t, uint64_t, obj_handle_t, struct WMTMetal4BindingCounts
+) {
+  return 1;
+}
+void
+MTL4CommandBuffer_commit(obj_handle_t) {}
+obj_handle_t
+MTL4CommandBuffer_encoder(
+    obj_handle_t, enum WMTMetal4Stream, const struct WMTRenderPassInfo *, struct WMTSampleBufferAttachmentInfo *
+) {
+  return Open(true);
+}
+void
+MTL4CommandEncoder_encodeCommands(obj_handle_t encoder, enum WMTMetal4Stream stream, const struct wmtcmd_base *head) {
+  Record(encoder, true, stream, head);
+}
+void
+MTL4CommandEncoder_endEncoding(obj_handle_t encoder, bool) {
+  encoders.at(encoder - 1).ended = true;
+}
+obj_handle_t
+MTLCommandBuffer_renderCommandEncoder(obj_handle_t, struct WMTRenderPassInfo *) {
+  return Open(false);
+}
+obj_handle_t
+MTLCommandBuffer_computeCommandEncoder(obj_handle_t, bool) {
+  return Open(false);
+}
+obj_handle_t
+MTLCommandBuffer_blitCommandEncoder(obj_handle_t) {
+  return Open(false);
+}
+void
+MTLRenderCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *head) {
+  Record(encoder, false, WMTMetal4Render, head);
+}
+void
+MTLComputeCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *head) {
+  Record(encoder, false, WMTMetal4Compute, head);
+}
+void
+MTLBlitCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *head) {
+  Record(encoder, false, WMTMetal4Blit, head);
+}
+void
+MTLCommandEncoder_endEncoding(obj_handle_t encoder) {
+  encoders.at(encoder - 1).ended = true;
+}
+void
+MTLCommandEncoder_setLabel(obj_handle_t, obj_handle_t) {}
+
+// what flushCommands names and no encoder here calls
+obj_handle_t
+NSObject_description(obj_handle_t) {
+  std::abort();
+}
+uint64_t
+NSString_lengthOfBytesUsingEncoding(obj_handle_t, enum WMTStringEncoding) {
+  std::abort();
+}
+uint32_t
+NSString_getCString(obj_handle_t, char *, uint64_t, enum WMTStringEncoding) {
+  std::abort();
+}
+obj_handle_t
+MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(obj_handle_t, struct WMTSampleBufferAttachmentInfo *, uint64_t) {
+  std::abort();
+}
+obj_handle_t
+MTLCommandBuffer_sampledCommandEncoder(
+    obj_handle_t, enum WMTSampledEncoder, const struct WMTSampleBufferAttachmentInfo *, const struct WMTRenderPassInfo *
+) {
+  std::abort();
+}
+void
+MTLCommandBuffer_commit(obj_handle_t) {
+  std::abort();
+}
+void
+MTLCommandBuffer_presentDrawable(obj_handle_t, obj_handle_t) {
+  std::abort();
+}
+void
+MTLCommandBuffer_presentDrawableAfterMinimumDuration(obj_handle_t, obj_handle_t, double) {
+  std::abort();
+}
+uint64_t
+MTLTexture_width(obj_handle_t) {
+  std::abort();
+}
+uint64_t
+MTLTexture_height(obj_handle_t) {
+  std::abort();
+}
+void
+MTLCommandBuffer_encodeWaitForEvent(obj_handle_t, obj_handle_t, uint64_t) {
+  std::abort();
+}
+void
+MTLCommandBuffer_pushDebugGroup(obj_handle_t, obj_handle_t) {
+  std::abort();
+}
+void
+MTLCommandBuffer_popDebugGroup(obj_handle_t) {
+  std::abort();
+}
+void
+MTLCommandBuffer_encodeSpatialScale(obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t) {
+  std::abort();
+}
+void
+MTLCommandBuffer_encodeTemporalScale(
+    obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t,
+    obj_handle_t, const struct WMTFXTemporalScalerProps *
+) {
+  std::abort();
+}
 
 namespace mullion {
+
+void
+heartbeat::Submitted() {}
+Logger::Logger(const std::string &) : m_minLevel(LogLevel::None) {}
+Logger::~Logger() {}
+Logger Logger::s_instance({});
+void
+Logger::err(const std::string &) {}
+void
+Logger::warn(const std::string &) {}
+void
+Logger::info(const std::string &) {}
+void
+Logger::trace(const std::string &) {}
+template <typename CommandBuffer, typename Encoder>
+WMT::MetalDrawable
+Presenter::encodeCommands(
+    CommandBuffer, WMT::Texture, const PresentState &, std::type_identity_t<std::function<void(Encoder)>> &&,
+    std::type_identity_t<std::function<void(Encoder)>> &&, uint64_t, unsigned *
+) {
+  std::abort();
+}
+template WMT::MetalDrawable Presenter::encodeCommands(
+    WMT::CommandBuffer, WMT::Texture, const PresentState &, std::function<void(WMT::RenderCommandEncoder)> &&,
+    std::function<void(WMT::RenderCommandEncoder)> &&, uint64_t, unsigned *
+);
 
 std::string
 env::getEnvVar(const char *) {
@@ -49,7 +355,21 @@ Counter::decRef() {}
 void
 Sampler::decRef() {}
 void
+Texture::incRef() {}
+void
 Texture::decRef() {}
+void
+SpatialScaler::decRef() {}
+void
+TemporalScaler::decRef() {}
+void
+CommandQueue::Retain(uint64_t, Allocation *) {
+  std::abort();
+}
+TextureView &
+Texture::view(TextureViewKey, TextureAllocation *) {
+  std::abort();
+}
 
 InternalCommandLibrary::InternalCommandLibrary(WMT::Device) {}
 WMT::Reference<WMT::ComputePipelineState>
@@ -125,6 +445,25 @@ template <auto Function> struct Reach {
   }
 };
 template struct Reach<&ArgumentEncodingContext::checkEncoderRelation>;
+
+// and so are the open encoder and the queue's argument buffers
+EncoderData *&Current(ArgumentEncodingContext &ctx);
+template <auto Member> struct ReachCurrent {
+  friend EncoderData *&
+  Current(ArgumentEncodingContext &ctx) {
+    return ctx.*Member;
+  }
+};
+template struct ReachCurrent<&ArgumentEncodingContext::encoder_current>;
+using ArgumentBuffers = RingBumpState<StagingBufferBlockAllocator, kCommandChunkGPUHeapSize>;
+ArgumentBuffers &Arguments(CommandQueue &queue);
+template <auto Member> struct ReachArguments {
+  friend ArgumentBuffers &
+  Arguments(CommandQueue &queue) {
+    return queue.*Member;
+  }
+};
+template struct ReachArguments<&CommandQueue::argbuf_allocator>;
 
 } // namespace mullion
 
@@ -242,8 +581,198 @@ struct Frame {
   }
 };
 
+// a chunk whose passes come to one encoder
+struct Chunk {
+  InternalCommandLibrary library{{}};
+  CommandQueue &queue = reinterpret_cast<CommandQueue &>(queue_storage);
+  ArgumentEncodingContext ctx{queue, {}, {}, library};
+  std::unique_ptr<Metal4Queue> metal4 = Metal4Queue::Create({1}, DeviceResidency::Create({1}));
+
+  Chunk() {
+    ctx.$$setEncodingContext(1, 0);
+  }
+
+  template <typename Data>
+  Data *
+  Begin(EncoderType type) {
+    auto data = ctx.allocate<Data>();
+    data->type = type;
+    data->id = ctx.nextEncoderId();
+    data->fence_update = {data->id};
+    Current(ctx) = data;
+    return data;
+  }
+
+  RenderEncoderData *
+  Render() {
+    auto pass = ctx.startRenderPass(0, 0, 0, 64);
+    pass->default_raster_sample_count = 1;
+    pass->render_target_array_length = 0;
+    pass->render_target_width = pass->render_target_height = 64;
+    return pass;
+  }
+
+  void
+  Draw() {
+    auto &draw = ctx.encodeRenderCommand<wmtcmd_render_draw>();
+    draw.type = WMTRenderCommandDraw;
+    draw.vertex_count = kRecordedVertices;
+  }
+
+  // what it waits for, which the tracker adds the encoders of the last generation to
+  FenceSet
+  End() {
+    auto data = Current(ctx);
+    ctx.endPass();
+    auto waits = data->fence_wait;
+    if (data->type == EncoderType::Render)
+      waits.merge(static_cast<RenderEncoderData *>(data)->fence_wait_vertex);
+    EXPECT(!waits.empty());
+    return waits;
+  }
+
+  // the commands of the one encoder it takes, on either queue
+  std::string
+  Flush(bool on_metal4) {
+    encoders.clear();
+    Submissions submissions;
+    if (on_metal4) {
+      Metal4Encoding encoding(*metal4, submissions);
+      ctx.flushCommands(encoding, 1, 1);
+    } else {
+      WMT::CommandBuffer cmdbuf{1};
+      ctx.flushCommands(cmdbuf, 1, 1);
+    }
+    EXPECT(encoders.size() == 1 && encoders[0].ended && encoders[0].calls.size() == 1);
+    auto &call = encoders[0].calls[0];
+    // the links are in the chunk's memory, which is there until the next chunk is encoded
+    EXPECT(Commands(call.stream, call.head) == call.commands);
+    ctx.$$setEncodingContext(1, 0);
+    return call.commands;
+  }
+};
+
+static void
+Expect(int line, const std::string &commands, const std::string &expected) {
+  if (commands != expected)
+    std::printf("failed: line %d: got:      %s\n             expected: %s\n", line, commands.c_str(), expected.c_str()),
+        std::exit(1);
+}
+
+static std::string
+Fence(const char *name, EncoderId id) {
+  return name + std::to_string(id % kParityLane) + ' ';
+}
+
+static std::string
+Waits(FenceSet fences) {
+  std::string waits;
+  fences.forEach([&](auto id) { waits += Fence("wait", id); });
+  return waits;
+}
+
+static std::string
+Slot(const char *stage, unsigned index) {
+  return stage + std::to_string(index) + ' ';
+}
+
+static void
+Streams(bool metal4) {
+  constexpr unsigned vertices = SM50_BINDING_INDEX_VERTEX_BUFFER, constants = SM50_BINDING_INDEX_CONSTANT_BUFFER,
+                     table = SM50_BINDING_INDEX_ARGUMENT_TABLE, arguments = SM50_BINDING_INDEX_DRAW_ARGUMENTS,
+                     constants2 = SM50_BINDING_INDEX_CONSTANT_BUFFER2, table2 = SM50_BINDING_INDEX_ARGUMENT_TABLE2;
+  const auto bindings = Slot("vs", vertices) + Slot("vs", constants) + Slot("vs", table) + Slot("ps", constants) +
+                        Slot("ps", table);
+  Chunk chunk;
+  {
+    auto pass = chunk.Render();
+    auto vertex = pass->encoder_id_vertex, fragment = pass->id;
+    chunk.Draw();
+    chunk.Draw();
+    auto waits = chunk.End();
+    Expect(
+        __LINE__, chunk.Flush(metal4),
+        Waits(waits) + bindings + "draw draw " + Fence("update", vertex) + Fence("update", fragment)
+    );
+  }
+  {
+    // the marshals write what the draws read, and draw auto's what the others read
+    auto pass = chunk.Render();
+    auto vertex = pass->encoder_id_vertex, fragment = pass->id;
+    pass->use_geometry = pass->use_tessellation = true;
+    chunk.Draw();
+    pass->draw_auto_marshal_tasks.push_back({});
+    pass->gs_arg_marshal_tasks.push_back({});
+    pass->ts_arg_marshal_tasks.push_back({});
+    auto waits = chunk.End();
+    const auto marshal = "pso " + Slot("vs", kCustomBufferArgumentIndex0) + "marshal " +
+                         Slot("vs", kCustomBufferArgumentIndex0);
+    Expect(
+        __LINE__, chunk.Flush(metal4),
+        Waits(waits) + bindings + Slot("os", vertices) + Slot("os", arguments) + Slot("os", constants2) +
+            Slot("os", table2) + Slot("ms", constants2) + Slot("ms", table2) + Slot("os", constants) +
+            Slot("os", table) + Slot("ms", constants) + Slot("ms", table) + marshal + "barrier " + marshal + marshal +
+            "barrier draw " + Fence("update", vertex) + Fence("update", fragment)
+    );
+  }
+  {
+    // a pass that takes the one before it keeps that one's draws, though it recorded none
+    auto former = chunk.Render();
+    auto former_vertex = former->encoder_id_vertex, former_fragment = former->id;
+    chunk.Draw();
+    chunk.Draw();
+    auto waits = chunk.End();
+    auto latter = chunk.Render();
+    auto vertex = latter->encoder_id_vertex, fragment = latter->id;
+    waits.merge(chunk.End()).subtract(former->fence_update).subtract(former->fence_update_vertex);
+    Expect(
+        __LINE__, chunk.Flush(metal4),
+        Waits(waits) + bindings + "draw draw " + Fence("update", former_vertex) + Fence("update", former_fragment) +
+            Fence("update", vertex) + Fence("update", fragment)
+    );
+  }
+  {
+    auto id = chunk.ctx.startComputePass(64)->id;
+    chunk.ctx.encodeComputeCommand<wmtcmd_compute_dispatch>().type = WMTComputeCommandDispatch;
+    auto waits = chunk.End();
+    Expect(
+        __LINE__, chunk.Flush(metal4),
+        Waits(waits) + Slot("cs", constants) + Slot("cs", table) + "dispatch " + Fence("update", id)
+    );
+  }
+  {
+    auto id = chunk.ctx.startBlitPass()->id;
+    chunk.ctx.encodeBlitCommand<wmtcmd_blit_fillbuffer>().type = WMTBlitCommandFillBuffer;
+    auto waits = chunk.End();
+    Expect(__LINE__, chunk.Flush(metal4), Waits(waits) + "fill " + Fence("update", id));
+  }
+  {
+    auto clear = chunk.Begin<ClearEncoderData>(EncoderType::Clear);
+    auto id = clear->id;
+    clear->color = {};
+    clear->clear_dsv = clear->array_length = clear->width = clear->height = 0;
+    auto waits = chunk.End();
+    Expect(__LINE__, chunk.Flush(metal4), Waits(waits) + Fence("update", id));
+  }
+  {
+    auto id = chunk.Begin<ResolveEncoderData>(EncoderType::Resolve)->id;
+    auto waits = chunk.End();
+    Expect(__LINE__, chunk.Flush(metal4), Waits(waits) + Fence("update", id));
+  }
+  if (metal4) {
+    auto id = chunk.Begin<PresentData>(EncoderType::Present)->id;
+    auto waits = chunk.End();
+    Expect(__LINE__, chunk.Flush(metal4), Waits(waits) + Fence("update", id));
+  }
+}
+
 int
 main() {
+  auto &queue = reinterpret_cast<CommandQueue &>(queue_storage);
+  auto arguments = new (&Arguments(queue)) ArgumentBuffers({{1}, WMTResourceStorageModeShared, true, nullptr});
+  for (bool metal4 : {true, false})
+    Streams(metal4);
+  std::destroy_at(arguments);
   for (unsigned plane : {kDepth, kStencil}) {
     {
       // a pass that writes one plane takes that plane's clear and leaves the other's before it. what reads the planes
