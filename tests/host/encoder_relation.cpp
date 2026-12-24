@@ -71,23 +71,25 @@ TileBarrierContext::TileBarrierContext(WMT::Device device, InternalCommandLibrar
     device_(device) {}
 
 BufferAllocation::BufferAllocation(
-    WMT::Device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, uint32_t, std::shared_ptr<void> memory
+    WMT::Reference<WMT::Buffer> &&, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags
 ) :
-    memory_(std::move(memory)),
     info_(info),
-    flags_(flags) {
-  mappedMemory_ = memory_.get();
-  suballocation_size_ = info_.length;
-}
+    flags_(flags),
+    mappedMemory_(info_.memory.get_accessible_or_null()),
+    suballocation_size_(info_.length) {}
 void
 BufferAllocation::free() {
   delete this;
 }
 Rc<BufferAllocation>
-Buffer::allocate(Flags<BufferAllocationFlag> flags, uint32_t names, std::shared_ptr<void>) {
+Buffer::allocate(Flags<BufferAllocationFlag> flags, uint32_t, std::shared_ptr<void>) {
+  std::shared_ptr<void> memory(std::malloc(length_), std::free);
   WMTBufferInfo info{};
   info.length = length_;
-  return new BufferAllocation({}, info, flags, names, std::shared_ptr<void>(std::malloc(length_), std::free));
+  info.memory.set(memory.get());
+  Rc<BufferAllocation> allocation = new BufferAllocation({}, info, flags);
+  allocation->memory_ = std::move(memory);
+  return allocation;
 }
 Rc<BufferAllocation>
 Buffer::rename(Rc<BufferAllocation> &&allocation) {
