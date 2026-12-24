@@ -82,6 +82,14 @@ template <typename Task> task_scheduler<Task>::task_scheduler() {
 }
 
 template <typename Task> task_scheduler<Task>::~task_scheduler() {
+  // the workers have ended with the process (CommandQueue::Shutdown), one perhaps with a lock held
+  if (this_thread::isInModuleDetachment()) {
+    for (auto &worker : workers_) {
+      if (worker.joinable())
+        worker.detach();
+    }
+    return;
+  }
   {
     std::lock_guard<mullion::mutex> lock(worker_mutex_);
     destroyed.store(true);
@@ -116,6 +124,9 @@ task_scheduler<Task>::worker_func() {
           return task_queue_.size() || task_continuation_queue_.size() || destroyed.load();
         });
       }
+      // nothing waits for the tasks still queued when the scheduler goes
+      if (destroyed.load())
+        break;
 
       if (!task_continuation_queue_.empty()) {
         task = task_continuation_queue_.front();

@@ -198,7 +198,8 @@ public:
   ~MTLD3D11SwapChain() {
     if (!fullscreen_desc_.Windowed)
       static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
-    device_context_->WaitUntilGPUIdle();
+    if (!this_thread::isInModuleDetachment())
+      device_context_->WaitUntilGPUIdle();
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
     if (present_semaphore_) {
