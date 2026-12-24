@@ -2822,10 +2822,12 @@ public:
         Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, hLantecyWaitable, after,
               id, number, state, previous = Com(previous), copies, scaler = Rc(scaler),
               upscaled = WMT::Reference<WMT::Texture>(upscaled), occluded] {
-          Commit(
-              presenter, backbuffer.ptr(), view, state, hLantecyWaitable, after, id, number, previous.ptr(), copies,
-              scaler.ptr(), upscaled, occluded
-          );
+          // the application was told the frame is queued, so one with no command buffer gives its count back here
+          if (FAILED(Commit(
+                  presenter, backbuffer.ptr(), view, state, hLantecyWaitable, after, id, number, previous.ptr(), copies,
+                  scaler.ptr(), upscaled, occluded
+              )))
+            ReleaseSemaphore(hLantecyWaitable, 1, nullptr);
         }))
       return S_OK;
     return Commit(

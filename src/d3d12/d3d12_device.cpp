@@ -263,6 +263,7 @@ static std::vector<std::pair<LUID, MTLD3D12DeviceImpl *>> device_singletons;
 class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DDestructionNotifier, ID3D12DeviceConfiguration1>> {
   bool experimental_shader_models_ = ExperimentalShaderModelsEnabled();
   uint32_t simd_width_ = 0, total_lanes_ = 0;
+  uint64_t gpu_model_ = 0;
   WMT::Reference<WMT::Buffer> atomic_locks_;
   uint64_t atomic_locks_address_ = 0;
   uint32_t *atomic_locks_given_up_ = nullptr;
@@ -275,9 +276,12 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   Com<IMTLDXGIAdapter> adapter_;
   D3D11On12Source on12_source_{this};
 
-  // a GPU of memory of its own (no UMA, custom heaps of pool L1) where MULLION_D3D12_UMA=0 (read once), for A/B runs of
-  // an application that manages its memory by the architecture (Unreal Engine's upload and dynamic buffers)
-  bool advertise_numa_ = env::getEnvVar("MULLION_D3D12_UMA") == "0";
+  // a GPU of memory of its own (no UMA, custom heaps of pool L1) with d3d12.reportUMA = False or MULLION_D3D12_UMA=0,
+  // for an application that manages its memory by the architecture (Unreal Engine's upload and dynamic buffers)
+  const bool advertise_numa_ = [] {
+    auto set = env::getEnvVar("MULLION_D3D12_UMA");
+    return set.empty() ? !Config::getInstance().getOption<bool>("d3d12.reportUMA", true) : set == "0";
+  }();
   // MULLION_D3D12_TBR=0 (read once): no tile-based renderer, for A/B runs as above
   const bool tile_based_ = env::getEnvVar("MULLION_D3D12_TBR") != "0";
 
@@ -465,6 +469,13 @@ public:
       ERR("Failed to create the query pipelines: ", err.description().getUTF8String());
       return E_FAIL;
     }
+    {
+      auto name = GetMTLDevice().name().getUTF8String();
+      Sha1HashState hash;
+      hash.update(name.data(), name.size());
+      auto digest = hash.final();
+      memcpy(&gpu_model_, &digest, sizeof(gpu_model_));
+    }
     // a compute pipeline's thread execution width is the SIMD-group width
     simd_width_ = occlusion_sum.threadExecutionWidth();
     // each GPU core runs four SIMD groups at once; Metal reports neither, so it is an estimate, as on other drivers
@@ -574,6 +585,11 @@ public:
   }
 
   uint64_t
+  GetGPUModel() override {
+    return gpu_model_;
+  }
+
+  uint64_t
   GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads, bool kept) {
     // MULLION_D3D12_THREADS_AT_ONCE gives the threads, for a test or to tell what a part's size does
     static const uint64_t given = strtoull(env::getEnvVar("MULLION_D3D12_THREADS_AT_ONCE").c_str(), nullptr, 10);
@@ -626,7 +642,7 @@ public:
       // a converter version finds none of the pipelines another one archived, and every shard is read and held at
       // start: the shards of the others go before any is read, as the shader store's do (CacheWriter_alloc_init)
       auto pipelines = str::format(ShaderCacheDirectory(), "pipelines_", uint32_t(metal_version_), "_");
-      archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "_");
+      archive_path_ = str::format(pipelines, "v", ShaderCacheVersion(), "_");
       WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str());
       // shards are read in order up to the first one Metal cannot read (none yet, or a damaged one), where this
       // launch's shards start
@@ -1213,10 +1229,14 @@ public:
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS5 *>(pFeatureData);
       out->SRVOnlyTiledResourceTier3 = FALSE;
       out->RenderPassesTier = D3D12_RENDER_PASS_TIER_0;
-      // MULLION_D3D12_RAYTRACING=0: none, for an application whose ray tracing is its own choice (DXR spec,
-      // "Ray tracing is a feature an application checks for"); its pipelines link every shader and compile longest.
-      // the device then reaches 12_1: 12_2 has ray tracing tier 1.1, so an application that asks for 12_2 is refused
-      static const bool rays = env::getEnvVar("MULLION_D3D12_RAYTRACING") != "0";
+      // d3d12.raytracing = False or MULLION_D3D12_RAYTRACING=0: none, for an application whose ray tracing is its own
+      // choice (DXR spec, "Ray tracing is a feature an application checks for"); its pipelines link every shader and
+      // compile longest. the device then reaches 12_1: 12_2 has ray tracing tier 1.1, so an application that asks for
+      // 12_2 is refused
+      static const bool rays = [] {
+        auto set = env::getEnvVar("MULLION_D3D12_RAYTRACING");
+        return set.empty() ? Config::getInstance().getOption<bool>("d3d12.raytracing", true) : set != "0";
+      }();
       out->RaytracingTier = rays ? D3D12_RAYTRACING_TIER_1_1 : D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
       return S_OK;
     }

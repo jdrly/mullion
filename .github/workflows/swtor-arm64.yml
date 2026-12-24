@@ -1,0 +1,425 @@
+# SWTOR on arm64: the CI of my swtor-arm64 branch, for the arm64 engine (Mach9 $MACH9_VERSION).
+# docs/swtor-arm64/README.md says what the archive holds. This is gw2.yml with Direct3D 12 on, and uses its scripts and
+# its pins; docs/gw2/adr/0001 says why it is shaped this way. gw2.yml runs for gw2-on-mac alone.
+#
+# lint, on Linux: actionlint with shellcheck, the scripts' syntax and self-tests, SWTOR's built-in profile
+#   (tests/host/app_profiles.cpp), and no bare [[ ]] or (( )) in the macOS job, whose bash is 3.2. It also says whether
+#   anything but documents changed: a change to *.md and docs/ alone builds nothing.
+# build, on one Mac: the ARM64X tree (build-arm64ec.txt, with the arm64 winemetal.so) with Direct3D 12, and the i386
+#   tree of the same commit without it, linked against the engine's own Wine files, NVAPI and NGX off.
+#   Fails on a MULLION_* switch upstream doesn't have (docs/gw2/adr/0002).
+#   Artifact mullion-swtor-arm64-<commit>, kept 7 days.
+# publish, for a push to swtor-arm64 only: mullion-swtor-arm64-<commit>.tar.xz and its .sha256 on the
+#   pre-release swtor-arm64-builds, the one release this workflow makes, never marked latest, which keeps the 30
+#   newest builds. The only job with contents: write.
+#
+# A push builds on xcode-27 with Xcode $XCODE_VERSION. A pull request builds on macos-26 with that image's newest
+# Xcode, because my fork's xcode-27 jobs often get no runner. VERSION names the Xcode that built it.
+#
+# A pull request compiles through the newest ccache saved for its toolchain, and saves one when there is none, which
+# only that pull request can read. A push compiles through an empty one and saves it, so what is published was
+# compiled in its own run.
+name: SWTOR ARM64
+
+on:
+  pull_request:
+    branches: [swtor-arm64]
+  push:
+    branches: [swtor-arm64]
+
+permissions:
+  contents: read
+
+# A pull request's newer run ends its older one. Each push has a group of its own: in a shared group
+# GitHub keeps one run waiting and cancels it when the next arrives, whatever cancel-in-progress says,
+# and that push would never be published.
+concurrency:
+  group: swtor-arm64-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # the pull request's own commit, not GitHub's merge commit, so VERSION and the archive name it
+  COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+  XCODE_VERSION: "27.2"
+  # meson.build's -mmacosx-version-min for the native side, which LLVM is linked into
+  MACOSX_DEPLOYMENT_TARGET: "15.0"
+  MESON_VERSION: 1.12.1
+  NINJA_VERSION: 1.13.0
+  LLVM_VERSION: 15.0.7
+  LLVM_SHA256: 8b5fcb24b4128cf04df1b0b9410ce8b1a729cb3c544e6da885d234280dedeac6
+  # raise it when toolchain.zsh builds LLVM differently, so the cache doesn't keep the old build
+  LLVM_BUILD: 1
+  # the engine and its llvm-mingw, the same pins as gw2.yml
+  MACH9_VERSION: v0.8.1
+  MACH9_SHA256: 7f54d2cf4fe665c07b5ed93a7cbeb1057517bff7c07b75627af0eda7bb4140a9
+  LLVM_MINGW_VERSION: "20261117"
+  LLVM_MINGW_SHA256: 98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
+  # only its winebuild runs, to mark the DLLs as Wine builtins: nothing of the engine runs here
+  WINE_VERSION: wine-11.2
+  WINE_SHA256: 834ec0d4f1dff94de187f29891dc9938306ea2602d0fff603b407225c916d881
+  CCACHE_VERSION: 4.14.3
+  CCACHE_SHA256: 764dd2a8100ff83e6bbd7b9a1e2016cc401be34bee8a70ea99698186622c34d5
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          fetch-depth: 0
+          persist-credentials: false
+      # any doubt about what changed (a new branch, a forced push, an empty commit) builds
+      - name: What changed
+        id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          code=true
+          if base=$(git merge-base "$BASE" HEAD 2>/dev/null) &&
+            git diff --name-only --no-renames "$base" HEAD >"$RUNNER_TEMP/changed" &&
+            [[ -s $RUNNER_TEMP/changed ]]; then
+            grep -qvE '\.md$|^docs/' "$RUNNER_TEMP/changed" || code=false
+          fi
+          echo "code=$code" >>"$GITHUB_OUTPUT"
+          [[ $code == true ]] || echo "Only documents changed: nothing to build." | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: actionlint and shellcheck
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          # actionlint skips the run steps' scripts without a word when there is no shellcheck
+          shellcheck --version
+          f="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$f" "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/$f"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$f" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
+          shellcheck .github/*.sh
+      # The runner's /bin/bash is 3.2, whose -e doesn't stop on a false [[ ]] or (( )). A line of the
+      # build job that starts with one has to go on with ||, or its check never fails the step.
+      - name: No bare [[ ]] or (( )) in the macOS job
+        run: |
+          awk '/^  build:$/ { on = 1; seen = 1; next } /^  [a-z0-9_-]+:$/ { on = 0 }
+            on && /^[[:space:]]*(run:[[:space:]]*)?(\[\[|\(\()/ && !/(\]\]|\)\))[[:space:]]*\|\|/ {
+              printf "::error file=%s,line=%d::bash 3.2 ignores this check failing: end it in || { echo ...; exit 1; }\n", FILENAME, FNR
+              bad = 1
+            }
+            END { if (!seen) { print "::error::no build job in " FILENAME; bad = 1 } exit bad }' .github/workflows/swtor-arm64.yml
+      - name: Script syntax
+        run: |
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          git ls-files -z '*.zsh' | xargs -0 -n1 zsh -n
+          git ls-files -z '*.py' | xargs -0 python3 -I -m py_compile
+      - name: Script self-tests
+        run: |
+          python3 -I tools/codegen_id.py --self-test
+          python3 -I .github/gw2/switches.py --self-test
+      # as tests/host/meson.build builds it, whose suite needs a Mac
+      - name: SWTOR's profile reaches SWTOR alone
+        run: |
+          g++ -std=c++20 -Wall -D__cdecl= -Iinclude/native/windows -Isrc/util \
+            tests/host/app_profiles.cpp src/util/config/config.cpp -o "$RUNNER_TEMP/app_profiles"
+          "$RUNNER_TEMP/app_profiles"
+          python3 -I tests/host/config_keys.py .
+
+  build:
+    name: Build SWTOR ARM64
+    needs: lint
+    if: needs.lint.outputs.code == 'true'
+    runs-on: ${{ github.event_name == 'push' && 'xcode-27' || 'macos-26' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          # the history and upstream's tags, for git describe (VERSION, and the version meson builds in)
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - name: Select Xcode
+        run: |
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
+          else
+            .github/select-xcode.sh
+          fi
+          # some runners have Xcode without its Metal toolchain, where xcrun may still find a metal that doesn't run
+          xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+          xcrun -sdk macosx metal --version
+      - name: Install meson
+        run: pip3 install --quiet --break-system-packages "meson==$MESON_VERSION" "ninja==$NINJA_VERSION"
+
+      # what the build links against: the engine's winemac.so and ntdll.so, and both trees' import
+      # libraries, which only the -dev archive has
+      - name: Restore Mach9
+        id: mach9
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: gw2-mach9-${{ env.MACH9_VERSION }}-dev
+          path: toolchains/mach9
+      - name: Download Mach9
+        if: steps.mach9.outputs.cache-hit != 'true'
+        run: |
+          w=wine/wine.app/Contents/SharedSupport/wine/lib/wine
+          .github/gw2/toolchain.zsh fetch \
+            "https://github.com/athei/mach9/releases/download/$MACH9_VERSION/wine-$MACH9_VERSION-macos-arm64-dev.tar.xz" \
+            "$MACH9_SHA256" toolchains/mach9 --strip-components 5 \
+            $w/aarch64-unix/winemac.so $w/aarch64-unix/ntdll.so \
+            $w/aarch64-windows/libwinecrt0.a $w/aarch64-windows/libntdll.a $w/aarch64-windows/libdbghelp.a \
+            $w/i386-windows/libwinecrt0.a $w/i386-windows/libntdll.a $w/i386-windows/libdbghelp.a
+      - name: Save Mach9
+        if: steps.mach9.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: gw2-mach9-${{ env.MACH9_VERSION }}-dev
+          path: toolchains/mach9
+
+      - name: Restore winebuild
+        id: wine
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: gw2-winebuild-${{ env.WINE_VERSION }}
+          path: toolchains/wine
+      - name: Download winebuild
+        if: steps.wine.outputs.cache-hit != 'true'
+        run: |
+          .github/gw2/toolchain.zsh fetch "https://github.com/3Shain/wine/releases/download/$WINE_VERSION/$WINE_VERSION.tar.gz" \
+            "$WINE_SHA256" toolchains/wine --strip-components 2 "./$WINE_VERSION/bin/winebuild"
+      - name: Save winebuild
+        if: steps.wine.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: gw2-winebuild-${{ env.WINE_VERSION }}
+          path: toolchains/wine
+
+      - name: Restore llvm-mingw
+        id: mingw
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: gw2-llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
+          path: toolchains/llvm-mingw
+      - name: Download llvm-mingw
+        if: steps.mingw.outputs.cache-hit != 'true'
+        run: |
+          .github/gw2/toolchain.zsh fetch \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/llvm-mingw-$LLVM_MINGW_VERSION-ucrt-macos-universal.tar.xz" \
+            "$LLVM_MINGW_SHA256" toolchains/llvm-mingw --strip-components 1
+      - name: Save llvm-mingw
+        if: steps.mingw.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: gw2-llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
+          path: toolchains/llvm-mingw
+
+      # a pull request's cache serves only that pull request, so the first push to swtor-arm64 after a
+      # toolchain change builds LLVM once more
+      - name: Restore LLVM
+        id: llvm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: gw2-llvm-${{ env.LLVM_VERSION }}-arm64-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ env.LLVM_BUILD }}
+          path: toolchains/llvm
+      - name: Build LLVM
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: .github/gw2/toolchain.zsh llvm toolchains/llvm
+      - name: Save LLVM
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: gw2-llvm-${{ env.LLVM_VERSION }}-arm64-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ env.LLVM_BUILD }}
+          path: toolchains/llvm
+
+      - name: Fetch ccache
+        run: .github/gw2/toolchain.zsh fetch "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/ccache-$CCACHE_VERSION-darwin.tar.gz" "$CCACHE_SHA256" toolchains/ccache --strip-components 1 "ccache-$CCACHE_VERSION-darwin/ccache"
+      - name: Compiler cache settings
+        id: ccache
+        run: PATH="$PATH:$PWD/toolchains/llvm-mingw/bin" .github/gw2/ccache.zsh setup build-arm64ec.txt build-win32.txt
+      - name: Restore the compiler cache
+        id: restore-ccache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.ccache.outputs.key }}
+          restore-keys: ${{ steps.ccache.outputs.prefix }}
+          path: ${{ runner.temp }}/ccache
+
+      - name: Build
+        run: |
+          # appended: llvm-mingw's unprefixed clang mustn't replace Apple's, which builds the native side
+          export PATH="$CCACHE_LINKS:$PATH:$PWD/toolchains/llvm-mingw/bin"
+          # meson takes <wine_install_path>/bin/winebuild
+          mkdir -p toolchains/mach9/bin
+          ln -sf "$PWD/toolchains/wine/bin/winebuild" toolchains/mach9/bin/winebuild
+          stats=${CCACHE_STATSLOG%.log}
+          tree() {
+            # relative: meson refuses an absolute include path inside the source tree. The i386 tree links
+            # no LLVM but takes its codegen id from it
+            meson setup "build-$1" --cross-file "$2" --buildtype release --strip --prefix "$PWD/install" \
+              -Denable_d3d12="$3" -Denable_nvapi=false -Denable_nvngx=false \
+              -Dwine_install_path=toolchains/mach9 -Dnative_llvm_path=toolchains/llvm
+            CCACHE_STATSLOG="$stats-$1.log" meson compile -C "build-$1"
+            meson install -C "build-$1" --no-rebuild --quiet
+          }
+          # clang refuses -marm64x with -E, so ccache can't preprocess that tree: depend mode takes the
+          # headers from the compile's own -MD file
+          export CCACHE_DEPEND=1
+          tree arm64 build-arm64ec.txt true
+          unset CCACHE_DEPEND
+          # Direct3D 12 needs 64-bit descriptor handles: src/meson.build leaves it out of an x86 tree whatever is asked
+          tree i386 build-win32.txt false
+      - name: Compiler cache statistics
+        run: |
+          { echo '```'; .github/gw2/ccache.zsh stats; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Save the compiler cache
+        if: github.event_name == 'push' || !steps.restore-ccache.outputs.cache-matched-key
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.ccache.outputs.key }}
+          path: ${{ runner.temp }}/ccache
+
+      - name: Stage
+        run: |
+          rm -f install/*/*.dll.a
+          mkdir dist
+          mv install/aarch64-windows install/i386-windows install/aarch64-unix dist/
+          # signed after the install's strip, which changes the file
+          codesign --force --sign - dist/aarch64-unix/winemetal.so
+
+          # one id for both trees, and the id of the checkout as it is now
+          codegen=$(python3 -I tools/codegen_id.py --llvm toolchains/llvm .)
+          grep -qF "\"$codegen\"" build-arm64/mullion_codegen.h
+          cmp build-arm64/mullion_codegen.h build-i386/mullion_codegen.h
+          wine=$(strings -a toolchains/mach9/lib/wine/aarch64-unix/ntdll.so |
+            grep -oE 'wine-[0-9]+\.[0-9]+(-rc[0-9]+)?(-[0-9]+-g[0-9a-f]+)?' | sort -u | paste -sd ' ' -)
+          {
+            # v<upstream's last tag>-<n>-g<hash>: swtor-arm64-builds is a lightweight tag, which it skips
+            git -c diff.ignoreSubmodules=all describe --always --dirty
+            echo "commit: $COMMIT"
+            python3 -I .github/gw2/switches.py . dist/*/*.dll dist/*/*.so
+            echo "engine: Mach9 $MACH9_VERSION (wine-$MACH9_VERSION-macos-arm64-dev.tar.xz, sha256 $MACH9_SHA256), $wine"
+            echo "AIRCONV_VERSION: $(sed -n 's/^#define AIRCONV_VERSION //p' src/airconv/airconv_public.h)"
+            echo "MULLION_CODEGEN_ID: $codegen"
+            echo "toolchain: llvm-mingw $LLVM_MINGW_VERSION, $(xcodebuild -version | sed -n 1p) (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), $(xcrun -sdk macosx metal --version | sed -n 1p), LLVM $LLVM_VERSION without assertions, macOS $MACOSX_DEPLOYMENT_TARGET, meson $MESON_VERSION"
+            echo "built: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } >dist/VERSION
+          cp LICENSE dist/
+          notice() { printf '\n==== %s ====\n\n' "$1"; cat "$2"; }
+          {
+            echo "Mullion, a fork of DXMT, is under the GNU Lesser General Public License 2.1 or later (LICENSE)."
+            echo "The source of these files is $GITHUB_SERVER_URL/$GITHUB_REPOSITORY at commit $COMMIT, with its submodules."
+            echo "Its DXBC parser is Copyright (c) Microsoft Corporation, under the MIT License."
+            notice "DXMT" docs/licenses/dxmt.txt
+            notice "DXMT up to v0.80, with the MIT License's text" docs/licenses/dxmt-mit.txt
+            notice "DXVK, which parts of DXMT derive from" src/util/dxvk.LICENSE
+            notice "LLVM $LLVM_VERSION in winemetal.so, and llvm-mingw's libc++ in the DLLs" toolchains/llvm/LICENSE-LLVM.txt
+            for f in toolchains/llvm-mingw/aarch64-w64-mingw32/share/mingw32/COPYING*; do
+              notice "mingw-w64 in the DLLs, ${f##*/}" "$f"
+            done
+          } >dist/NOTICES
+          cat dist/VERSION
+          find dist -type f | sort
+      - name: Check the build
+        run: |
+          python3 -I .github/check-arm64x.py dist/aarch64-windows/*.dll
+          python3 -I .github/swtor-arm64/check-build.py dist "$(sed -n 's/^MULLION_CODEGEN_ID: //p' dist/VERSION)"
+          codesign --verify --strict dist/aarch64-unix/winemetal.so
+          # it has to find the engine's winemac.so and ntdll.so, not this runner's copies
+          otool -L dist/aarch64-unix/winemetal.so | tee "$RUNNER_TEMP/libraries.txt"
+          grep -qE '^[[:space:]]+@rpath/winemac\.so ' "$RUNNER_TEMP/libraries.txt"
+          grep -qE '^[[:space:]]+@rpath/ntdll\.so ' "$RUNNER_TEMP/libraries.txt"
+          { echo '```'; cat dist/VERSION; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mullion-swtor-arm64-${{ env.COMMIT }}
+          path: dist
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [lint, build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/swtor-arm64'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE: swtor-arm64-builds
+      NAME: mullion-swtor-arm64-${{ github.sha }}.tar.xz
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mullion-swtor-arm64-${{ env.COMMIT }}
+          path: dist
+      - name: Pack
+        run: |
+          [[ $(head -1 dist/VERSION) =~ ^v[0-9][^[:space:]]*-[0-9]+-g([0-9a-f]{7,})$ ]]
+          [[ $COMMIT == "${BASH_REMATCH[1]}"* ]]
+          grep -qx "commit: $COMMIT" dist/VERSION
+          # the artifact keeps no modes: directories and .so 755, the rest 644
+          chmod -R u=rwX,go=rX dist
+          chmod 755 dist/aarch64-unix/winemetal.so
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C dist -cJf "$NAME" \
+            aarch64-windows i386-windows aarch64-unix VERSION LICENSE NOTICES
+          tar -tvJf "$NAME"
+          # the archive unpacks to the artifact's files and nothing else
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xJf "$NAME" -C "$RUNNER_TEMP/unpacked"
+          diff -r dist "$RUNNER_TEMP/unpacked"
+          sha256sum "$NAME" | tee "$NAME.sha256" | tee -a "$GITHUB_STEP_SUMMARY"
+      # two pushes can be here at once: the other run may make the release or delete an old asset first
+      - name: Upload to the pre-release ${{ env.RELEASE }}
+        run: |
+          if ! gh release view "$RELEASE" >/dev/null 2>&1; then
+            gh release create "$RELEASE" --prerelease --latest=false --target "$COMMIT" --title "SWTOR ARM64 builds of my Mullion fork" \
+              --notes "CI output for SWTOR on the arm64 engine (athei's Mach9), not a release of Mullion: my fork's ARM64X Direct3D 11 and 12 build and its i386 Direct3D 11 one, made and checked by .github/workflows/swtor-arm64.yml for each push to swtor-arm64. One mullion-swtor-arm64-<full sha>.tar.xz and its .sha256 per commit; the 30 newest stay." ||
+              gh release view "$RELEASE" >/dev/null
+          fi
+          # a lightweight tag, which the git describe in VERSION skips, on a pre-release
+          [[ $(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE" -q .object.type) == commit ]]
+          [[ $(gh release view "$RELEASE" --json isPrerelease,isDraft -q '"\(.isPrerelease) \(.isDraft)"') == "true false" ]]
+
+          id=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" -q .id)
+          list() { gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" -q '.[] | [.created_at, .id, .name] | @tsv' >"$RUNNER_TEMP/assets"; }
+          list
+          # the .sha256 goes up last, so an archive that has one is whole. A rerun never replaces that one
+          if cut -f3 "$RUNNER_TEMP/assets" | grep -xF "$NAME.sha256" >/dev/null; then
+            echo "$NAME is published already, and a published build is never replaced" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh release upload "$RELEASE" "$NAME" --clobber
+          gh release upload "$RELEASE" "$NAME.sha256"
+
+          # the 30 newest archives stay, each with its .sha256
+          list
+          { grep -E $'\tmullion-swtor-arm64-[0-9a-f]{40}\\.tar\\.xz$' "$RUNNER_TEMP/assets" || true; } | sort -r | tail -n +31 | cut -f3 >"$RUNNER_TEMP/old"
+          awk -F '\t' 'NR == FNR { old[$1]; old[$1 ".sha256"]; next } $3 in old { print $2, $3 }' "$RUNNER_TEMP/old" "$RUNNER_TEMP/assets" |
+            while read -r asset name; do
+              echo "deleting $name"
+              if ! gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset" &&
+                gh api "repos/$GH_REPO/releases/assets/$asset" >/dev/null 2>&1; then
+                echo "::error::$name is still there"
+                exit 1
+              fi
+            done
+
+          # what anyone downloads is this archive; --retry-all-errors for a URL that lags behind the upload
+          url="https://github.com/$GH_REPO/releases/download/$RELEASE/$NAME"
+          mkdir "$RUNNER_TEMP/download"
+          curl -fsSL --retry 5 --retry-all-errors --output-dir "$RUNNER_TEMP/download" -O "$url" -O "$url.sha256"
+          (cd "$RUNNER_TEMP/download" && sha256sum -c "$NAME.sha256")
+          cmp "$RUNNER_TEMP/download/$NAME" "$NAME"
+          echo "$url" | tee -a "$GITHUB_STEP_SUMMARY"
+          latest=$(gh api "repos/$GH_REPO/releases/latest" -q .tag_name 2>/dev/null || true)
+          [[ $latest != "$RELEASE" ]]

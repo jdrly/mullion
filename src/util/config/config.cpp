@@ -58,6 +58,12 @@ namespace mullion {
     { R"(\\helldivers2\.exe$)", {{
       { "d3d11.maxFeatureLevel",   "12_1" },
     }} },
+    /** Star Wars: The Old Republic */
+    { R"(\\swtor_RC2\.exe$)", {{
+      { "d3d12.metal4",       "False" },
+      { "d3d12.raytracing",   "False" },
+      { "d3d12.reportUMA",    "False" },
+    }} },
   }};
 
   const Config* findProfile(const ProfileList& profiles, const std::string& appName) {
