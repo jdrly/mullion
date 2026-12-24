@@ -1868,9 +1868,10 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
           clear->clear_dsv &= ~2;
         }
         if (clear->clear_dsv == 0) {
-          render->fence_update.merge(clear->fence_update);
-          render->fence_wait.merge(clear->fence_wait);
-          render->fence_wait.subtract(clear->fence_update);
+          FoldClearFences(
+              clear->fence_wait, clear->fence_update, render->fence_wait, render->fence_wait_vertex,
+              render->fence_update
+          );
           currentFrameStatistics().clear_pass_optimized++;
           clear->~ClearEncoderData();
           clear->next = nullptr;
@@ -1883,9 +1884,10 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
             attachment->load_action = WMTLoadActionClear;
             attachment->clear_color = clear->color;
           }
-          render->fence_update.merge(clear->fence_update);
-          render->fence_wait.merge(clear->fence_wait);
-          render->fence_wait.subtract(clear->fence_update);
+          FoldClearFences(
+              clear->fence_wait, clear->fence_update, render->fence_wait, render->fence_wait_vertex,
+              render->fence_update
+          );
           currentFrameStatistics().clear_pass_optimized++;
           clear->~ClearEncoderData();
           clear->next = nullptr;

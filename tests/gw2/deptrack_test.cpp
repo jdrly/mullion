@@ -71,6 +71,8 @@ struct Encoder {
   bool render = false;
   // a present that got no drawable: neither waits nor updates, and touches nothing
   bool lost = false;
+  // a clear that becomes the load action of the render pass right after it (FoldClearFences)
+  bool folds = false;
 };
 
 struct Nodes {
@@ -117,6 +119,10 @@ Run(const std::vector<Encoder> &stream, unsigned resources, Policy policy, Metal
   std::vector<Nodes> before(nodes, Nodes(nodes)), fences(kParityLane, Nodes(nodes));
   std::vector<EncoderId> writer(resources);
   std::vector<std::vector<EncoderId>> readers(resources);
+  // the clears that the next pass takes in
+  std::vector<Access> clears;
+  std::vector<EncoderId> cleared;
+  FenceSet clear_wait, clear_update;
   Result result;
 
   for (auto &encoder : stream) {
@@ -144,6 +150,30 @@ Run(const std::vector<Encoder> &stream, unsigned resources, Policy policy, Metal
     }
     if (encoder.lost)
       continue;
+    auto accesses = encoder.accesses;
+    if (encoder.folds) {
+      // a clear of the same target after another, or the first
+      wait.subtract(clear_update);
+      clear_wait.merge(wait);
+      clear_update.set(id);
+      cleared.push_back(id);
+      clears.insert(clears.end(), accesses.begin(), accesses.end());
+      continue;
+    }
+    auto own = vertex ? vertex : id;
+    if (!cleared.empty()) {
+      CHECK(vertex);
+      FenceSet update(id);
+      update.set(vertex);
+      FoldClearFences(clear_wait, clear_update, wait, wait_vertex, update);
+      // no stage may wait for a fence that its own pass updates. a legacy pre-raster stage can, for its fragment
+      // stage's: that policy waits for a writer however old it is, and one 255 ids before had the same fence
+      auto &own_fences = policy == Policy::Compressed ? update : clear_update;
+      CHECK(!wait.intersectedWith(own_fences) && !wait_vertex.intersectedWith(own_fences));
+      CHECK(update.contains(clear_update));
+      own = cleared.front();
+      accesses.insert(accesses.begin(), clears.begin(), clears.end());
+    }
     result.encoders++;
     result.waits += wait.count() + wait_vertex.count();
 
@@ -157,6 +187,14 @@ Run(const std::vector<Encoder> &stream, unsigned resources, Policy policy, Metal
       fence.Merge(before[node]);
       fence.Set(node);
     };
+    // the pass updates its clears' fences as it ends
+    auto ends_clear = [&](EncoderId clear) {
+      auto &fence = fences[clear % kParityLane];
+      if (metal == Metal::LatestUpdate)
+        fence = Nodes(nodes);
+      fence.Merge(before[id]);
+      fence.Set(id);
+    };
     if (vertex) {
       starts(vertex, wait_vertex);
       before[id].Merge(before[vertex]);
@@ -166,9 +204,12 @@ Run(const std::vector<Encoder> &stream, unsigned resources, Policy policy, Metal
     if (vertex)
       ends(vertex);
     ends(id);
+    for (auto clear : cleared)
+      ends_clear(clear);
+    clears.clear(), cleared.clear();
+    clear_wait = clear_update = {};
 
-    auto own = vertex ? vertex : id;
-    for (auto &[resource, write, uav, stage] : encoder.accesses) {
+    for (auto &[resource, write, uav, stage] : accesses) {
       auto node = stage == Stage::PreRaster ? vertex : id;
       auto follows = [&](EncoderId earlier) {
         // what is within the encoder its barriers order
@@ -182,7 +223,7 @@ Run(const std::vector<Encoder> &stream, unsigned resources, Policy policy, Metal
         for (auto reader : readers[resource])
           follows(reader);
     }
-    for (auto &[resource, write, uav, stage] : encoder.accesses) {
+    for (auto &[resource, write, uav, stage] : accesses) {
       auto node = stage == Stage::PreRaster ? vertex : id;
       if (write) {
         writer[resource] = std::max(writer[resource], node);
@@ -231,6 +272,18 @@ Random(unsigned seed, unsigned count, unsigned resources, bool pre_raster_writes
     std::stable_partition(encoder.accesses.begin(), encoder.accesses.end(), [](auto &access) {
       return access.stage == Stage::PreRaster;
     });
+    // a third of the passes begin with clears of one of their targets, which no vertex stage of theirs then touches
+    auto target = std::find_if(encoder.accesses.begin(), encoder.accesses.end(), [](auto &access) {
+      return access.stage == Stage::Fragment && access.write;
+    });
+    if (encoder.render && target != encoder.accesses.end() && rng() % 3 == 0) {
+      auto clear = Writes(target->resource);
+      clear.folds = true;
+      std::erase_if(encoder.accesses, [&](auto &access) {
+        return access.stage == Stage::PreRaster && access.resource == clear.accesses[0].resource;
+      });
+      stream.insert(stream.end(), 1 + rng() % 2, clear);
+    }
     stream.push_back(std::move(encoder));
   }
   return stream;
@@ -327,6 +380,14 @@ OrdersManyReaders() {
   };
   CHECK(seen(0, kLane) == 0 && seen(0, kCompressedHorizon) == 0);
   CHECK(seen(40, kLane) == 40 && seen(40, kCompressedHorizon) == 40);
+  // the first encoder's id is kParityLane: readers from there on, and none made up before them
+  TrackingSet<> first;
+  for (EncoderId id = kParityLane; id < kParityLane + kLane + 6; id++)
+    first.add(id);
+  size_t given = first.enumerate(kParityLane + kLane + 6, kCompressedHorizon, [](EncoderId id) {
+    CHECK(id >= kParityLane);
+  });
+  CHECK(given == kLane + 6);
   CHECK(seen(200, kLane) == kLane - 1 && seen(200, kCompressedHorizon) == kCompressedHorizon - 1);
 }
 
@@ -343,6 +404,41 @@ LostPresents() {
   CHECK(Run(stream, 1, Policy::Compressed).unordered);
   present.lost = false;
   CHECK(!Run(stream, 1, Policy::Compressed).unordered);
+}
+
+// a checkpoint that is a clear, which the pass after it takes in: the pass's pre-raster stage then waits for the
+// checkpoint alone, as that waited for the writer of what the stage reads, and must take over its waits
+void
+FoldedCheckpoints() {
+  constexpr unsigned kClear = 3 * kCheckpointStride;
+  for (unsigned clears = 1; clears <= 2; clears++) {
+    std::vector<Encoder> stream(kClear - clears + 1, kIdle);
+    stream[kClear - 80] = Writes(0);
+    stream.insert(stream.end(), clears, Writes(1));
+    for (unsigned i = 0; i < clears; i++)
+      stream[kClear - i].folds = true;
+    stream.push_back(
+        {.accesses = {{0, false, false, Stage::PreRaster}, {1, true, false, Stage::Fragment}}, .render = true}
+    );
+    // and a later encoder that counts on the checkpoint for a writer the trackers no longer have
+    stream[kClear - 90] = Writes(2);
+    stream.insert(stream.end(), 60, kIdle);
+    stream.push_back(Reads(2));
+    for (auto policy : {Policy::Legacy, Policy::Compressed})
+      for (auto metal : {Metal::AllUpdates, Metal::LatestUpdate})
+        CHECK(!Run(stream, 3, policy, metal).unordered);
+  }
+
+  // the checkpoint's own fence goes from the pre-raster waits, and its waits come in its place
+  FenceSet wait, wait_vertex(400), update(402);
+  wait_vertex.set(300);
+  FoldClearFences(FenceSet(350), FenceSet(400), wait, wait_vertex, update);
+  CHECK(!wait_vertex.test(400) && wait_vertex.test(350) && wait_vertex.test(300) && wait_vertex.count() == 2);
+  CHECK(wait.test(350) && wait.count() == 1 && update.test(400) && update.test(402) && update.count() == 2);
+  // a pre-raster stage that didn't wait for the clear needn't wait for what it did
+  FenceSet unrelated(300);
+  FoldClearFences(FenceSet(350), FenceSet(400), wait, unrelated, update);
+  CHECK(unrelated.test(300) && unrelated.count() == 1);
 }
 
 void
@@ -377,5 +473,6 @@ main() {
   OrdersEveryDistance();
   OrdersManyReaders();
   LostPresents();
+  FoldedCheckpoints();
   FenceStages();
 }

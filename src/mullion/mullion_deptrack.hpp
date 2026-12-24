@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -246,7 +247,7 @@ public:
 
   // the accesses less than `horizon` ids before `id_before`. a horizon past Sz can hold more of them than the ring
   // does: where the ring is full of them, every id between the horizon and the oldest one it has is given too, as each
-  // may have been an access that a later one took the place of
+  // may have been an access that a later one took the place of. but none below kParityLane, which no encoder has
   template <typename Fn>
   size_t
   enumerate(EncoderId id_before, EncoderId horizon, Fn &&fn) {
@@ -268,7 +269,7 @@ public:
       return count;
     }
     if (horizon > Sz) {
-      for (auto c = id_before - horizon + 1; c < oldest; c++, count++)
+      for (auto c = std::max(id_before - horizon + 1, EncoderId(kParityLane)); c < oldest; c++, count++)
         fn(c);
     }
     return count;
@@ -366,6 +367,22 @@ private:
 inline uint32_t
 EmittedFences(const FenceSet &set, const FenceSet *vertex_set = nullptr) {
   return vertex_set ? set.unionOf(*vertex_set).count() : set.count();
+}
+
+// a clear becomes the load action of the render pass after it, whose fences these three are. the pass then updates the
+// clear's fence, so no stage of it may wait for that: a pre-raster stage that did, which it does for the latest
+// checkpoint, waits for what the clear waited for instead
+inline void
+FoldClearFences(
+    const FenceSet &clear_wait, const FenceSet &clear_update, FenceSet &wait, FenceSet &wait_vertex, FenceSet &update
+) {
+  if (wait_vertex.intersectedWith(clear_update)) {
+    wait_vertex.merge(clear_wait);
+    wait_vertex.subtract(clear_update);
+  }
+  wait.merge(clear_wait);
+  wait.subtract(clear_update);
+  update.merge(clear_update);
 }
 
 constexpr WMTRenderStages kAllRenderStages = WMTRenderStages(
