@@ -53,6 +53,13 @@ _NSObject_retain(NSObject **obj) {
   return STATUS_SUCCESS;
 }
 
+// a switch that only "1" turns on
+static bool
+switched_on(const char *name) {
+  const char *value = getenv(name);
+  return value && !strcmp(value, "1");
+}
+
 static NTSTATUS
 _NSObject_release(NSObject **obj) {
   [*obj release];
@@ -2830,9 +2837,35 @@ MullionPlace(MullionMetalHost *host, struct WMTWindowPlacement placement) {
   NSLog(@"winemetal: no window to present %#llx in", placement.top_level);
 }
 
+// MULLION_REMOTE_LAYER=1: Mach9's winemac.drv gives a window of another process, or one inside another process's
+// top-level window, a layer that the other process shows (Steam's web helper draws so), and none for any other window.
+// `swapchain` is an object that owns the layer, and the view's handle here: only macdrv_release_remote_metal_layer
+// releases it. winemac.drv also places it and keeps it with its window, so to the calls below it is always visible
+typedef CAMetalLayer *(*create_remote_metal_layer_fn)(struct opaque_HWND *hwnd, void **swapchain);
+typedef void (*release_remote_metal_layer_fn)(void *swapchain);
+
+static bool
+CreateRemoteLayer(struct unixcall_create_metal_view_from_hwnd *params) {
+  if (!switched_on("MULLION_REMOTE_LAYER"))
+    return false;
+  create_remote_metal_layer_fn create = dlsym(RTLD_DEFAULT, "macdrv_create_remote_metal_layer");
+  if (!create || !dlsym(RTLD_DEFAULT, "macdrv_release_remote_metal_layer"))
+    return false;
+  void *swapchain = NULL;
+  CAMetalLayer *layer = create((HWND)params->hwnd, &swapchain);
+  if (!layer)
+    return false;
+  params->ret_view = (obj_handle_t)swapchain;
+  params->ret_layer = (obj_handle_t)layer;
+  return true;
+}
+
 static NTSTATUS
 _CreateMetalViewFromHWND(void *obj) {
   struct unixcall_create_metal_view_from_hwnd *params = obj;
+
+  if (CreateRemoteLayer(params))
+    return STATUS_SUCCESS;
 
   struct macdrv_win_data *(*pfn_get_win_data)(HWND hwnd) = NULL;
   void (*pfn_release_win_data)(struct macdrv_win_data *data) = NULL;
@@ -2855,6 +2888,9 @@ _CreateMetalViewFromHWND(void *obj) {
   if (pfn_get_win_data && pfn_release_win_data && pfn_macdrv_view_create_metal_view &&
       pfn_macdrv_view_get_metal_layer) {
     struct macdrv_win_data *win_data = pfn_get_win_data((HWND)params->hwnd);
+    // winemac.drv has none for a window of another process, and holds its lock only with some
+    if (!win_data)
+      return STATUS_SUCCESS;
     macdrv_metal_view view =
         pfn_macdrv_view_create_metal_view(win_data->client_cocoa_view, (macdrv_metal_device)params->device);
     params->ret_view = (obj_handle_t)view;
@@ -2925,6 +2961,17 @@ _MetalView_waitUntilVisible(void *obj) {
 static NTSTATUS
 _ReleaseMetalView(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
+
+  // the one kind of handle that is no view is a remote layer's owner
+  if (params->handle && ![(id)params->handle isKindOfClass:[NSView class]] &&
+      ![(id)params->handle isKindOfClass:[MullionMetalHost class]]) {
+    release_remote_metal_layer_fn release = dlsym(RTLD_DEFAULT, "macdrv_release_remote_metal_layer");
+    @autoreleasepool {
+      if (release)
+        release((void *)params->handle);
+    }
+    return STATUS_SUCCESS;
+  }
 
   void (*pfn_macdrv_view_release_metal_view)(macdrv_metal_view v) = NULL;
 
