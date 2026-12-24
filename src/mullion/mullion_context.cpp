@@ -725,6 +725,8 @@ ArgumentEncodingContext::present(
 
   encoder_current = encoder_info;
   encoder_info->backbuffer = access(texture, view, ResourceAccess::Read).texture;
+  if (metal4_ && metal4_->mode().shown_write)
+    encoder_info->shown = shown_waits_.Presented(texture->current());
   endPass();
 }
 
@@ -1095,14 +1097,15 @@ void
 ArgumentEncodingContext::sampleTimestamp(Rc<TimestampQuery> &&query) {
   assert(!encoder_current);
   if (encoder_last && encoder_last->type == EncoderType::SampleTimestamp) {
-    timestamp_state_.coalesceQuery(query.ptr());
+    if (!metal4_)
+      timestamp_state_.coalesceQuery(query.ptr());
     static_cast<SampleTimestampData *>(encoder_last)->queries.push_back(std::move(query));
     return;
   }
   auto encoder_info = allocate<SampleTimestampData>();
   encoder_info->type = EncoderType::SampleTimestamp;
   encoder_info->id = ~0ull;
-  encoder_info->readback_index = timestamp_state_.addQuery(query.ptr());
+  encoder_info->readback_index = metal4_ ? metal4_timestamps_++ : timestamp_state_.addQuery(query.ptr());
   encoder_info->queries = {};
   encoder_info->queries.push_back(std::move(query));
 
@@ -1171,9 +1174,105 @@ ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id, uint64_t frame_id
 
 constexpr unsigned kEncoderOptimizerThreshold = 64;
 
-template <bool Profile>
-QueryReadbacks
-ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
+// a present on Metal 4: in a Metal 3 command buffer that events order with the queue's work
+// (MULLION_MTL4_PRESENT=mtl3), or in a Metal 4 command buffer of its own
+void
+ArgumentEncodingContext::presentMetal4(
+    gw2::Mtl4Encoding &cmdbuf, PresentData *data, uint64_t seqId, unsigned &encoder_count
+) {
+  const auto &mode = cmdbuf.queue().mode();
+  auto encode = [&](auto target, auto &&wait_fences, auto &&update_fences) {
+    auto t0 = clock::now();
+    auto drawable = data->presenter->encodeCommands(
+        target, data->backbuffer, data->state, wait_fences, update_fences, seqId, &encoder_count
+    );
+    currentFrameStatistics().drawable_blocking_interval += (clock::now() - t0);
+    return drawable;
+  };
+
+  if (mode.mtl3_present) {
+    if (mode.present_fences)
+      relayFences(cmdbuf, data, encoder_count);
+    // the frame's work is committed here, before nextDrawable blocks
+    if (auto metal3 = queue_.BeginMetal3(cmdbuf)) {
+      // the events order the pass, whose fences are the Metal 4 queue's
+      auto none = [](WMT::RenderCommandEncoder) {};
+      auto drawable = encode(metal3, none, none);
+      if (drawable)
+        gw2::PresentThrough(metal3, drawable, data->after, data->state.pacing.deadline);
+      // without a drawable too, as the queue may wait for the value. the last of the frame's work is behind the buffer
+      // either way, which counts the frame as presented
+      const bool now = !mode.shown_write || data->shown.now;
+      auto value = cmdbuf.CommitMetal3(metal3, now);
+      if (mode.shown_write)
+        shown_waits_.Flushed(data->shown, value, now);
+      return;
+    }
+    static std::atomic_flag warned;
+    if (!warned.test_and_set())
+      ERR("Metal 4: Metal gave no Metal 3 command buffer for a present, which the Metal 4 queue makes instead");
+    // it took the slot of a texture whose writes nothing waits before any more
+    if (data->shown.now)
+      if (auto value = shown_waits_.WaitBefore(~gw2::ShownWaits::Mask(0)))
+        cmdbuf.WaitShown(value);
+  }
+
+  // the queue waits for the drawable before all of the command buffer that has the pass, so the frame's work goes first
+  cmdbuf.CommitOpen();
+  bool fenced = false;
+  auto drawable = encode(
+      cmdbuf.Open(),
+      [&](WMT::Metal4RenderCommandEncoder encoder) {
+        data->fence_wait.forEach([&](auto id) {
+          encoder.waitForFence(fence_pool_[id], fence_stages_(WMTRenderStageFragment));
+        });
+      },
+      [&](WMT::Metal4RenderCommandEncoder encoder) {
+        data->fence_update.forEach([&](auto id) {
+          encoder.updateFence(fence_pool_[id], fence_stages_(WMTRenderStageFragment));
+        });
+        // the copy of a frame that goes to the window through GDI waits for it
+        encoder.updateFence(cmdbuf.fence(), WMTRenderStageFragment);
+        fenced = true;
+      }
+  );
+  if (drawable)
+    gw2::PresentThrough(cmdbuf, drawable, data->after, data->state.pacing.deadline);
+  else if (!fenced)
+    relayFences(cmdbuf, data, encoder_count);
+}
+
+Rc<SpatialScaler>
+ArgumentEncodingContext::metal4Scaler(SpatialUpscaleData *data) {
+  WMTFXSpatialScalerInfo info{};
+  info.color_format = data->backbuffer.pixelFormat();
+  info.output_format = data->upscaled.pixelFormat();
+  info.input_width = data->backbuffer.width();
+  info.input_height = data->backbuffer.height();
+  info.output_width = data->upscaled.width();
+  info.output_height = data->upscaled.height();
+  // a Metal 3 scaler does not say what it was made with. those of linear color are made for these formats
+  info.hdr = info.color_format == WMTPixelFormatRGBA16Float || info.color_format == WMTPixelFormatRGBA32Float ||
+             info.color_format == WMTPixelFormatRG11B10Float || info.color_format == WMTPixelFormatRGB9E5Float;
+  for (auto &[of, scaler] : metal4_scalers_)
+    if (of.color_format == info.color_format && of.output_format == info.output_format &&
+        of.input_width == info.input_width && of.input_height == info.input_height &&
+        of.output_width == info.output_width && of.output_height == info.output_height)
+      return scaler;
+  // sizes change with the window's: the scalers of old ones go, and the chunks that use them still keep them
+  if (metal4_scalers_.size() >= 4)
+    metal4_scalers_.erase(metal4_scalers_.begin());
+  Rc<SpatialScaler> scaler = new SpatialScaler(device_, info, true);
+  if (!scaler->scaler())
+    WARN("Metal 4: MetalFX made no Metal 4 scaler; a Metal 3 command buffer upscales");
+  metal4_scalers_.push_back({info, scaler});
+  return scaler;
+}
+
+template <bool Profile, typename CommandBuffer>
+gw2::ChunkReadbacks
+ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
+  constexpr bool kMetal4 = std::is_same_v<CommandBuffer, gw2::Mtl4Encoding>;
   assert(!encoder_current);
 
   unsigned encoder_count = encoder_count_;
@@ -1225,7 +1324,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     TRACE("render passes: ", statistics.render_pass_count, ", merged: ", statistics.render_pass_optimized);
   }
 
-  QueryReadbacks readbacks{};
+  gw2::ChunkReadbacks readbacks{};
 
   auto count = vro_state_.reset();
   if (count || std::any_of(pending_queries_.begin(), pending_queries_.end(), [=](auto &query) {
@@ -1238,14 +1337,50 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   visibility_result_offsets_.clear();
   std::erase_if(pending_queries_, [=](auto &query) -> bool { return query->queryEndAt() == seqId; });
 
-  readbacks.timestamp = timestamp_state_.flush(cmdbuf, queue_.timestamp_samples);
+  auto &timestamps = [&]() -> auto & {
+    if constexpr (kMetal4)
+      return readbacks.mtl4_timestamp;
+    else
+      return readbacks.timestamp;
+  }();
+  if constexpr (kMetal4) {
+    if (auto samples = std::exchange(metal4_timestamps_, 0))
+      timestamps = std::make_unique<gw2::Mtl4Timestamps>(
+          device_, queue_.timestamp_samples, cmdbuf.queue().timestampFrequency(), samples
+      );
+  } else {
+    timestamps = timestamp_state_.flush(cmdbuf, queue_.timestamp_samples);
+  }
 
   // of the passes without a vertex stage of the application's
-  auto wait_fragment = [&](WMT::RenderCommandEncoder &encoder, FenceSet &fences) {
+  auto wait_fragment = [&](auto &encoder, FenceSet &fences) {
     fences.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], fence_stages_(WMTRenderStageFragment)); });
   };
-  auto update_fragment = [&](WMT::RenderCommandEncoder &encoder, FenceSet &fences) {
+  auto update_fragment = [&](auto &encoder, FenceSet &fences) {
     fences.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], fence_stages_(WMTRenderStageFragment)); });
+  };
+
+  const auto marshal_pipelines = queue_.MarshalPipelines();
+  // EmulatedCommandContext draws its marshals into Metal 3 encoders
+  auto marshal = [&](auto &encoder, auto draw, WMT::RenderPipelineState pipeline, WMT::Buffer tasks, uint32_t offset) {
+    if constexpr (kMetal4) {
+      encoder.setRenderPipelineState(pipeline);
+      encoder.setVertexBuffer(tasks, offset, kCustomBufferArgumentIndex0);
+      encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);
+      encoder.setVertexBuffer({}, 0, kCustomBufferArgumentIndex0);
+    } else {
+      (emulated_cmd.*draw)(encoder, tasks, offset);
+    }
+  };
+
+  // work that Metal 4 has no encoder for, in a Metal 3 command buffer between the Metal 4 ones
+  [[maybe_unused]] auto handOff = [&](gw2::Mtl4Encoding &encoding, auto &&encode) {
+    if (auto metal3 = queue_.BeginMetal3(encoding)) {
+      encode(metal3);
+      encoding.CommitMetal3(metal3, true);
+    } else {
+      ERR("Metal 4: Metal gave no Metal 3 command buffer, and a frame goes without its upscale");
+    }
   };
 
   unsigned metal_encoder_count = 0;
@@ -1253,13 +1388,18 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   diag::DebugGroups groups;
   while (encoder_index) {
     auto current = encoders[encoder_count - encoder_index];
+    if constexpr (kMetal4)
+      if (auto value = current->shown_wait && current->type != EncoderType::Null
+                           ? shown_waits_.WaitBefore(current->shown_wait)
+                           : 0)
+        cmdbuf.WaitShown(value);
     if (diag::events)
       groups.Enter(cmdbuf, current->event_path ? current->event_path : "");
     diag::ProfileBuffer *profiled = nullptr;
     WMTSampleBufferAttachmentInfo samples{};
     if constexpr (Profile)
       samples = queue_.ProfilePass(current, profiled);
-    if (readbacks.timestamp && encoder_index > 1 &&
+    if (timestamps && encoder_index > 1 &&
         encoders[encoder_count - encoder_index + 1]->type == EncoderType::SampleTimestamp) {
       switch (current->type) {
       case EncoderType::Render:
@@ -1269,7 +1409,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       case EncoderType::Resolve: {
         auto next = static_cast<SampleTimestampData *>(encoders[encoder_count - encoder_index + 1]);
         if (!samples.sample_buffer)
-          samples = readbacks.timestamp->sampleBuffer(next->readback_index);
+          samples = timestamps->sampleBuffer(next->readback_index);
         timestamp_sample = samples;
         // D3D11.3 20.4.3 requires every preceding pass to complete, including unrelated resources.
         barrierOnQueue(cmdbuf);
@@ -1426,7 +1566,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           encoder.useResource(task.draw_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
           encoder.useResource(task.warps_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
         }
-        emulated_cmd.MarshalDrawAutoArguments(encoder, task_data_buffer, task_data_buffer_offset);
+        marshal(
+            encoder, &EmulatedCommandContext::MarshalDrawAutoArguments, marshal_pipelines[0], task_data_buffer,
+            task_data_buffer_offset
+        );
         // the other marshals read these draw arguments
         encoder.memoryBarrier(WMTBarrierScopeBuffers, WMTRenderStageVertex, WMTRenderStageVertex);
       }
@@ -1489,7 +1632,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
             encoder.useResource(task.so_targets_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
         }
         tasks_data[task_count - 1].end_of_command = 1;
-        emulated_cmd.MarshalGSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
+        marshal(
+            encoder, &EmulatedCommandContext::MarshalGSDispatchArguments, marshal_pipelines[1], task_data_buffer,
+            task_data_buffer_offset
+        );
       }
       if (data->ts_arg_marshal_tasks.size()) {
         auto task_count = data->ts_arg_marshal_tasks.size();
@@ -1518,7 +1664,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
         }
         tasks_data[task_count - 1].end_of_command = 1;
-        emulated_cmd.MarshalTSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
+        marshal(
+            encoder, &EmulatedCommandContext::MarshalTSDispatchArguments, marshal_pipelines[2], task_data_buffer,
+            task_data_buffer_offset
+        );
       }
       if (data->draw_auto_marshal_tasks.size() > 0 || data->gs_arg_marshal_tasks.size() > 0 ||
           data->ts_arg_marshal_tasks.size() > 0) {
@@ -1564,7 +1713,15 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
                                           : cmdbuf.blitCommandEncoder();
       metal_encoder_count++;
       data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
-      encoder.encodeCommands(&data->cmd_head);
+      bool held = false;
+      if constexpr (kMetal4) {
+        if ((held = cmdbuf.queue().mode().blit_resident_skip)) {
+          cmdbuf.queue().residency().Ask([&](auto &&holds) { gw2::MarkHeldOperands(&data->cmd_head, holds); });
+          encoder.encodeHeldCommands(&data->cmd_head);
+        }
+      }
+      if (!held)
+        encoder.encodeCommands(&data->cmd_head);
       data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
       encoder.endEncoding();
       data->~BlitEncoderData();
@@ -1573,39 +1730,39 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
       data->state.layer_props.display_sync_enabled = data->after > 0 || data->state.pacing.display_sync;
-      if (queue_.SplitsPresents() && encoder_count > encoder_index) {
-        // a debug group ends in the command buffer it began in
-        if (diag::events)
-          groups.Enter(cmdbuf, {});
-        cmdbuf = queue_.SplitForPresent(seqId, cmdbuf);
-        if (diag::events)
-          groups.Enter(cmdbuf, current->event_path ? current->event_path : "");
-      }
-      bool fenced = false;
-      auto t0 = clock::now();
-      auto drawable = data->presenter->encodeCommands(
-          cmdbuf, data->backbuffer, data->state,
-          [&](WMT::RenderCommandEncoder encoder) { wait_fragment(encoder, data->fence_wait); },
-          [&](WMT::RenderCommandEncoder encoder) {
-            update_fragment(encoder, data->fence_update);
-            fenced = true;
-          },
-          seqId, &metal_encoder_count
-      );
-      auto t1 = clock::now();
-      currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
-      // without a layer, the frame goes to the window through GDI once the command buffer completes
-      if (drawable) {
-        gw2::PresentThrough(cmdbuf, drawable, data->after, data->state.pacing.deadline);
-      } else if ((data->state.pacing.relay_fences && data->presenter->lostDrawable()) ||
-                 (fence_locality_.compressed() && !fenced)) {
-        // later passes wait for the present's fences in place of what the present waited for. if the present is a
-        // checkpoint, that is all there is to order the passes up to the next one
-        auto encoder = cmdbuf.blitCommandEncoder();
-        metal_encoder_count++;
-        data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
-        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
-        encoder.endEncoding();
+      if constexpr (kMetal4) {
+        presentMetal4(cmdbuf, data, seqId, metal_encoder_count);
+      } else {
+        if (queue_.SplitsPresents() && encoder_count > encoder_index) {
+          // a debug group ends in the command buffer it began in
+          if (diag::events)
+            groups.Enter(cmdbuf, {});
+          cmdbuf = queue_.SplitForPresent(seqId, cmdbuf);
+          if (diag::events)
+            groups.Enter(cmdbuf, current->event_path ? current->event_path : "");
+        }
+        bool fenced = false;
+        auto t0 = clock::now();
+        auto drawable = data->presenter->encodeCommands(
+            cmdbuf, data->backbuffer, data->state,
+            [&](WMT::RenderCommandEncoder encoder) { wait_fragment(encoder, data->fence_wait); },
+            [&](WMT::RenderCommandEncoder encoder) {
+              update_fragment(encoder, data->fence_update);
+              fenced = true;
+            },
+            seqId, &metal_encoder_count
+        );
+        auto t1 = clock::now();
+        currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
+        // without a layer, the frame goes to the window through GDI once the command buffer completes
+        if (drawable) {
+          gw2::PresentThrough(cmdbuf, drawable, data->after, data->state.pacing.deadline);
+        } else if ((data->state.pacing.relay_fences && data->presenter->lostDrawable()) ||
+                   (fence_locality_.compressed() && !fenced)) {
+          // later passes wait for the present's fences in place of what the present waited for. if the present is a
+          // checkpoint, that is all there is to order the passes up to the next one
+          relayFences(cmdbuf, data, metal_encoder_count);
+        }
       }
       data->~PresentData();
       break;
@@ -1692,17 +1849,38 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::SpatialUpscale: {
       auto data = static_cast<SpatialUpscaleData *>(current);
+      auto scaler = data->scaler;
+      // a Metal 3 scaler between Metal 4 work: events order it, and its fence is the Metal 3 queue's
+      bool metal3 = false;
+      if constexpr (kMetal4) {
+        if (auto made = metal4Scaler(data); made->scaler())
+          scaler = std::move(made);
+        else
+          metal3 = true;
+      }
 
       auto begin_scaler = scaler_boundary(false);
       begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
       data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
-      begin_scaler.updateFence(data->scaler->fence());
+      if (!metal3)
+        begin_scaler.updateFence(scaler->fence());
       begin_scaler.endEncoding();
 
-      cmdbuf.encodeSpatialScale(data->scaler->scaler(), data->backbuffer, data->upscaled, data->scaler->fence());
+      auto scale = [&](auto &target) {
+        target.encodeSpatialScale(scaler->scaler(), data->backbuffer, data->upscaled, scaler->fence());
+      };
+      if constexpr (kMetal4) {
+        if (metal3)
+          handOff(cmdbuf, scale);
+        else
+          scale(cmdbuf);
+      } else {
+        scale(cmdbuf);
+      }
 
       auto end_scaler = scaler_boundary(true);
-      end_scaler.waitForFence(data->scaler->fence());
+      if (!metal3)
+        end_scaler.waitForFence(scaler->fence());
       end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
       data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
       end_scaler.endEncoding();
@@ -1728,16 +1906,25 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       auto begin_scaler = scaler_boundary(false);
       begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
       data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
-      begin_scaler.updateFence(data->scaler->fence());
+      // on Metal 4 the application's scaler runs in a Metal 3 command buffer, which events order
+      if constexpr (!kMetal4)
+        begin_scaler.updateFence(data->scaler->fence());
       begin_scaler.endEncoding();
 
-      cmdbuf.encodeTemporalScale(
-          data->scaler->scaler(), data->input, data->output, data->depth, data->motion_vector, data->exposure, {},
-          data->scaler->fence(), data->props
-      );
+      auto scale = [&](auto &target) {
+        target.encodeTemporalScale(
+            data->scaler->scaler(), data->input, data->output, data->depth, data->motion_vector, data->exposure, {},
+            data->scaler->fence(), data->props
+        );
+      };
+      if constexpr (kMetal4)
+        handOff(cmdbuf, scale);
+      else
+        scale(cmdbuf);
 
       auto end_scaler = scaler_boundary(true);
-      end_scaler.waitForFence(data->scaler->fence());
+      if constexpr (!kMetal4)
+        end_scaler.waitForFence(data->scaler->fence());
       end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
       data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
       end_scaler.endEncoding();
@@ -1748,7 +1935,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       auto data = static_cast<SampleTimestampData *>(current);
       barrierOnQueue(cmdbuf);
       if (!timestamp_sample.sample_buffer) {
-        timestamp_sample = readbacks.timestamp->sampleBuffer(data->readback_index);
+        timestamp_sample = timestamps->sampleBuffer(data->readback_index);
         if (timestamp_sample.sample_buffer) {
           auto encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&timestamp_sample, 1);
           metal_encoder_count++;
@@ -1757,12 +1944,18 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           fill.type = WMTBlitCommandFillBuffer;
           fill.buffer = dummy_cbuffer_;
           fill.length = sizeof(uint32_t);
-          MTLBlitCommandEncoder_encodeCommands(encoder, (const struct wmtcmd_base *)&fill);
+          encoder.encodeCommands(reinterpret_cast<const wmtcmd_blit_nop *>(&fill));
           encoder.endEncoding();
           barrierOnQueue(cmdbuf);
         }
       }
-      readbacks.timestamp->resolve(data->readback_index, timestamp_sample, Profile);
+      if constexpr (kMetal4) {
+        for (auto &query : data->queries)
+          timestamps->Add(std::move(query), data->readback_index);
+        timestamps->resolve(data->readback_index, timestamp_sample);
+      } else {
+        timestamps->resolve(data->readback_index, timestamp_sample, Profile);
+      }
       timestamp_sample = {};
       data->~SampleTimestampData();
       break;
@@ -1784,7 +1977,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   discard_last_ = nullptr;
   encoder_count_ = 0;
 
-  cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
+  if constexpr (kMetal4)
+    cmdbuf.Finish(queue_.event, event_seq_id);
+  else
+    cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
 
   for (size_t i = cpu_buffer_chunks_.size() - 1; i > current_buffer_chunk_; i--) {
     if (++cpu_buffer_chunks_[i].underused_times > kEncodingContextCPUHeapLifetime) {
@@ -1795,8 +1991,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   return readbacks;
 }
 
-template QueryReadbacks ArgumentEncodingContext::flushCommands<false>(WMT::CommandBuffer, uint64_t, uint64_t);
-template QueryReadbacks ArgumentEncodingContext::flushCommands<true>(WMT::CommandBuffer, uint64_t, uint64_t);
+template gw2::ChunkReadbacks ArgumentEncodingContext::flushCommands<false>(WMT::CommandBuffer, uint64_t, uint64_t);
+template gw2::ChunkReadbacks ArgumentEncodingContext::flushCommands<true>(WMT::CommandBuffer, uint64_t, uint64_t);
+template gw2::ChunkReadbacks ArgumentEncodingContext::flushCommands<false>(gw2::Mtl4Encoding, uint64_t, uint64_t);
+template gw2::ChunkReadbacks ArgumentEncodingContext::flushCommands<true>(gw2::Mtl4Encoding, uint64_t, uint64_t);
 
 namespace {
 
@@ -1873,6 +2071,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
               render->fence_update
           );
           currentFrameStatistics().clear_pass_optimized++;
+          render->shown_wait |= clear->shown_wait;
           clear->~ClearEncoderData();
           clear->next = nullptr;
           clear->type = EncoderType::Null;
@@ -1889,6 +2088,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
               render->fence_update
           );
           currentFrameStatistics().clear_pass_optimized++;
+          render->shown_wait |= clear->shown_wait;
           clear->~ClearEncoderData();
           clear->next = nullptr;
           clear->type = EncoderType::Null;
@@ -1932,6 +2132,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         render->fence_wait.subtract(resolve->fence_update);
 
         currentFrameStatistics().resolve_pass_optimized++;
+        render->shown_wait |= resolve->shown_wait;
         resolve->~ResolveEncoderData();
         resolve->next = nullptr;
         resolve->type = EncoderType::Null;
@@ -1951,6 +2152,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         c1->fence_wait.merge(c0->fence_wait);
         c1->fence_wait.subtract(c0->fence_update);
         currentFrameStatistics().clear_pass_optimized++;
+        c1->shown_wait |= c0->shown_wait;
         c0->~ClearEncoderData();
         c0->next = nullptr;
         c0->type = EncoderType::Null;
@@ -1963,6 +2165,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
           c1->fence_wait.merge(c0->fence_wait);
           c1->fence_wait.subtract(c0->fence_update);
           currentFrameStatistics().clear_pass_optimized++;
+          c1->shown_wait |= c0->shown_wait;
           c0->~ClearEncoderData();
           c0->next = nullptr;
           c0->type = EncoderType::Null;
@@ -2061,6 +2264,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       */
 
       currentFrameStatistics().render_pass_optimized++;
+      r1->shown_wait |= r0->shown_wait;
       r0->~RenderEncoderData();
       r0->next = nullptr;
       r0->type = EncoderType::Null;

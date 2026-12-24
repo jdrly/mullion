@@ -27,6 +27,7 @@
 #include "mullion_context.hpp"
 #include "mullion_diag.hpp"
 #include "mullion_counter.hpp"
+#include "mullion_gw2_mtl4_timestamps.hpp"
 #include "mullion_query.hpp"
 #include "mullion_resource_initializer.hpp"
 #include "mullion_ring_bump_allocator.hpp"
@@ -106,8 +107,10 @@ public:
     list_enc.emit(std::forward<F>(func), allocate_cpu_heap(list_enc.calculateCommandSize<F>(), 16));
   }
 
+  // `cmdbuf`: a Metal 3 command buffer, or the chunk's Mtl4Encoding
+  template <typename CommandBuffer>
   void
-  encode(WMT::CommandBuffer cmdbuf, ArgumentEncodingContext &enc, const bool &cancelled) {
+  encode(CommandBuffer cmdbuf, ArgumentEncodingContext &enc, const bool &cancelled) {
     enc.$$setEncodingContext(
       chunk_id,
       frame_
@@ -117,7 +120,8 @@ public:
     list_enc.execute(enc);
     if (cancelled)
       return;
-    attached_cmdbuf = cmdbuf;
+    if constexpr (std::is_same_v<CommandBuffer, WMT::CommandBuffer>)
+      attached_cmdbuf = cmdbuf;
     auto t1 = clock::now();
     readback = diag::profile ? enc.flushCommands<true>(cmdbuf, chunk_id, chunk_event_id)
                             : enc.flushCommands<false>(cmdbuf, chunk_id, chunk_event_id);
@@ -131,7 +135,7 @@ public:
   uint64_t frame_;
   uint64_t signal_frame_latency_fence_;
   std::function<void()> completed;
-  QueryReadbacks readback;
+  gw2::ChunkReadbacks readback;
   uint64_t resource_initializer_event_id;
 
 private:
@@ -140,7 +144,24 @@ private:
   // the chunk's work before its present, committed before attached_cmdbuf (SplitForPresent); null for most chunks.
   // the timestamp readback names it, so it goes after the readback does
   WMT::Reference<WMT::CommandBuffer> split_cmdbuf;
-  
+  // on Metal 4, in place of both
+  gw2::Mtl4Chunk mtl4;
+
+  // `each` gets every command buffer the chunk has committed, of either Metal, and whether it is the last
+  template <typename Each>
+  void
+  forEachCommandBuffer(Each &&each) {
+    auto left = mtl4.buffers.size() + mtl4.handoffs.size() + bool(split_cmdbuf) + bool(attached_cmdbuf);
+    if (split_cmdbuf)
+      each(split_cmdbuf, !--left);
+    if (attached_cmdbuf)
+      each(attached_cmdbuf, !--left);
+    for (auto &buffer : mtl4.buffers)
+      each(buffer, !--left);
+    for (auto &handoff : mtl4.handoffs)
+      each(handoff.cmdbuf, !--left);
+  }
+
   CommandList<ArgumentEncodingContext> list_enc;
   AllocationRefTracking ref_tracker;
 
@@ -158,6 +179,7 @@ public:
     ref_tracker.clear();
     attached_cmdbuf = nullptr;
     split_cmdbuf = nullptr;
+    mtl4.Reset();
   }
 };
 
@@ -203,6 +225,9 @@ private:
   // MULLION_RESIDENCY_SET=1: the device's residency set, which commandQueue has; null without it. before the encoding
   // context, the initializer and the counters, which hold allocations until they go
   gw2::QueueResidency residency_;
+  // MULLION_METAL4=1: the Metal 4 queue that chunks go to in place of commandQueue, which keeps the work that Metal 4
+  // hands to Metal 3; null without it, or where something is missing. it has the residency set, so it is after it
+  std::unique_ptr<gw2::Mtl4Queue> mtl4_;
 
   // of the encode thread: commits a command buffer of commandQueue, after what its commands added to the residency set
   void Commit(WMT::CommandBuffer cmdbuf);
@@ -317,6 +342,20 @@ public:
   // GPU works on it while nextDrawable blocks, and returns the command buffer the rest goes in. The queue's order and
   // the passes' fences keep the present behind the work. Returns `cmdbuf` where it can't split
   WMT::CommandBuffer SplitForPresent(uint64_t seq, WMT::CommandBuffer cmdbuf);
+
+  // of the encode thread, on Metal 4: a command buffer of commandQueue that runs after what `encoding` has so far
+  WMT::CommandBuffer
+  BeginMetal3(gw2::Mtl4Encoding &encoding) {
+    return encoding.BeginMetal3(commandQueue);
+  }
+
+  // the pipelines EmulatedCommandContext draws its marshals with: DrawAuto's, the geometry and the tessellation ones
+  std::array<WMT::RenderPipelineState, 3>
+  MarshalPipelines() {
+    auto &commands = argument_encoding_ctx.emulated_cmd;
+    return {commands.draw_auto_arguments_marshal, commands.gs_draw_arguments_marshal,
+            commands.ts_draw_arguments_marshal};
+  }
 
   WMTSampleBufferAttachmentInfo ProfilePass(EncoderData *pass, diag::ProfileBuffer *&buffer);
 

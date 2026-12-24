@@ -6434,8 +6434,9 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
 }
 @end
 
+// `held`: a residency set of the queue's has it, so it is kept alive and the buffer's own set does without
 static void
-API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAllocation> resource) {
+API_AVAILABLE(macos(26.0)) metal4_use(MullionMetal4Buffer *state, id<MTLAllocation> resource, bool held) {
   if (!resource)
     return;
   uintptr_t h = (uintptr_t)resource;
@@ -6445,8 +6446,14 @@ API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAll
   *recent = resource;
   if (![state->allocations containsObject:resource]) {
     [state->allocations addObject:resource];
-    [state->residency addAllocation:resource];
+    if (!held)
+      [state->residency addAllocation:resource];
   }
+}
+
+static void
+API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAllocation> resource) {
+  metal4_use(state, resource, false);
 }
 
 static MTLGPUAddress
@@ -6961,7 +6968,12 @@ _MTL4CommandBuffer_commit(void *obj) {
     [state->queue signalEvent:state->event value:state->value];
     if (state->drawable) {
       [state->queue signalDrawable:state->drawable];
-      state->after > 0 ? [state->drawable presentAfterMinimumDuration:state->after] : [state->drawable present];
+      if (state->after > 0)
+        [state->drawable presentAfterMinimumDuration:state->after];
+      else if (state->after < 0)
+        [state->drawable presentAtTime:CACurrentMediaTime() - state->after];
+      else
+        [state->drawable present];
     }
     [options release];
   }
@@ -7855,18 +7867,19 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
   }
 }
 static void
-API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
+API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct wmtcmd_base *next, bool marked) {
   id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
   state->blits |= next != NULL;
   while (next && !state->owner->feedback.error) {
+    uint16_t held = marked ? next->reserved[0] : 0;
     switch ((enum WMTBlitCommandType)next->type) {
     default:
       assert(!next->type && "unhandled blit command type");
       break;
     case WMTBlitCommandCopyFromBufferToBuffer: {
       struct wmtcmd_blit_copy_from_buffer_to_buffer *body = (struct wmtcmd_blit_copy_from_buffer_to_buffer *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      metal4_use(state->owner, (id<MTLAllocation>)body->dst, held & WMTBlitHeldDestination);
+      metal4_use(state->owner, (id<MTLAllocation>)body->src, held & WMTBlitHeldSource);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
                      toBuffer:(id<MTLBuffer>)body->dst
@@ -7876,8 +7889,8 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandCopyFromBufferToTexture: {
       struct wmtcmd_blit_copy_from_buffer_to_texture *body = (struct wmtcmd_blit_copy_from_buffer_to_texture *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      metal4_use(state->owner, (id<MTLAllocation>)body->dst, held & WMTBlitHeldDestination);
+      metal4_use(state->owner, (id<MTLAllocation>)body->src, held & WMTBlitHeldSource);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
             sourceBytesPerRow:body->bytes_per_row
@@ -7892,8 +7905,8 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     case WMTBlitCommandCopyFromBufferToTextureWithBlitOption: {
       struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *body =
           (struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      metal4_use(state->owner, (id<MTLAllocation>)body->dst, held & WMTBlitHeldDestination);
+      metal4_use(state->owner, (id<MTLAllocation>)body->src, held & WMTBlitHeldSource);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
             sourceBytesPerRow:body->bytes_per_row
@@ -7908,8 +7921,8 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandCopyFromTextureToBuffer: {
       struct wmtcmd_blit_copy_from_texture_to_buffer *body = (struct wmtcmd_blit_copy_from_texture_to_buffer *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      metal4_use(state->owner, (id<MTLAllocation>)body->dst, held & WMTBlitHeldDestination);
+      metal4_use(state->owner, (id<MTLAllocation>)body->src, held & WMTBlitHeldSource);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                        sourceSlice:body->slice
                        sourceLevel:body->level
@@ -7924,8 +7937,8 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     case WMTBlitCommandCopyFromTextureToBufferWithBlitOption: {
       struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *body =
           (struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      metal4_use(state->owner, (id<MTLAllocation>)body->dst, held & WMTBlitHeldDestination);
+      metal4_use(state->owner, (id<MTLAllocation>)body->src, held & WMTBlitHeldSource);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                        sourceSlice:body->slice
                        sourceLevel:body->level
@@ -7940,8 +7953,8 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandCopyFromTextureToTexture: {
       struct wmtcmd_blit_copy_from_texture_to_texture *body = (struct wmtcmd_blit_copy_from_texture_to_texture *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      metal4_use(state->owner, (id<MTLAllocation>)body->dst, held & WMTBlitHeldDestination);
+      metal4_use(state->owner, (id<MTLAllocation>)body->src, held & WMTBlitHeldSource);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                    sourceSlice:body->src_slice
                    sourceLevel:body->src_level
@@ -7984,8 +7997,8 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandCopyTexture: {
       struct wmtcmd_blit_copy_texture *body = (struct wmtcmd_blit_copy_texture *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      metal4_use(state->owner, (id<MTLAllocation>)body->dst, held & WMTBlitHeldDestination);
+      metal4_use(state->owner, (id<MTLAllocation>)body->src, held & WMTBlitHeldSource);
       [encoder copyFromTexture:(id<MTLTexture>)body->src toTexture:(id<MTLTexture>)body->dst];
       break;
     }
@@ -8134,7 +8147,8 @@ _MTL4CommandEncoder_encodeCommands(void *obj) {
       metal4_compute(state, p->head.ptr);
       break;
     case WMTMetal4Blit:
-      metal4_blit(state, p->head.ptr);
+    case WMTMetal4BlitHeld:
+      metal4_blit(state, p->head.ptr, p->kind == WMTMetal4BlitHeld);
       break;
     case WMTMetal4AccelerationStructure:
       metal4_acceleration(state, p->head.ptr);

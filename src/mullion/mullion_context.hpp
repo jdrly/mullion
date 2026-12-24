@@ -27,6 +27,7 @@
 #include "mullion_query.hpp"
 #include "mullion_presenter.hpp"
 #include "mullion_residency.hpp"
+#include "mullion_gw2_mtl4_timestamps.hpp"
 #include "mullion_sampler.hpp"
 #include "mullion_scaler.hpp"
 #include "mullion_statistics.hpp"
@@ -134,6 +135,9 @@ struct EncoderData {
   EncoderBarrierState barrier_state;
   // the path of the application's events the pass began in, each name ended by diag::kEventEnd (diag::events)
   const char *event_path = nullptr;
+  // the presented textures it writes, which a present may still read (MULLION_SHOWN_WAIT=write). a pass that is folded
+  // into another gives it these
+  gw2::ShownWaits::Mask shown_wait = 0;
 };
 
 struct GSDispatchArgumentsMarshal {
@@ -310,6 +314,7 @@ struct PresentData : EncoderData {
   Rc<Presenter> presenter;
   double after;
   Presenter::PresentState state;
+  gw2::ShownWaits::Present shown;
 };
 
 struct SpatialUpscaleData : EncoderData {
@@ -398,6 +403,13 @@ private:
   CommandQueue &queue_;
   template <PipelineStage stage> void track(GenericAccessTracker &tracker, int flags);
 
+  // every texture an encoder writes passes through `access`
+  void
+  noteShownWrite(const TextureAllocation *allocation, int flags) {
+    if (unlikely(shown_waits_.Any()) && (flags & ResourceAccess::Write))
+      encoder_current->shown_wait |= shown_waits_.Written(allocation);
+  }
+
 public:
   template <PipelineStage stage>
   void
@@ -432,6 +444,7 @@ public:
   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
     auto allocation = texture->current();
     retainAllocation(allocation);
+    noteShownWrite(allocation, flags);
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
@@ -449,6 +462,7 @@ public:
     assert(viewId);
     auto allocation = texture->current();
     retainAllocation(allocation);
+    noteShownWrite(allocation, flags);
     auto &view = texture->view(viewId, allocation);
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
@@ -957,8 +971,9 @@ public:
   
   AllocatedTempBufferSlice allocateTempBuffer1(size_t size, size_t alignment);
 
-  template <bool Profile = false>
-  QueryReadbacks flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id);
+  // into a Metal 3 command buffer (WMT::CommandBuffer) or a chunk of a Metal 4 queue (gw2::Mtl4Encoding)
+  template <bool Profile = false, typename CommandBuffer>
+  gw2::ChunkReadbacks flushCommands(CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id);
 
   uint64_t currentSeqId() {return seq_id_;}
 
@@ -1001,7 +1016,8 @@ public:
   Rc<TimestampQuery> *deferred_timestamp_queries = nullptr;
   void sampleTimestamp(Rc<TimestampQuery> &&query);
 
-  void barrierOnQueue(WMT::CommandBuffer cmdbuf) {
+  template <typename CommandBuffer>
+  void barrierOnQueue(CommandBuffer &cmdbuf) {
     barrier_index_++;
     cmdbuf.encodeSignalEvent(barrier_event_, barrier_index_);
     cmdbuf.encodeWaitForEvent(barrier_event_, barrier_index_);
@@ -1023,6 +1039,12 @@ public:
   void
   useResidencySet(gw2::DeviceResidency *residency) {
     residency_ = residency;
+  }
+
+  // the queue's Metal 4 queue, before the first chunk; none without MULLION_METAL4=1
+  void
+  useMetal4(gw2::Mtl4Queue *metal4) {
+    metal4_ = metal4;
   }
 
   bool
@@ -1060,6 +1082,19 @@ public:
   TileBarrierContext tile_barrier_cmd;
 
 private:
+  void presentMetal4(gw2::Mtl4Encoding &cmdbuf, PresentData *data, uint64_t seqId, unsigned &encoder_count);
+  Rc<SpatialScaler> metal4Scaler(SpatialUpscaleData *data);
+  // an encoder that does nothing but wait for a pass's fences and update them, for a pass that can't
+  template <typename CommandBuffer>
+  void
+  relayFences(CommandBuffer &cmdbuf, EncoderData *data, unsigned &encoder_count) {
+    auto encoder = cmdbuf.blitCommandEncoder();
+    encoder_count++;
+    data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
+    data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
+    encoder.endEncoding();
+  }
+
   MULLION_ENCODER_LIST_OP checkEncoderRelation(EncoderData* former, EncoderData* latter);
   bool hasDataDependency(EncoderData* from, EncoderData* to);
   bool isEncoderSignatureMatched(RenderEncoderData* former, RenderEncoderData* latter);
@@ -1113,6 +1148,13 @@ private:
   const RenderFenceStages fence_stages_;
   gw2::DeviceResidency *residency_ = nullptr;
   gw2::EncodeTotals encoded_;
+
+  gw2::Mtl4Queue *metal4_ = nullptr;
+  gw2::ShownWaits shown_waits_;
+  // of the chunk that is recorded: its timestamps, on Metal 4 (timestamp_state_ is a Metal 3 queue's)
+  uint64_t metal4_timestamps_ = 0;
+  // the application's scalers are Metal 3's: a Metal 4 one for each size and format it upscales
+  std::vector<std::pair<WMTFXSpatialScalerInfo, Rc<SpatialScaler>>> metal4_scalers_;
 
   uint64_t seq_id_;
   uint64_t frame_id_;

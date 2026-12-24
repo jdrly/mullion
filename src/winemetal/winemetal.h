@@ -2850,7 +2850,17 @@ WINEMETAL_API obj_handle_t WMTPresentStatistics_new(void);
 WINEMETAL_API void MetalDrawable_countPresent(obj_handle_t drawable, obj_handle_t statistics, uint64_t number);
 WINEMETAL_API void WMTPresentStatistics_get(obj_handle_t statistics, struct WMTPresentStatistics *out);
 
-enum WMTMetal4Stream : uint32_t { WMTMetal4Render, WMTMetal4Compute, WMTMetal4Blit, WMTMetal4AccelerationStructure };
+enum WMTMetal4Stream : uint32_t {
+  WMTMetal4Render,
+  WMTMetal4Compute,
+  WMTMetal4Blit,
+  WMTMetal4AccelerationStructure,
+  /* blits whose reserved[0] has WMTBlitHeldOperands. WMTMetal4Blit's may have anything there */
+  WMTMetal4BlitHeld,
+};
+/* the operands of a copy that a residency set of the command queue holds until the copy has run, so that the command
+ * buffer's own need not */
+enum WMTBlitHeldOperands : uint16_t { WMTBlitHeldSource = 1, WMTBlitHeldDestination = 2 };
 struct WMTMetal4BindingCounts {
   uint32_t buffers, textures, samplers;
 };
@@ -2880,6 +2890,8 @@ WINEMETAL_API void MTL4CommandBuffer_waitUntilCompleted(obj_handle_t buffer);
 WINEMETAL_API void MTL4CommandBuffer_waitForGPU(obj_handle_t buffer);
 WINEMETAL_API obj_handle_t MTL4CounterHeap_new(obj_handle_t device, uint64_t count);
 WINEMETAL_API uint64_t MTLDevice_queryTimestampFrequency(obj_handle_t device);
+// `after`: at least that many seconds after the present before (presentAfterMinimumDuration:); below 0, -after seconds
+// from the commit (presentAtTime:); 0 for neither
 WINEMETAL_API void MTL4CommandBuffer_present(obj_handle_t buffer, obj_handle_t drawable, double after);
 
 WINEMETAL_API void MTL4CommandBuffer_waitForEvent(obj_handle_t buffer, obj_handle_t event, uint64_t value);

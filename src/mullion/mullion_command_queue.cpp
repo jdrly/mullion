@@ -112,7 +112,7 @@ CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
   }
   const uint32_t count = pass->type == EncoderType::Render ? WMTRenderTimestampSamples : WMTTimestampSamplesPerStage;
   if (buffer.samples.empty() || count > timestamp_samples.limit - buffer.samples.back().used)
-    buffer.samples.push_back({timestamp_samples.Take(device, false)});
+    buffer.samples.push_back({timestamp_samples.Take(device, false, bool(mtl4_))});
   auto &samples = buffer.samples.back();
   uint32_t first = ~0u;
   WMTSampleBufferAttachmentInfo attachment{};
@@ -158,7 +158,23 @@ CommandQueue::CommandQueue(WMT::Device device) :
     chunk.reset();
   };
   event = device.newSharedEvent();
-  if (d3d11_stats::EnvSwitch("MULLION_RESIDENCY_SET")) {
+  auto metal4 = gw2::Mtl4Switches::Read([](const char *name) { return env::getEnvVar(name); });
+  if (metal4.metal4) {
+    gw2::Mtl4Missing missing;
+    mtl4_ = gw2::Mtl4Queue::Make(
+        device, metal4, gw2::DeviceResidency::Get(), residency_, heartbeat::Submitted, missing
+    );
+    if (!mtl4_)
+      WARN("Metal 4: ", gw2::MissingText(missing), "; D3D11 stays on Metal 3 (MULLION_METAL4=1)");
+    else
+      Logger::info("Metal 4: D3D11 records into a Metal 4 queue, " + mtl4_->mode().Text() + " (MULLION_METAL4=1)");
+    // my DXMT fork's ADR 0025: a GPU hung with the fences of single stages
+    if (mtl4_ && !argument_encoding_ctx.fencesAllRenderStages())
+      WARN("Metal 4: MULLION_RENDER_FENCE_ALL_STAGES=1 is off, without which Metal 4 render passes hung an M2 in DXMT");
+  }
+  argument_encoding_ctx.useMetal4(mtl4_.get());
+  // a Metal 4 queue has the set already: its encoders have no useResource
+  if (!mtl4_ && d3d11_stats::EnvSwitch("MULLION_RESIDENCY_SET")) {
     if (residency_.Attach(gw2::DeviceResidency::Get(), device, commandQueue)) {
       Logger::info("Residency: the device's residency set holds what shaders name (MULLION_RESIDENCY_SET=1)");
     } else {
@@ -206,14 +222,18 @@ CommandQueue::Shutdown() {
     // that it lives in and returns to are gone
     struct Abandoned {
       CommandList<ArgumentEncodingContext> commands;
-      QueryReadbacks readback;
+      gw2::ChunkReadbacks readback;
       std::function<void()> completed;
+      // the GPU may still run these, and their release would reset the allocators it reads
+      gw2::Mtl4Chunk mtl4;
     };
     for (auto &chunk : chunks) {
-      new Abandoned{std::move(chunk.list_enc), std::move(chunk.readback), std::move(chunk.completed)};
+      new Abandoned{std::move(chunk.list_enc), std::move(chunk.readback), std::move(chunk.completed),
+                    std::move(chunk.mtl4)};
       chunk.list_enc.reset();
       chunk.completed = {};
     }
+    (void)mtl4_.release();
     return;
   }
   // what was committed runs to its end, with its completions
@@ -282,13 +302,20 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
 
   capture_state.frame(device, chunk.frame_);
 
-  auto cmdbuf = commandQueue.commandBuffer();
-  chunk.attached_cmdbuf = cmdbuf;
-  if (chunk.resource_initializer_event_id) {
-    cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
+  uint64_t began = 0;
+  auto encode = [&](auto target) {
+    if (chunk.resource_initializer_event_id)
+      target.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
+    began = profile_ ? diag::Now() : 0;
+    chunk.encode(target, this->argument_encoding_ctx, encoding_cancelled_);
+  };
+  if (mtl4_) {
+    // commits what it encodes, the last of it as the chunk ends
+    encode(gw2::Mtl4Encoding(*mtl4_, chunk.mtl4));
+  } else {
+    chunk.attached_cmdbuf = commandQueue.commandBuffer();
+    encode(WMT::CommandBuffer(chunk.attached_cmdbuf));
   }
-  auto began = profile_ ? diag::Now() : 0;
-  chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx, encoding_cancelled_);
   if (encoding_cancelled_ || stopped.load(std::memory_order_acquire))
     return;
   if (profile_)
@@ -298,10 +325,15 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     device.sampleTimestamps(buffer.cpu_begin, buffer.gpu_begin);
     buffer.committed = diag::Now();
   }
-  FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_,
-               chunk.attached_cmdbuf.handle);
-  // not `cmdbuf`, which a split has committed already
-  Commit(chunk.attached_cmdbuf);
+  if (mtl4_) {
+    FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu has committed %llu Metal 4 and %llu Metal 3 command buffers", this,
+                 seq, uint64_t(chunk.mtl4.buffers.size()), uint64_t(chunk.mtl4.handoffs.size()));
+  } else {
+    FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_,
+                 chunk.attached_cmdbuf.handle);
+    // not the one it began with, which a split has committed already
+    Commit(chunk.attached_cmdbuf);
+  }
   if (d3d11_stats::Enabled() && chunk.signal_frame_latency_fence_ != ~0ull)
     LogEncodeTotals();
 
@@ -387,30 +419,34 @@ CommandQueue::WaitForFinishThread() {
     if (stopped.load())
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
-    if (chunk.split_cmdbuf && (profile_ || chunk.split_cmdbuf.status() <= WMTCommandBufferStatusScheduled))
-      chunk.split_cmdbuf.waitUntilCompleted();
-    if (profile_ || chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
-      chunk.attached_cmdbuf.waitUntilCompleted();
+    if (mtl4_) {
+      mtl4_->Wait(chunk.mtl4);
+      if (chunk.readback.mtl4_timestamp && !chunk.mtl4.Failed())
+        chunk.readback.mtl4_timestamp->Completed();
+    } else {
+      if (chunk.split_cmdbuf && (profile_ || chunk.split_cmdbuf.status() <= WMTCommandBufferStatusScheduled))
+        chunk.split_cmdbuf.waitUntilCompleted();
+      if (profile_ || chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled)
+        chunk.attached_cmdbuf.waitUntilCompleted();
     }
     auto completed = profile_ ? diag::Now() : 0;
-    FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu completes, status %llu", this, internal_seq,
-           uint64_t(chunk.attached_cmdbuf.status()));
-    for (auto &cmdbuf : {std::ref(chunk.split_cmdbuf), std::ref(chunk.attached_cmdbuf)}) {
-      if (!cmdbuf.get())
-        continue;
-      if (cmdbuf.get().status() == WMTCommandBufferStatusError) {
-        ERR("Device error at frame ", chunk.frame_, ": ", cmdbuf.get().error().description().getUTF8String());
+    chunk.forEachCommandBuffer([&](auto &cmdbuf, bool last) {
+      const auto status = cmdbuf.status();
+      if (last)
+        FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu completes, status %llu", this, internal_seq, uint64_t(status));
+      if (status == WMTCommandBufferStatusError) {
+        ERR("Device error at frame ", chunk.frame_, ": ", cmdbuf.error().description().getUTF8String());
         // the first: Metal fails the command buffers after a fault too
-        static bool dumped;
-        if (!std::exchange(dumped, true))
+        static std::atomic_flag dumped;
+        if (!dumped.test_and_set())
           WMTFlightDump("a command buffer error");
       }
-      if (auto logs = cmdbuf.get().logs()) {
-        for (auto &log : logs.elements()) {
-          ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
-        }
-      }
-    }
+      // Metal 4 has none
+      if constexpr (requires { cmdbuf.logs(); })
+        if (auto logs = cmdbuf.logs())
+          for (auto &log : logs.elements())
+            ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
+    });
 
     if (profile_) {
       auto &buffer = profile_->buffers[internal_seq % kCommandChunkCount];
@@ -421,11 +457,18 @@ CommandQueue::WaitForFinishThread() {
         auto &clock = clocks.emplace_back(samples.used, ~uint64_t(0));
         if (samples.buffer)
           samples.buffer.resolveCounterRange(0, samples.used, clock.data(), clock.size() * sizeof(uint64_t));
+        if (mtl4_)
+          for (auto &time : clock)
+            time = gw2::TimestampNanoseconds(time, mtl4_->timestampFrequency());
       }
+      uint64_t gpu_start_time = ~uint64_t(0), gpu_end_time = 0;
+      chunk.forEachCommandBuffer([&](auto &cmdbuf, bool) {
+        gpu_start_time = std::min<uint64_t>(gpu_start_time, cmdbuf.gpuStartTime());
+        gpu_end_time = std::max<uint64_t>(gpu_end_time, cmdbuf.gpuEndTime());
+      });
       auto lines = diag::Line("cmdbuf", profile_->id, internal_seq, buffer.committed, completed,
-                              (chunk.split_cmdbuf ? chunk.split_cmdbuf : chunk.attached_cmdbuf).gpuStartTime(),
-                              chunk.attached_cmdbuf.gpuEndTime(),
-                              buffer.submitted, buffer.passes.size(), buffer.presents, buffer.timestamps);
+                              gpu_start_time, gpu_end_time, buffer.submitted, buffer.passes.size(), buffer.presents,
+                              buffer.timestamps);
       lines += diag::Line("calibration", profile_->id, internal_seq, buffer.cpu_begin, buffer.gpu_begin, cpu_end, gpu_end);
       for (auto &pass : buffer.passes) {
         auto line = diag::Line("pass", profile_->id, internal_seq, pass.id, pass.kind, pass.encoding, pass.runs);
@@ -438,6 +481,7 @@ CommandQueue::WaitForFinishThread() {
       }
       diag::Write(lines);
       chunk.readback.timestamp.reset();
+      chunk.readback.mtl4_timestamp.reset();
       for (auto &samples : buffer.samples)
         if (samples.buffer)
           timestamp_samples.Return(std::move(samples.buffer));
@@ -453,13 +497,12 @@ CommandQueue::WaitForFinishThread() {
       WARN("Omitted indirect mesh draw (GS) because of too many object threadgroups (", omitted,
            "); later indirect draws reserve parts for this many");
     }
-    if (d3d11_stats::Enabled() && chunk.split_cmdbuf)
-      d3d11_stats::gpu.Completed(this, false, chunk.split_cmdbuf.gpuStartTime(), chunk.split_cmdbuf.gpuEndTime());
     if (d3d11_stats::Enabled())
-      d3d11_stats::gpu.Completed(
-          this, chunk.signal_frame_latency_fence_ != ~0ull, chunk.attached_cmdbuf.gpuStartTime(),
-          chunk.attached_cmdbuf.gpuEndTime()
-      );
+      chunk.forEachCommandBuffer([&](auto &cmdbuf, bool last) {
+        d3d11_stats::gpu.Completed(
+            this, last && chunk.signal_frame_latency_fence_ != ~0ull, cmdbuf.gpuStartTime(), cmdbuf.gpuEndTime()
+        );
+      });
     if (chunk.completed)
       chunk.completed();
     if (chunk.signal_frame_latency_fence_ != ~0ull)

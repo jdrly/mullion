@@ -26,6 +26,8 @@
 // - the set's owner holds the Metal object until its removal is committed, so its handle names nothing else before that
 // - what the set can't or shouldn't hold is spilled: it has no ticket and keeps its useResource
 //   (HeldByResidencySet)
+//
+// MULLION_METAL4=1 (mullion_gw2_mtl4.hpp) has the set on its Metal 4 queue whether or not MULLION_RESIDENCY_SET asks
 namespace mullion::gw2 {
 
 class DeviceResidency;
@@ -61,8 +63,9 @@ public:
   }
 
   // whether `queue` has the set from here on: not where Metal made none, nor on another device than the first queue's
+  template <typename Queue>
   bool
-  Attach(WMT::Device device, WMT::CommandQueue queue) {
+  Attach(WMT::Device device, Queue queue) {
     std::lock_guard lock(set_mutex_);
     if (!asked_) {
       asked_ = true;
@@ -74,6 +77,12 @@ public:
       return false;
     queue.addResidencySet(set_);
     return true;
+  }
+
+  // for a queue that has it: a Metal 4 command buffer names the sets it uses
+  WMT::ResidencySet
+  Set() const {
+    return set_;
   }
 
   // gives an empty `ticket` for the allocation, which is in the set from the next Commit on. false for a null one
@@ -134,6 +143,18 @@ public:
     if (!adds.empty() || !removes.empty())
       set_.commit();
     applied_.store(listed, std::memory_order_release);
+  }
+
+  // calls `each` with a function that says whether an allocation is in the set from the next Commit on. it stays there
+  // while the asking chunk retains it, as its tickets go with it
+  template <typename Each>
+  void
+  Ask(Each &&each) {
+    std::lock_guard lock(mutex_);
+    each([&](obj_handle_t allocation) {
+      auto found = entries_.find(allocation);
+      return found != entries_.end() && found->second.tickets;
+    });
   }
 
   struct Totals {
@@ -214,8 +235,9 @@ public:
   }
 
   // whether the queue has the set (DeviceResidency::Attach)
+  template <typename Queue>
   bool
-  Attach(DeviceResidency &residency, WMT::Device device, WMT::CommandQueue queue) {
+  Attach(DeviceResidency &residency, WMT::Device device, Queue queue) {
     if (residency.Attach(device, queue))
       residency_ = &residency;
     return residency_;

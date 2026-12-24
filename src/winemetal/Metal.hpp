@@ -972,6 +972,11 @@ public:
   encodeCommands(const wmtcmd_blit_nop *head) {
     MTL4CommandEncoder_encodeCommands(handle, WMTMetal4Blit, reinterpret_cast<const wmtcmd_base *>(head));
   }
+  // each command says which of its operands a residency set of the queue's holds (WMTBlitHeldOperands)
+  void
+  encodeHeldCommands(const wmtcmd_blit_nop *head) {
+    MTL4CommandEncoder_encodeCommands(handle, WMTMetal4BlitHeld, reinterpret_cast<const wmtcmd_base *>(head));
+  }
   void
   encodeCommands(const wmtcmd_accelerationstructure_nop *head) {
     MTL4CommandEncoder_encodeCommands(
@@ -1115,6 +1120,10 @@ public:
     MTL4CommandBuffer_present(handle, drawable, after);
   }
   void
+  presentDrawableWithDeadline(MetalDrawable drawable, double deadline) {
+    MTL4CommandBuffer_present(handle, drawable, -deadline);
+  }
+  void
   encodeSpatialScale(FXSpatialScaler scaler, Texture color, Texture output, Fence fence) {
     MTL4CommandBuffer_encodeSpatialScale(handle, scaler, color, output, fence);
   }
@@ -1162,6 +1171,12 @@ public:
   void
   waitForEvent(Event event, uint64_t value) {
     MTL4CommandQueue_event(handle, event.handle, value, true);
+  }
+
+  // MTL4CommandQueue has the method by MTLCommandQueue's name
+  void
+  addResidencySet(ResidencySet residency_set) {
+    MTLCommandQueue_addResidencySet(handle, residency_set.handle);
   }
 };
 
