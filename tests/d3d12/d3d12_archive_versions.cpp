@@ -1,9 +1,10 @@
 // contract: a program's pipeline archive holds the pipelines of the converter version that runs and of no other. no
 // version finds a pipeline another one archived, and a device reads every file of the archive when it starts and
-// keeps what Metal loads of it: so its files name the version that wrote them (ShaderCacheVersion, AIRCONV_VERSION above a hash of the converter), and a device removes
-// the files of other versions, those named before versions had their own among them, before it reads any. it then
-// opens only its own version's files, and finds its pipeline in them. the files of the other versions here are
-// copies of this version's own, which Metal would read as well as the originals.
+// keeps what Metal loads of it: so its files name the version that wrote them (ShaderCacheVersion, AIRCONV_VERSION
+// above a hash of the converter), and a device removes the files of other versions, those named before versions had
+// their own among them, before it reads any. it then opens only its own version's files, and finds its pipeline in
+// them. the files of the other versions here are copies of this version's own, which Metal would read as well as the
+// originals.
 #include "d3d12_test.hpp"
 #include "../../src/airconv/airconv_public.h"
 #include "../../src/winemetal/winemetal.h"

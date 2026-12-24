@@ -48,8 +48,9 @@ PixelShaderOutputFormats(
 std::string ShaderCacheDirectory();
 
 // the version the shader store is opened with, which names its file and its table, and D3D12's pipeline archives and
-// libraries: AIRCONV_VERSION in the top 16 bits, and below it 48 bits of SHA-1 over the converter's codegen id (MULLION_CODEGEN_ID, tools/codegen_id.py) and the
-// macOS version. another converter, LLVM, Metal compiler or macOS finds none of what this one stored
+// libraries: AIRCONV_VERSION in the top 16 bits, and below it 48 bits of SHA-1 over the converter's codegen id
+// (MULLION_CODEGEN_ID, tools/codegen_id.py) and the macOS version. another converter, LLVM, Metal compiler or macOS
+// finds none of what this one stored
 uint64_t ShaderCacheVersion();
 
 // what SM50Initialize reports of a shader, which a pipeline reads before any of its functions is converted
