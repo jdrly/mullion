@@ -1,0 +1,12 @@
+# a stencil clear in a pass smaller than the view leaves the rest of the view
+# family native
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -4005,7 +4005,6 @@
+       if (has_other_attachment && !render->rasterless && !render->use_visibility_result &&
+           !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) &&
+           render->stencil.attachment.ptr() == &dsv_view && render->cmd_head.next.ptr != nullptr &&
+-          render->render_target_width == AttachmentDesc.Width && render->render_target_height == AttachmentDesc.Height &&
+           render->render_target_array_length <= 1 && AttachmentDesc.Texture->arrayLength(AttachmentDesc.View) <= 1 &&
+           render->viewports + 1 <= WMT::kPassRectangles && render->scissors + 1 <= WMT::kPassRectangles) {
+         std::array<WMTPixelFormat, 8> color_formats{};
