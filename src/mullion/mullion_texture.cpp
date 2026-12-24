@@ -501,13 +501,18 @@ D3D11TexturePool::KeyOf(const WMTTextureInfo &info, Flags<TextureAllocationFlag>
 }
 
 Rc<TextureAllocation>
+D3D11TexturePool::reuse(Texture &texture, Flags<TextureAllocationFlag> flags) {
+  auto reused = take(KeyOf(texture.allocationInfo(flags, WMTTextureUsageUnknown), flags));
+  if (!reused)
+    return nullptr;
+  std::vector<TextureViewRef> retired;
+  texture.rename(std::move(reused), retired);
+  return texture.current();
+}
+
+Rc<TextureAllocation>
 D3D11TexturePool::allocate(Texture &texture, Flags<TextureAllocationFlag> flags) {
   auto info = texture.allocationInfo(flags, WMTTextureUsageUnknown);
-  if (auto reused = take(KeyOf(info, flags))) {
-    std::vector<TextureViewRef> retired;
-    texture.rename(std::move(reused), retired);
-    return texture.current();
-  }
   auto allocation = texture.allocate(flags);
   // WMTSizeAndAlign has 32 bits, enough for this many texels of 16 bytes and their mipmaps
   constexpr uint64_t most = 1ull << 27;
@@ -543,11 +548,12 @@ D3D11TexturePool::evict(std::list<Parked> &freed) {
 
 bool
 D3D11TexturePool::recycle(TextureAllocation *allocation) {
-  if (allocation->recycle_size > limit_ || memory::Short(device_))
+  if (allocation->recycle_size > limit_)
     return false;
   std::list<Parked> freed;
   std::lock_guard<mullion::mutex> lock(mutex_);
-  if (closed_)
+  // an allocation may outlive the device, which is asked nothing once the pool is closed
+  if (closed_ || memory::Short(device_))
     return false;
   // the last reference went: this one holds it again
   parked_.push_back({Rc<TextureAllocation>(allocation), std::max<uint64_t>(GetTickCount64(), 1)});
@@ -584,14 +590,15 @@ D3D11TexturePool::take(const Key &key) {
   return nullptr;
 }
 
-void
+uint64_t
 D3D11TexturePool::age(uint64_t age) {
   // goes after the lock, as its allocations' frees change the residency set
   std::list<Parked> freed;
   std::lock_guard<mullion::mutex> lock(mutex_);
-  const uint64_t now = GetTickCount64();
+  const uint64_t now = GetTickCount64(), before = bytes_;
   while (!parked_.empty() && (!age || now - parked_.front().at > age))
     evict(freed);
+  return before - bytes_;
 }
 
 void

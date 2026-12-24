@@ -27,6 +27,10 @@
 
 namespace mullion {
 
+// a macro below that finds no room flushes and starts the block again, which one flush leaves room for. a second
+// failure is Metal making no buffer
+#define WITH_ROOM for (int attempt = 0; attempt < 2; attempt++)
+
 #define ALLOC_BLIT(type, cmd)                                                                                          \
   type *cmd = nullptr;                                                                                                 \
   if (!allocateBlit(&cmd)) {                                                                                           \
@@ -83,7 +87,7 @@ uint64_t
 ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uint64_t length) {
   std::lock_guard<mullion::mutex> lock(mutex_);
 
-  do {
+  WITH_ROOM {
     RETAIN(buffer);
     ALLOC_BLIT(wmtcmd_blit_fillbuffer, fill);
     fill->type = WMTBlitCommandFillBuffer;
@@ -91,8 +95,8 @@ ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uin
     fill->offset = offset;
     fill->length = length;
     fill->value = 0;
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -105,7 +109,7 @@ ResourceInitializer::initDepthStencilWithZero(
   auto height_sub = std::max(1u, texture->height() >> level);
 
   std::lock_guard<mullion::mutex> lock(mutex_);
-  do {
+  WITH_ROOM {
     RETAIN(allocation);
     ALLOC_CLEAR(info);
 
@@ -128,8 +132,8 @@ ResourceInitializer::initDepthStencilWithZero(
       info->stencil.slice = slice;
       info->stencil.level = level;
     }
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -142,7 +146,7 @@ ResourceInitializer::initRenderTargetWithZero(
   auto height_sub = std::max(1u, texture->height() >> level);
 
   std::lock_guard<mullion::mutex> lock(mutex_);
-  do {
+  WITH_ROOM {
     RETAIN(allocation);
     ALLOC_CLEAR(info);
 
@@ -155,8 +159,8 @@ ResourceInitializer::initRenderTargetWithZero(
     info->colors[0].store_action = WMTStoreActionStore;
     info->colors[0].slice = slice;
     info->colors[0].level = level;
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -208,7 +212,7 @@ ResourceInitializer::initWithZero(
 
   std::lock_guard<mullion::mutex> lock(mutex_);
 
-  do {
+  WITH_ROOM {
     ALLOC_ZERO(zero, total_bytes_needed);
     RETAIN(allocation);
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
@@ -223,8 +227,8 @@ ResourceInitializer::initWithZero(
     copy->slice = slice;
     copy->level = level;
     copy->origin = {0, 0, 0};
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -277,7 +281,7 @@ ResourceInitializer::initWithData(
   size_t total_bytes_needed = bytes_per_image_needed * depth_sub;
 
   std::lock_guard<mullion::mutex> lock(mutex_);
-  do {
+  WITH_ROOM {
     RETAIN(allocation);
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
     ALLOC_GPU(temp, total_bytes_needed);
@@ -318,8 +322,8 @@ ResourceInitializer::initWithData(
     copy->slice = slice;
     copy->level = level;
     copy->origin = {0, 0, 0};
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -339,7 +343,7 @@ ResourceInitializer::initDepthStencilWithData(
   size_t stencil_bytes_per_image = stencil_bytes_per_row * height_sub;
 
   std::lock_guard<mullion::mutex> lock(mutex_);
-  do {
+  WITH_ROOM {
     RETAIN(allocation);
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, depth_copy);
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, stencil_copy);
@@ -395,8 +399,8 @@ ResourceInitializer::initDepthStencilWithData(
     stencil_copy->level = level;
     stencil_copy->origin = {0, 0, 0};
     stencil_copy->options = WMTBlitOptionStencilFromDepthStencil;
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }

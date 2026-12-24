@@ -432,14 +432,16 @@ public:
   // change of the bytes held
   D3D11TexturePool(WMT::Device device, WMT::Event uploads, std::function<void(int64_t)> &&pooled);
 
-  // an allocation for `texture`, which has had none: the latest released of its description, or a new one, which comes
-  // here when it is released
+  // the latest released allocation of the description of `texture`, which has had none, or null. it takes no new memory
+  Rc<TextureAllocation> reuse(Texture &texture, Flags<TextureAllocationFlag> flags);
+  // a new one, which comes here when it is released
   Rc<TextureAllocation> allocate(Texture &texture, Flags<TextureAllocationFlag> flags);
   // of an allocation whose last reference went, which no command in flight but an upload names any more (commands
   // retain what they use: ArgumentEncodingContext::retainAllocation). true where the pool holds a reference again
   bool recycle(TextureAllocation *allocation);
-  // gives back what was pooled before `age` milliseconds ago, everything with 0
-  void age(uint64_t age);
+  // gives back what was pooled before `age` milliseconds ago, everything with 0, and says how many bytes that is. Metal
+  // has them back at the residency set's next commit
+  uint64_t age(uint64_t age);
   void age();
   // the device goes: nothing more is pooled
   void close();

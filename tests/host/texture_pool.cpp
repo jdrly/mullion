@@ -54,7 +54,7 @@ static obj_handle_t next = 100;
 static unsigned made, changed, commits, asked;
 static std::atomic<uint64_t> uploaded, limit;
 static std::atomic<int64_t> pooled;
-static std::atomic<bool> pressed, refused;
+static std::atomic<bool> pressed, refused, gone; // gone: the device
 
 static obj_handle_t
 Make(Object object = {}) {
@@ -218,6 +218,7 @@ mullion::memory::Limit(WMT::Device) {
 }
 bool
 mullion::memory::Short(WMT::Device) {
+  EXPECT(!gone);
   return pressed;
 }
 bool
@@ -231,7 +232,7 @@ struct Fixture {
 
   Fixture(uint64_t bytes = 1 << 20) {
     made = changed = commits = asked = 0;
-    uploaded = 0, limit = bytes, pressed = refused = false;
+    uploaded = 0, limit = bytes, pressed = refused = gone = false;
     residency = DeviceResidency::Create(Device());
     WMT::Event uploads;
     uploads.handle = kUploads;
@@ -268,7 +269,10 @@ struct Fixture {
       const WMTTextureInfo &info, uint64_t upload = 0, Flags<Flag> flags = {Flag::GpuPrivate, Flag::ShaderReadonly}
   ) {
     Rc<Texture> texture = new Texture(info, Device(), residency);
-    texture->rename(pool->allocate(*texture, flags));
+    auto allocation = pool->reuse(*texture, flags);
+    if (!allocation)
+      allocation = pool->allocate(*texture, flags);
+    texture->rename(std::move(allocation));
     texture->current()->recycle_upload = upload;
     return texture;
   }
@@ -421,7 +425,7 @@ Age() {
   EXPECT(Member(old_metal));
   f.residency->Commit();
   EXPECT(!Exists(old_metal) && Member(young_metal) && commits == 2);
-  f.pool->age(0);
+  EXPECT(f.pool->age(0) == 32 * 32 * 4 && !f.pool->age(0));
   f.residency->Commit();
   EXPECT(!Exists(young_metal) && !pooled);
 }
@@ -461,6 +465,7 @@ Teardown() {
     EXPECT(!pooled && f.pool.use_count() == 2);
     f.pool.reset();
     f.residency.reset();
+    gone = true;
     EXPECT(Exists(Metal(alive)));
     alive = nullptr;
   }

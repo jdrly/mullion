@@ -2,14 +2,14 @@
 # family native
 --- a/src/mullion/mullion_texture.cpp
 +++ b/src/mullion/mullion_texture.cpp
-@@ -504,8 +504,8 @@
- D3D11TexturePool::allocate(Texture &texture, Flags<TextureAllocationFlag> flags) {
-   auto info = texture.allocationInfo(flags, WMTTextureUsageUnknown);
-   if (auto reused = take(KeyOf(info, flags))) {
--    std::vector<TextureViewRef> retired;
--    texture.rename(std::move(reused), retired);
-+    reused->descriptor = &texture;
-+    texture.rename(std::move(reused));
-     return texture.current();
-   }
-   auto allocation = texture.allocate(flags);
+@@ -505,8 +505,8 @@ D3D11TexturePool::reuse(Texture &texture
+   auto reused = take(KeyOf(texture.allocationInfo(flags, WMTTextureUsageUnknown), flags));
+   if (!reused)
+     return nullptr;
+-  std::vector<TextureViewRef> retired;
+-  texture.rename(std::move(reused), retired);
++  reused->descriptor = &texture;
++  texture.rename(std::move(reused));
+   return texture.current();
+ }
+ 

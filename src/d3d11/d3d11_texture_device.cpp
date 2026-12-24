@@ -556,16 +556,19 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     return E_INVALIDARG;
   }
   info.usage = WMTTextureUsage(info.usage | usage);
-  // the allocation stays within the working set where going past it panics the kernel (mullion_memory.hpp)
-  auto metal = pDevice->GetMTLDevice();
-  auto admitted = [&] { return memory::Admit(metal, [&] { return metal.heapTextureSizeAndAlign(info).size; }); };
-  if (!admitted()) {
-    // what the pool holds counts as well: it goes at the commit that takes it out of the set
-    pDevice->texture_pool->age(0);
+  auto &pool = pDevice->texture_pool;
+  // a new allocation stays within the working set where going past it panics the kernel (mullion_memory.hpp), which what
+  // the pool holds counts towards
+  auto admit = [&] {
+    auto metal = pDevice->GetMTLDevice();
+    auto fits = [&] { return memory::Admit(metal, [&] { return metal.heapTextureSizeAndAlign(info).size; }); };
+    if (fits())
+      return true;
+    if (!pool->age(0))
+      return false;
     pDevice->GetMullionDevice().residency()->Commit();
-    if (!admitted())
-      return E_OUTOFMEMORY;
-  }
+    return fits();
+  };
   // a renamed texture would leave the Direct3D 12 resource Direct3D 11 on 12 makes of it
   bool single_subresource = info.mipmap_level_count == 1 && info.array_length == 1 &&
                             !(finalDesc.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) && !pDevice->shares_with_d3d12;
@@ -646,6 +649,8 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
       flags.set(TextureAllocationFlag::ShaderReadonly);
     flags.set(TextureAllocationFlag::Shared);
+    if (!admit())
+      return E_OUTOFMEMORY;
     auto allocation = texture->allocate(flags);
 
     mach_port_t mach_port = allocation->machPort;
@@ -735,6 +740,8 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)
     flags.set(TextureAllocationFlag::GpuReadonly);
   if (single_subresource && (finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL)) {
+    if (!admit())
+      return E_OUTOFMEMORY;
     Rc<RenamableTexturePool> renamable = new RenamableTexturePool(texture.ptr(), 32, flags);
     HRESULT hr = initialize(renamable->getNext(0));
     if (FAILED(hr))
@@ -747,9 +754,13 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     static const bool pooling = env::getEnvVar("MULLION_D3D11_TEXTURE_POOL") != "0";
     const bool recyclable = pooled && pooling && !(finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL) &&
                             !finalDesc.CPUAccessFlags && !texture->chroma && !pDevice->shares_with_d3d12;
-    auto &pool = pDevice->texture_pool;
     pool->age();
-    auto allocation = recyclable ? pool->allocate(*texture, flags) : texture->allocate(flags);
+    auto allocation = recyclable ? pool->reuse(*texture, flags) : nullptr;
+    if (!allocation) {
+      if (!admit())
+        return E_OUTOFMEMORY;
+      allocation = recyclable ? pool->allocate(*texture, flags) : texture->allocate(flags);
+    }
     HRESULT hr = initialize(std::move(allocation));
     if (FAILED(hr))
       return hr;
