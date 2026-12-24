@@ -21,6 +21,7 @@
 #include "mullion_memory.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_enumerable.hpp"
+#include "d3d11_gw2_ds.hpp"
 #include "d3d11_view.hpp"
 #include "mullion_dynamic.hpp"
 #include "mullion_fence.hpp"
@@ -403,6 +404,10 @@ public:
     if (!ppView) {
       return S_FALSE;
     }
+    // a clear may be renaming a depth stencil texture on the encoding thread
+    std::unique_lock lock(ds::format_view_mutex, std::defer_lock);
+    if (renamable_ && texture->castsWithoutFormatView(descriptor.format))
+      lock.lock();
     if (!this->m_parent->PrepareFormatView(texture, descriptor.format))
       return E_OUTOFMEMORY;
     *ppView = ref(new TextureSRV(descriptor, &finalDesc, this, this->m_parent));
@@ -545,9 +550,9 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
                                     WMTTextureUsage usage = WMTTextureUsageUnknown) {
   WMTTextureInfo info{};
   typename tag::DESC1 finalDesc;
-  // a texture the device alone uses, of no depth stencil (renamed whole: RenamableTexturePool), can move to an
-  // allocation with Metal's format view at its first view of another layout (Texture::deferFormatView)
-  bool movable = pDesc->Usage == D3D11_USAGE_DEFAULT && !(pDesc->BindFlags & D3D11_BIND_DEPTH_STENCIL) &&
+  // a texture the device alone uses can move to an allocation with Metal's format view at its first view of another
+  // layout (Texture::deferFormatView), a depth stencil one too with MULLION_DEPTH_COMPRESS (ds::FormatViewOf)
+  bool movable = pDesc->Usage == D3D11_USAGE_DEFAULT &&
                  !(pDesc->MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
                                        D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)) &&
                  !pDevice->shares_with_d3d12;

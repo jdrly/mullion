@@ -99,7 +99,7 @@ public:
     if (depth_stencil_format != WMTPixelFormatInvalid) {
       info.depth_pixel_format = depth_stencil_format;
     }
-    if (DepthStencilPlanarFlags(depth_stencil_format) & 2) {
+    if ((DepthStencilPlanarFlags(depth_stencil_format) & 2) && !description->OmitStencil) {
       info.stencil_pixel_format = depth_stencil_format;
     }
 

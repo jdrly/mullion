@@ -27,6 +27,7 @@
 #include "d3d11_annotation.hpp"
 #include "mullion_geometry.hpp"
 #include "d3d11_context.hpp"
+#include "d3d11_context_impl.hpp"
 #include "d3d11_device_child.hpp"
 #include "d3d11_enumerable.hpp"
 #include "d3d11_interfaces.hpp"
@@ -34,12 +35,15 @@
 #include "d3d11_private.h"
 #include "d3d11_context_state.hpp"
 #include "d3d11_device.hpp"
+#include "d3d11_gw2_ds.hpp"
 #include "d3d11_pipeline.hpp"
 #include "d3d11_query.hpp"
 #include "mullion_buffer.hpp"
 #include "mullion_context.hpp"
+#include "mullion_diag.hpp"
 #include "mullion_format.hpp"
 #include "mullion_info.hpp"
+#include "mullion_memory.hpp"
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_staging.hpp"
 #include "d3d11_resource.hpp"
@@ -1364,27 +1368,19 @@ public:
     if (!pDstResource)
       return;
 
+    if (UpdateMappedBuffer(pDstResource, pDstBox, pSrcData, CopyFlags))
+      return;
+
     BlitObject Dst(device, pDstResource);
 
     if (Dst.Dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
       // Windows leaves a staging buffer as it was (Wine's test_staging_buffers); a dynamic one is updated
       if (Dst.BufferDesc.Usage == D3D11_USAGE_STAGING)
         return;
-      uint32_t copy_offset = 0;
-      uint32_t copy_len = Dst.BufferDesc.ByteWidth;
-      if (pDstBox) {
-        if (pDstBox->right <= pDstBox->left) {
-          return;
-        }
-        copy_offset = pDstBox->left;
-        copy_len = pDstBox->right - copy_offset;
-      }
-      // D3D11.3 5.3.4.3.1 drops partial constant updates without flags or full-constant alignment.
-      constexpr UINT constant_bytes = sizeof(float) * D3D11_COMMONSHADER_CONSTANT_BUFFER_COMPONENTS;
-      if ((Dst.BufferDesc.BindFlags & D3D11_BIND_CONSTANT_BUFFER) &&
-          ((copy_offset % constant_bytes) || (copy_len % constant_bytes) ||
-           ((copy_offset || copy_len != Dst.BufferDesc.ByteWidth) &&
-            !(CopyFlags & (D3D11_COPY_DISCARD | D3D11_COPY_NO_OVERWRITE)))))
+      const auto [path, copy_offset, copy_len] = PlanBufferUpdate(
+          Dst.BufferDesc.ByteWidth, pDstBox, Dst.BufferDesc.BindFlags, CopyFlags
+      );
+      if (path == update::Path::Drop)
         return;
       UINT buffer_len = 0;
       UINT unused_bind_flag = 0;
@@ -1392,13 +1388,13 @@ public:
         // renamed or written in order with the commands: nothing on it goes before the open render pass after this
         WrittenInPass(GetResourceCommon(pDstResource));
         D3D11_MAPPED_SUBRESOURCE mapped;
-        if ((CopyFlags & D3D11_COPY_DISCARD) || (copy_len == buffer_len && copy_offset == 0)) {
+        if (path == update::Path::Discard) {
           MapResource(pDstResource, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
           auto [allocation, sub] = GetDynamicBufferAllocation(dynamic);
           allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
           return;
         }
-        if (CopyFlags & D3D11_COPY_NO_OVERWRITE) {
+        if (path == update::Path::NoOverwrite) {
           MapResource(pDstResource, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped);
           auto [allocation, sub] = GetDynamicBufferAllocation(dynamic);
           allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
@@ -3574,7 +3570,7 @@ public:
     }
 
     if (should_invalidate_pass) {
-      InvalidateCurrentPass();
+      InvalidateCurrentPass(false, false);
     }
   }
 
@@ -3986,6 +3982,64 @@ public:
         for (const auto &[slot, entry] : stage.SRVs)
           if (entry.SRV->resource_.ptr() == resource)
             stage.SRVs.set_dirty(slot);
+    }
+  }
+
+  // both contexts' states hold the command queue: only a deferred context's records into a list, on any thread, where a
+  // chunk's sequence id and a dynamic buffer's current name say nothing of when the list runs
+  static constexpr bool kIsImmediate = !requires(ContextInternalState &state) { state.current_cmdlist; };
+  static_assert(kIsImmediate == std::is_same_v<mutex_t, d3d11_device_mutex>);
+
+  static_assert(update::kNoOverwrite == D3D11_COPY_NO_OVERWRITE && update::kDiscard == D3D11_COPY_DISCARD);
+
+  static update::Buffer
+  PlanBufferUpdate(UINT size, const D3D11_BOX *box, UINT bind_flags, UINT copy_flags) {
+    return update::PlanBuffer(
+        size, box ? box->left : 0, box ? box->right : size, bind_flags & D3D11_BIND_CONSTANT_BUFFER, copy_flags
+    );
+  }
+
+  static bool
+  MapsFast() {
+    static const bool fast = env::getEnvVar("MULLION_MAP_FAST") == "1";
+    return fast;
+  }
+
+  // MULLION_MAP_FAST (off unless 1, read once): an update of a buffer the CPU renames, on the immediate context, in one
+  // call: what UpdateSubresource1 does through a map, without the resource's description, a second lookup and the map's
+  // dispatch. false where it is not such an update, which has then done nothing
+  bool
+  UpdateMappedBuffer(ID3D11Resource *pResource, const D3D11_BOX *pBox, const void *pSrcData, UINT CopyFlags) {
+    if constexpr (kIsImmediate) {
+      if (!MapsFast())
+        return false;
+      UINT size = 0, bind_flags = 0;
+      auto dynamic = GetDynamicBuffer(pResource, &size, &bind_flags);
+      if (!dynamic || (pBox && pBox->right > size))
+        return false;
+      auto plan = PlanBufferUpdate(size, pBox, bind_flags, CopyFlags);
+      if (plan.path == update::Path::Drop)
+        return true;
+      if (plan.path == update::Path::Copy)
+        return false;
+      auto resource = GetResourceCommon(pResource);
+      WrittenInPass(resource);
+      update::WriteDynamic(
+          *dynamic, plan, pSrcData,
+          [&](uint32_t next) {
+            DirtyBindingsOf(resource, bind_flags);
+            EmitST([allocation = dynamic->immediateName(), next](ArgumentEncodingContext &enc) {
+              allocation->useSuballocation(next);
+            });
+          },
+          [&] {
+            D3D11_MAPPED_SUBRESOURCE mapped;
+            return SUCCEEDED(MapResource(pResource, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped));
+          }
+      );
+      return true;
+    } else {
+      return false;
     }
   }
 
@@ -5250,11 +5304,21 @@ public:
           InvalidateCurrentPass(true);
           UseWrappedSubresource(cmd.pSrc, cmd.SrcSubresource, false);
           UseCopyDestination(staging_dst);
-          EmitOP([src_ = std::move(src), dst_ = std::move(staging_dst),
-                  cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
+          EmitOP([src_ = std::move(src), dst_ = std::move(staging_dst), cmd = std::move(cmd),
+                  device = device->GetMTLDevice()](ArgumentEncodingContext &enc) {
+            uint32_t level = cmd.Src.MipLevel, slice = cmd.Src.ArraySlice;
+            auto copy_src = src_;
+            if (AwaitsFormatView(src_)) {
+              copy_src = StencilReadableCopy(enc, device, src_, level, slice);
+              level = slice = 0;
+              if (!copy_src) {
+                ERR("CopyTexture: no memory to read a depth stencil texture back");
+                return;
+              }
+            }
             enc.blit_depth_stencil_cmd.copyFromTexture(
-                src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, dst_->buffer(), 0, dst_->length, dst_->bytesPerRow,
-                dst_->bytesPerImage, cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_D24
+                copy_src, level, slice, dst_->buffer(), 0, dst_->length, dst_->bytesPerRow, dst_->bytesPerImage,
+                cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_D24
             );
           });
           promote_flush = true;
@@ -5789,16 +5853,218 @@ public:
     EmitST([](ArgumentEncodingContext &enc) { enc.splitVisibilityResult(); });
   }
 
+  // MULLION_ELIDE_UNUSED_DS and MULLION_ELIDE_UNUSED_STENCIL (off unless 1, read once): a render pass of the immediate
+  // context leaves out the depth stencil planes no draw of it tests or writes, which Metal would load and store around
+  // it. what the pass uses is known only at its end, so its commands take the pipelines of the new targets there. until
+  // those are compiled the pass runs as it is
+  using DepthStencilGroup = ds::PassGroup<MTLCompiledGraphicsPipeline, IMTLD3D11DepthStencilState>;
+  ds::PassTracker<DepthStencilGroup> ds_passes_;
+  // the pipeline bound since the last draw
+  MTLCompiledGraphicsPipeline *ds_pipeline_ = nullptr;
+
+  static_assert(ds::kDepth == D3D11_CLEAR_DEPTH && ds::kStencil == D3D11_CLEAR_STENCIL &&
+                ds::kDepth == D3D11_DSV_READ_ONLY_DEPTH && ds::kStencil == D3D11_DSV_READ_ONLY_STENCIL &&
+                ds::kCompareAlways == D3D11_COMPARISON_ALWAYS && ds::kStencilKeep == D3D11_STENCIL_OP_KEEP &&
+                ds::kDepthWriteZero == D3D11_DEPTH_WRITE_MASK_ZERO);
+
+  static ds::Switches
+  DepthStencilSwitches() {
+    static const ds::Switches switches{
+        env::getEnvVar("MULLION_ELIDE_UNUSED_DS") == "1", env::getEnvVar("MULLION_ELIDE_UNUSED_STENCIL") == "1"
+    };
+    return switches;
+  }
+
+  static bool
+  ElidesDepthStencil() {
+    if constexpr (kIsImmediate)
+      return bool(DepthStencilSwitches());
+    else
+      return false;
+  }
+
+  void
+  BeginDepthStencilPass(bool has_color) {
+    static_assert(kIsImmediate); // a list may run in several chunks, or more than once
+    auto &om = state_.OutputMerger;
+    ds::Signature signature;
+    for (unsigned i = 0; i < om.NumRTVs; i++)
+      if (auto &rtv = om.RTVs[i])
+        signature.colors[i] = {rtv->texture().ptr(), rtv->viewId(), rtv->description().DepthPlane};
+    signature.depth_stencil = {om.DSV->texture().ptr(), om.DSV->viewId(), 0};
+    signature.color_count = om.NumRTVs;
+    signature.array_length = om.ArrayLength;
+    signature.dsv_readonly = om.DSV->readonlyFlags();
+    auto format = om.DSV->pixelFormat();
+    ds_passes_.Begin(
+        signature,
+        {DepthStencilPlanarFlags(format), om.DSV->readonlyFlags(), has_color,
+         format == WMTPixelFormatDepth32Float_Stencil8},
+        ctx_state.cmd_queue.CurrentSeqId()
+    );
+  }
+
+  // the planes the draw being recorded uses, where they may differ from the last draw's
+  void
+  RecordDepthStencilUse(DepthStencilGroup &group) {
+    if (!ds_pipeline_ && !dirty_state.any(DirtyState::DepthStencilState, DirtyState::RasterizerState))
+      return;
+    IMTLD3D11DepthStencilState *state =
+        state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state;
+    D3D11_DEPTH_STENCIL_DESC desc;
+    state->GetDesc(&desc);
+    group.used |= ds::PlanesUsed(desc);
+    // Metal biases the depth a pixel shader reads only where the pass has a depth attachment
+    if (auto shader = GetManagedShader<PipelineStage::Pixel>()) {
+      auto &pixel = shader->reflection().PixelShader;
+      if (pixel.DepthOutput || (pixel.PositionDepth && !(depth_bias_ == MetalDepthBias{})))
+        group.used |= ds::kDepth;
+    }
+    group.Add(DepthStencilSwitches(), std::exchange(ds_pipeline_, nullptr), state);
+  }
+
+  // on the encoding thread, before the pass ends: an attachment left out here is not written by it (endPass)
+  static void
+  ElideDepthStencil(ArgumentEncodingContext &enc, DepthStencilGroup &group, MTLD3D11Device *device) {
+    auto &pass = *enc.currentRenderEncoder();
+    if (!group.decision)
+      group.decision = DecideDepthStencil(group, device);
+    auto &decision = *group.decision;
+    uint32_t omitted = decision.omitted;
+    if (omitted && !ds::ReplaceHandles(decision.pipelines, decision.states, [&](auto &&visit) {
+          for (auto cmd = reinterpret_cast<wmtcmd_base *>(&pass.cmd_head); cmd;
+               cmd = reinterpret_cast<wmtcmd_base *>(cmd->next.ptr)) {
+            if (cmd->type == WMTRenderCommandSetPSO)
+              visit(true, reinterpret_cast<wmtcmd_render_setpso *>(cmd)->pso);
+            else if (cmd->type == WMTRenderCommandSetDSSO)
+              visit(false, reinterpret_cast<wmtcmd_render_setdsso *>(cmd)->dsso);
+          }
+        }))
+      omitted = 0;
+    uint32_t discarded = group.Discards(DepthStencilSwitches()) & ~omitted;
+    if (discarded & ds::kDepth) {
+      pass.depth.load_action = WMTLoadActionDontCare;
+      pass.depth.store_action = WMTStoreActionDontCare;
+    }
+    if (discarded & ds::kStencil) {
+      pass.stencil.load_action = WMTLoadActionDontCare;
+      pass.stencil.store_action = WMTStoreActionDontCare;
+    }
+    if (omitted & ds::kDepth)
+      pass.depth = {};
+    if (omitted & ds::kStencil)
+      pass.stencil = {};
+    pass.dsv_planar_flags &= ~omitted;
+    pass.dsv_readonly_flags &= ~omitted;
+    if (diag::trace_encoders && (omitted || discarded))
+      Logger::info(str::format("depth stencil ", pass.render_target_width, "x", pass.render_target_height,
+                               ": planes omitted ", omitted, ", discarded ", discarded));
+  }
+
+  // nothing is left out until every pipeline of the passes has its variant: the device's cache compiles them meanwhile
+  static DepthStencilGroup::Decision
+  DecideDepthStencil(const DepthStencilGroup &group, MTLD3D11Device *device) {
+    DepthStencilGroup::Decision decision;
+    uint32_t omitted = group.Omits(DepthStencilSwitches());
+    if (!omitted)
+      return decision;
+    bool all = omitted == group.target.planes, ready = true;
+    for (auto pipeline : group.pipelines) {
+      auto variant = pipeline->ds_variants.Get(all ? ds::Variant::NoDepthStencil : ds::Variant::NoStencil, [&] {
+        auto desc = *pipeline->description;
+        if (all) {
+          desc.DepthStencilFormat = WMTPixelFormatInvalid;
+          desc.DepthUnorm24 = false;
+        } else {
+          desc.OmitStencil = true;
+        }
+        MTLCompiledGraphicsPipeline *made = nullptr;
+        device->CreateGraphicsPipeline(&desc, &made);
+        return made;
+      });
+      if (!variant || !variant->GetIsDone() || !pipeline->GetIsDone()) {
+        ready = false;
+        continue;
+      }
+      MTL_COMPILED_GRAPHICS_PIPELINE from{}, to{};
+      pipeline->GetPipeline(&from);
+      variant->GetPipeline(&to);
+      if (!from.PipelineState || !to.PipelineState)
+        ready = false;
+      else
+        decision.pipelines.Add(from.PipelineState.handle, to.PipelineState.handle);
+    }
+    if (!ready)
+      return {};
+    uint32_t planes = group.target.planes, readonly = group.target.readonly;
+    for (auto state : group.states)
+      decision.states.Add(state->GetDepthStencilState(planes, readonly).handle,
+                          state->GetDepthStencilState(planes & ~omitted, readonly & ~omitted).handle);
+    decision.omitted = omitted;
+    return decision;
+  }
+
+  // on the encoding thread: a depth stencil texture made without Metal's format view (MULLION_DEPTH_COMPRESS), which no
+  // stencil view has moved to an allocation with it (Texture::deferFormatView)
+  static bool
+  AwaitsFormatView(const Rc<Texture> &texture) {
+    return texture->pixelFormat() == WMTPixelFormatDepth32Float_Stencil8 &&
+           !(texture->usage() & WMTTextureUsagePixelFormatView) && !texture->current()->formatView;
+  }
+
+  // one subresource of such a texture in a new one whose stencil a copy can read, or null without memory for it. each
+  // time a command list runs makes its own
+  static Rc<Texture>
+  StencilReadableCopy(
+      ArgumentEncodingContext &enc, WMT::Device device, const Rc<Texture> &source, uint32_t level, uint32_t slice
+  ) {
+    WMTTextureInfo info{};
+    info.pixel_format = WMTPixelFormatDepth32Float_Stencil8;
+    info.width = std::max(1u, source->width() >> level);
+    info.height = std::max(1u, source->height() >> level);
+    info.depth = 1;
+    info.array_length = 1;
+    info.type = WMTTextureType2D;
+    info.mipmap_level_count = 1;
+    info.sample_count = 1;
+    info.usage = WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsagePixelFormatView);
+    info.options = WMTResourceStorageModePrivate;
+    if (!memory::Admit(device, [&] { return device.heapTextureSizeAndAlign(info).size; }))
+      return {};
+    Rc<Texture> copy = new Texture(info, device);
+    copy->rename(copy->allocate(TextureAllocationFlag::GpuPrivate));
+    if (!copy->current()->texture())
+      return {};
+    enc.startBlitPass();
+    auto from = enc.access(source, level, slice, ResourceAccess::Read);
+    auto to = enc.access(copy, 0, 0, ResourceAccess::Write);
+    auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
+    cmd.type = WMTBlitCommandCopyFromTextureToTexture;
+    cmd.src = from;
+    cmd.src_slice = slice;
+    cmd.src_level = level;
+    cmd.src_origin = {0, 0, 0};
+    cmd.src_size = {info.width, info.height, 1};
+    cmd.dst = to;
+    cmd.dst_slice = 0;
+    cmd.dst_level = 0;
+    cmd.dst_origin = {0, 0, 0};
+    enc.endPass();
+    return copy;
+  }
+
   /**
   Render pass can be invalidated by reasons:
   - render target changes (including depth stencil)
   All pass can be invalidated by reasons:
   - a encoder type switch
   - flush/present
+  `reads_targets` is false where nothing recorded before the next pass can read the depth stencil the last one left
+  (ds::PassTracker)
   Return value indicates if a commit happens
   */
   bool
-  InvalidateCurrentPass(bool defer_commit = false) {
+  InvalidateCurrentPass(bool defer_commit = false, bool reads_targets = true) {
     VisibilityQueryBoundary(false);
     switch (cmdbuf_state) {
     case CommandBufferState::Idle:
@@ -5813,9 +6079,17 @@ public:
       //   ctx.dsv_planar_flags = 0;
       // });
       // vro_state.endEncoder();
-      EmitST([](ArgumentEncodingContext& enc) {
-        enc.endPass();
-      });
+      if (auto group = ds_passes_.End()) {
+        EmitST([group = std::move(group), device = device](ArgumentEncodingContext &enc) {
+          ElideDepthStencil(enc, *group, device);
+          enc.endPass();
+        });
+      } else {
+        EmitST([](ArgumentEncodingContext& enc) {
+          enc.endPass();
+        });
+      }
+      ds_pipeline_ = nullptr;
       allocated_encoder_argbuf_size_ = nullptr;
       visibility_result_segments_ = 0;
       pass_scissors_ = pass_viewports_ = 0;
@@ -5845,6 +6119,9 @@ public:
       break;
     }
 
+    // after the pass ended: the caller may record a copy of its targets next, without asking again
+    if (reads_targets)
+      ds_passes_.Interrupt();
     cmdbuf_state = CommandBufferState::Idle;
     if (promote_flush && !defer_commit) {
       Commit();
@@ -5888,7 +6165,7 @@ public:
   void
   ClearRenderTargetView(D3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4]) {
     PrepareTextureUse({pRenderTargetView->texture()});
-    InvalidateCurrentPass();
+    InvalidateCurrentPass(false, false);
     UseWrappedView(pRenderTargetView, true);
     auto stored = RenderTargetColor(pRenderTargetView->pixelFormat(), ColorRGBA);
     auto clear_color = WMTClearColor{stored[0], stored[1], stored[2], stored[3]};
@@ -5907,7 +6184,10 @@ public:
     ClearFlags &= DepthStencilPlanarFlags(pDepthStencilView->pixelFormat());
     if (ClearFlags == 0)
       return;
-    InvalidateCurrentPass();
+    InvalidateCurrentPass(false, false);
+    if (ElidesDepthStencil())
+      ds_passes_.Clear(pDepthStencilView->texture().ptr(), pDepthStencilView->viewId(), ClearFlags,
+                       ctx_state.cmd_queue.CurrentSeqId());
     UseWrappedView(pDepthStencilView, true);
     auto &props = pDepthStencilView->description();
 
@@ -5915,7 +6195,15 @@ public:
           renamable = pDepthStencilView->renamable(), array_length = props.RenderTargetArrayLength,
           ClearFlags = ClearFlags & 0b11, Depth, Stencil](ArgumentEncodingContext &enc) mutable {
       if (renamable.ptr() && ClearFlags == DepthStencilPlanarFlags(texture->pixelFormat())) {
-        texture->rename(renamable->getNext(enc.currentSeqId()));
+        // the pool's allocations have no Metal format view either: a texture a stencil view moved to one that has stays
+        // there (Texture::deferFormatView)
+        bool defers = texture->pixelFormat() == WMTPixelFormatDepth32Float_Stencil8 &&
+                      !(texture->usage() & WMTTextureUsagePixelFormatView);
+        std::unique_lock lock(ds::format_view_mutex, std::defer_lock);
+        if (defers)
+          lock.lock();
+        if (ds::RenamesOnClear(defers, texture->current()->formatView))
+          texture->rename(renamable->getNext(enc.currentSeqId()));
       }
       enc.clearDepthStencil(forward_rc(texture), view, array_length, ClearFlags, Depth, Stencil);
     });
@@ -6048,6 +6336,11 @@ public:
 
       auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
       allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
+
+      if constexpr (kIsImmediate) {
+        if (ElidesDepthStencil() && state_.OutputMerger.DSV)
+          BeginDepthStencilPass(effective_render_target != 0);
+      }
 
       bool single_raster = !uav_only && rs->ForcedSampleCount() == 1;
       std::shared_ptr<Prelude> prelude;
@@ -6489,6 +6782,14 @@ public:
     return SM50_INDEX_BUFFER_FORMAT_NONE;
   }
 
+  // MULLION_SKIP_REBIND (off unless 1, read once): a draw whose shaders or states changed back to the pipeline the
+  // pass has bound does not bind it again
+  static bool
+  SkipsRebinds() {
+    static const bool skips = env::getEnvVar("MULLION_SKIP_REBIND") == "1";
+    return skips;
+  }
+
   // the pipelines the context took last, by their description's hash, in front of the device's cache: a draw that
   // changes shaders or states among a few finds its pipeline without the cache's lock and table. the device keeps
   // every pipeline it makes, and its description, for as long as it lives
@@ -6529,6 +6830,9 @@ public:
     if (!SwitchToRenderEncoder()) {
       return DrawCallStatus::Invalid;
     }
+
+    if (auto group = ds_passes_.Open())
+      group->UseAll();
 
     MTLCompiledTessellationMeshPipeline *pipeline;
 
@@ -6589,6 +6893,9 @@ public:
     if (!SwitchToRenderEncoder()) {
       return DrawCallStatus::Invalid;
     }
+
+    if (auto group = ds_passes_.Open())
+      group->UseAll();
 
     MTLCompiledGeometryPipeline *pipeline;
 
@@ -6663,11 +6970,15 @@ public:
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
 
     MTLCompiledGraphicsPipeline *pipeline = RecentGraphicsPipeline(pipelineDesc);
+    ds_pipeline_ = pipeline;
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
       if (enc.pipelineStatisticsActive())
         enc.currentRenderEncoder()->statistics_separate_rasterization = false;
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline, enc.pipelineStatisticsActive()); // may block
+      if (SkipsRebinds() && GraphicsPipeline.PipelineState &&
+          enc.currentRenderEncoder()->last_pso.handle == GraphicsPipeline.PipelineState.handle)
+        return;
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
@@ -6760,6 +7071,8 @@ public:
         UseWrappedView(dsv, dsv->readonlyFlags() != DepthStencilPlanarFlags(dsv->pixelFormat()));
     }
     UpdateVertexBuffer();
+    if (auto group = ds_passes_.Open())
+      RecordDepthStencilUse(*group);
     if (dirty_state.any(DirtyState::DepthStencilState)) {
       IMTLD3D11DepthStencilState *state =
           state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state;

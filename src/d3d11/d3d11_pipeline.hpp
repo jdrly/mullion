@@ -2,6 +2,7 @@
 
 #include "Metal.hpp"
 #include "d3d11_device.hpp"
+#include "d3d11_gw2_ds.hpp"
 #include "d3d11_input_layout.hpp"
 #include "d3d11_shader.hpp"
 #include "d3d11_state_object.hpp"
@@ -21,6 +22,8 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   WMTPixelFormat DepthStencilFormat;
   // the pixel shader writes depth to D24_UNORM_S8_UINT, which Metal keeps as 32-bit float: it rounds it to 24 bits
   bool DepthUnorm24;
+  // the pass attaches the depth plane of DepthStencilFormat alone (MULLION_ELIDE_UNUSED_STENCIL)
+  bool OmitStencil = false;
   WMTPrimitiveTopologyClass TopologyClass;
   bool RasterizationEnabled;
   uint8_t SampleCount;
@@ -99,6 +102,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add(v.BlendState ? v.BlendState->PipelineHash(v.NumColorAttachments) : 0);
     state.add((size_t)v.DepthStencilFormat);
     state.add(v.DepthUnorm24);
+    state.add(v.OmitStencil);
     state.add((size_t)v.TopologyClass);
     state.add((size_t)v.IndexBufferFormat);
     state.add((size_t)v.GSStripTopology);
@@ -143,6 +147,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
            (x.GeometryShader == y.GeometryShader) &&
            (x.InputLayout == y.InputLayout) &&
            (x.DepthStencilFormat == y.DepthStencilFormat) && (x.DepthUnorm24 == y.DepthUnorm24) &&
+           (x.OmitStencil == y.OmitStencil) &&
            (x.TopologyClass == y.TopologyClass) &&
            (x.RasterizationEnabled == y.RasterizationEnabled) &&
            (x.GSStripTopology == y.GSStripTopology) &&
@@ -167,6 +172,7 @@ public:
   NOTE: the current thread is blocked if it's not ready
    */
   const MTL_GRAPHICS_PIPELINE_DESC *description;
+  ds::VariantSlots<MTLCompiledGraphicsPipeline> ds_variants;
   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGraphicsPipeline, bool statistics = false) = 0;
 };
 
