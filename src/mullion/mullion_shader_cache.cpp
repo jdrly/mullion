@@ -2,9 +2,11 @@
 #include "log/log.hpp"
 #include "util_env.hpp"
 #include "util_string.hpp"
+#include <cstdint>
 #include <mullion_codegen.h>
 
 static_assert(sizeof(MULLION_CODEGEN_ID) == 65, "tools/codegen_id.py writes 64 hex digits");
+static_assert(AIRCONV_VERSION > 0 && AIRCONV_VERSION <= UINT16_MAX, "ShaderCacheVersion() has 16 bits for it");
 
 namespace mullion {
 
