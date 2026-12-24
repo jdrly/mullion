@@ -1771,14 +1771,24 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
       if (render->render_target_array_length == clear->array_length) {
         if (clear->clear_dsv) {
-          if (auto depth_attachment = isClearDepthSignatureMatched(clear, render)) {
+          auto depth_attachment = isClearDepthSignatureMatched(clear, render);
+          auto stencil_attachment = isClearStencilSignatureMatched(clear, render);
+          // later readers of a plane this pass only reads wait for the clear, not for the pass: it takes such a plane
+          // only with the whole clear, whose fence it then updates
+          if (clear->clear_dsv & ~((depth_attachment ? 1u : 0u) | (stencil_attachment ? 2u : 0u))) {
+            if (render->dsv_readonly_flags & 1)
+              depth_attachment = nullptr;
+            if (render->dsv_readonly_flags & 2)
+              stencil_attachment = nullptr;
+          }
+          if (depth_attachment) {
             if (depth_attachment->load_action == WMTLoadActionLoad) {
               depth_attachment->clear_depth = clear->depth_stencil.first;
               depth_attachment->load_action = WMTLoadActionClear;
             }
             clear->clear_dsv &= ~1;
           }
-          if (auto stencil_attachment = isClearStencilSignatureMatched(clear, render)) {
+          if (stencil_attachment) {
             if (stencil_attachment->load_action == WMTLoadActionLoad) {
               stencil_attachment->clear_stencil = clear->depth_stencil.second;
               stencil_attachment->load_action = WMTLoadActionClear;

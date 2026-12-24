@@ -242,38 +242,49 @@ struct Frame {
 
 int
 main() {
-  // a pass with one plane takes that plane's clear and leaves the other's before it, also where it only reads the plane
-  for (unsigned readonly : {0u, kBoth}) {
+  for (unsigned plane : {kDepth, kStencil}) {
     {
+      // a pass that writes one plane takes that plane's clear and leaves the other's before it. what reads the planes
+      // later comes after the pass
       Frame frame;
       auto clear = frame.Clear(frame.depth, kBoth);
-      auto pass = frame.Render(frame.color, kDepth, 0, readonly & kDepth);
+      auto pass = frame.Render(frame.color, plane);
+      auto reader = frame.Render(frame.other_color, plane, 0, plane);
       EXPECT(frame.Relate(clear, pass) == kSynchronize);
-      EXPECT(clear->type == EncoderType::Clear && clear->clear_dsv == kStencil && clear->attachment);
-      EXPECT(pass->depth.load_action == WMTLoadActionClear && pass->depth.clear_depth == 0.25f);
+      EXPECT(clear->type == EncoderType::Clear && clear->clear_dsv == (kBoth & ~plane) && clear->attachment);
+      if (plane == kDepth) {
+        EXPECT(pass->depth.load_action == WMTLoadActionClear && pass->depth.clear_depth == 0.25f);
+      } else {
+        EXPECT(pass->stencil.load_action == WMTLoadActionClear && pass->stencil.clear_stencil == 7);
+      }
       EXPECT(pass->fence_wait.test(clear->id));
+      EXPECT(frame.Relate(pass, reader) == kSynchronize);
     }
     {
+      // one that only reads it takes nothing: a later reader waits for the clear alone
       Frame frame;
       auto clear = frame.Clear(frame.depth, kBoth);
-      auto pass = frame.Render(frame.color, kStencil, 0, readonly & kStencil);
+      auto pass = frame.Render(frame.color, plane, 0, plane);
+      auto reader = frame.Render(frame.other_color, plane, 0, plane);
       EXPECT(frame.Relate(clear, pass) == kSynchronize);
-      EXPECT(clear->type == EncoderType::Clear && clear->clear_dsv == kDepth && clear->attachment);
-      EXPECT(pass->stencil.load_action == WMTLoadActionClear && pass->stencil.clear_stencil == 7);
-      EXPECT(pass->fence_wait.test(clear->id));
+      EXPECT(clear->type == EncoderType::Clear && clear->clear_dsv == kBoth);
+      EXPECT((plane == kDepth ? pass->depth.load_action : pass->stencil.load_action) == WMTLoadActionLoad);
+      EXPECT(reader->fence_wait.test(clear->id) && frame.Relate(pass, reader) == kSwap);
     }
   }
-  {
-    // a pass with both takes all of it
+  for (unsigned readonly : {0u, kDepth, kStencil, kBoth}) {
+    // a pass with both planes takes all of it, and what waited for the clear waits for the pass
     Frame frame;
     auto clear = frame.Clear(frame.depth, kBoth);
     auto id = clear->id;
-    auto pass = frame.Render(frame.color, kBoth);
+    auto pass = frame.Render(frame.color, kBoth, 0, readonly);
+    auto reader = frame.Render(frame.other_color, kBoth, 0, kBoth);
     EXPECT(frame.Relate(clear, pass) == kSynchronize);
     EXPECT(clear->type == EncoderType::Null);
     EXPECT(pass->depth.load_action == WMTLoadActionClear && pass->depth.clear_depth == 0.25f);
     EXPECT(pass->stencil.load_action == WMTLoadActionClear && pass->stencil.clear_stencil == 7);
     EXPECT(!pass->fence_wait.test(id) && pass->fence_update.test(id));
+    EXPECT(frame.Relate(pass, reader) == kSynchronize);
   }
   {
     // of another layer count, none of it, and the pass still comes after
