@@ -4,7 +4,9 @@
 #include "log/log.hpp"
 #include "mullion_residency.hpp"
 #include "thread.hpp"
+#include "util_likely.hpp"
 #include "util_math.hpp"
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -97,6 +99,21 @@ private:
   WMTBufferInfo buffer_info_;
 };
 
+// a place in a staging block for the CPU to write and the GPU to read
+struct StagingSlice {
+  WMT::Buffer buffer;
+  uint64_t offset;
+  void *mapped; // of the slice's first byte, or null where the process cannot reach it (i386)
+
+  void
+  updateContents(uint64_t at, const void *data, uint64_t length) {
+    if (likely(mapped != nullptr))
+      memcpy(static_cast<char *>(mapped) + at, data, length);
+    else
+      buffer.updateContents(offset + at, data, length);
+  }
+};
+
 class StagingBufferBlockAllocator {
 public:
   // residency: null where encoders only bind the blocks, which makes them resident
@@ -112,6 +129,11 @@ public:
 
   struct Block : ResidentBufferBlock {
     void *mapped_address = nullptr;
+
+    StagingSlice
+    slice(uint64_t offset) const {
+      return {buffer, offset, mapped_address ? static_cast<char *>(mapped_address) + offset : nullptr};
+    }
   };
 
   Block
@@ -119,12 +141,12 @@ public:
     Block block{};
     if (placed_buffer_)
       block.memory = std::shared_ptr<void>(malloc(block_size), free);
-    block.mapped_address = block.memory.get();
     WMTBufferInfo info;
     info.options = buffer_info_;
-    info.memory.set(block.mapped_address);
+    info.memory.set(block.memory.get());
     info.length = block_size;
     block.buffer = device_.newBuffer(info);
+    block.mapped_address = info.memory.get_accessible_or_null();
     block.gpu_address = info.gpu_address;
     if (residency_) {
       residency_->Add(block.buffer);

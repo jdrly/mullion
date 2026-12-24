@@ -566,6 +566,8 @@ _WMTSetMetalShaderCachePath(void *obj) {
   if (params->ret_success) {
     remove_archive_folders(resolved_path);
     limit_cache_folders(resolved_path);
+  } else {
+    NSLog(@"[mullion] Metal keeps its pipeline cache in %@", MTLGetShaderCachePath());
   }
   [path release];
   return 0;
