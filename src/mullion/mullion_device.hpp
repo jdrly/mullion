@@ -10,6 +10,8 @@ public:
 
   virtual WMT::Device device() = 0;
   virtual CommandQueue& queue() = 0;
+  // the set the device's buffers and textures are in
+  virtual const std::shared_ptr<DeviceResidency> &residency() = 0;
   virtual WMTMetalVersion metalVersion() = 0;
   virtual uint64_t maxObjectThreadgroups() = 0;
 

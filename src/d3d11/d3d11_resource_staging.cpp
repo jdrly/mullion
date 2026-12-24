@@ -43,8 +43,9 @@ CreateStagingBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
                     const D3D11_SUBRESOURCE_DATA *pInitialData,
                     ID3D11Buffer **ppBuffer) {
   auto metal = pDevice->GetMTLDevice();
+  auto &residency = pDevice->GetMullionDevice().residency();
   auto byte_width = pDesc->ByteWidth;
-  auto buffer = new StagingResource(metal, byte_width, byte_width, byte_width);
+  auto buffer = new StagingResource(metal, byte_width, byte_width, byte_width, residency);
   if (pInitialData) {
     memcpy(buffer->mappedImmediateMemory(), pInitialData->pSysMem, byte_width);
   }
@@ -100,6 +101,7 @@ HRESULT CreateStagingTextureInternal(MTLD3D11Device *pDevice,
                                      const D3D11_SUBRESOURCE_DATA *pInitialData,
                                      typename tag::COM_IMPL **ppTexture) {
   auto metal = pDevice->GetMTLDevice();
+  auto &residency = pDevice->GetMullionDevice().residency();
   typename tag::DESC1 finalDesc;
   WMTTextureInfo texDesc; // unused
   if (FAILED(CreateMTLTextureDescriptor(pDevice, pDesc, &finalDesc, &texDesc))) {
@@ -121,7 +123,7 @@ HRESULT CreateStagingTextureInternal(MTLD3D11Device *pDevice,
                                       initial_length, false)))
       return E_FAIL;
     D3D11_ASSERT(subresources.size() == sub.SubresourceId);
-    auto buffer = new StagingResource(metal, buf_len, bpr, bpi);
+    auto buffer = new StagingResource(metal, buf_len, bpr, bpi, residency);
     if (pInitialData) {
       auto mapped = buffer->mappedImmediateMemory();
       auto bpi_read = is_3d_tex ? pInitialData[sub.SubresourceId].SysMemSlicePitch : 0;

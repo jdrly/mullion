@@ -562,7 +562,7 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   // a renamed texture would leave the Direct3D 12 resource Direct3D 11 on 12 makes of it
   bool single_subresource = info.mipmap_level_count == 1 && info.array_length == 1 &&
                             !(finalDesc.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) && !pDevice->shares_with_d3d12;
-  auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
+  auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice(), pDevice->GetMullionDevice().residency()));
   if (defers && !(info.usage & WMTTextureUsagePixelFormatView))
     texture->deferFormatView();
 
@@ -576,7 +576,7 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     chroma_info.pixel_format = plane.PixelFormat;
     chroma_info.width /= plane.SubsampleWidth;
     chroma_info.height /= plane.SubsampleHeight;
-    texture->chroma = new Texture(chroma_info, pDevice->GetMTLDevice());
+    texture->chroma = new Texture(chroma_info, pDevice->GetMTLDevice(), pDevice->GetMullionDevice().residency());
   }
 
   auto &initializer = pDevice->GetMullionDevice().queue().initializer;
@@ -887,7 +887,7 @@ ImportSharedTextureInternal(
   if (FAILED(CreateMTLTextureDescriptor(pDevice, pDescUnchecked, &finalDesc, &info)))
     return E_INVALIDARG;
 
-  auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
+  auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice(), pDevice->GetMullionDevice().residency()));
   mach_port_t mach_port = 0;
   if (!WMTBootstrapLookUp(share->data.mach_port_name, &mach_port)) {
     ERR("ImportSharedTexture: Failed to look up mach port");
@@ -910,7 +910,7 @@ ImportSharedTextureInternal(
     info.pixel_format = format.PixelFormat;
     info.width /= format.SubsampleWidth;
     info.height /= format.SubsampleHeight;
-    texture->chroma = new Texture(info, pDevice->GetMTLDevice());
+    texture->chroma = new Texture(info, pDevice->GetMTLDevice(), pDevice->GetMullionDevice().residency());
     auto chroma = texture->chroma->import(chroma_port);
     if (!chroma)
       return E_FAIL;
@@ -958,8 +958,10 @@ WrapTextureInternal(
     ERR("WrapTexture: the description does not make the texture it wraps");
     return E_INVALIDARG;
   }
-  auto texture = Rc<Texture>(new Texture(Info.texture_info, pDevice->GetMTLDevice()));
-  auto allocation = texture->wrap(std::move(metal), Info.texture_info, Info.flags);
+  auto texture = Rc<Texture>(
+      new Texture(Info.texture_info, pDevice->GetMTLDevice(), pDevice->GetMullionDevice().residency())
+  );
+  auto allocation = texture->wrap(std::move(metal), Info.texture_info, Info.flags, Info.heap);
   if (!allocation)
     return E_INVALIDARG;
   texture->rename(std::move(allocation));

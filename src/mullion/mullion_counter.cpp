@@ -70,8 +70,8 @@ CounterAllocation::buffer() {
   return set_->allocation_.ptr();
 }
 
-CounterPool::CounterPool(WMT::Device device) : device_(device) {
-  buffer_ = new Buffer(kCounterAlignAs * kCounterSetSize, device);
+CounterPool::CounterPool(WMT::Device device, std::shared_ptr<DeviceResidency> residency) : device_(device) {
+  buffer_ = new Buffer(kCounterAlignAs * kCounterSetSize, device, std::move(residency));
   counter_sets_.push_back(allocateCounterSet());
 }
 

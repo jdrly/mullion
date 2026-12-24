@@ -2,8 +2,10 @@
 
 #include "Metal.hpp"
 #include "log/log.hpp"
+#include "mullion_residency.hpp"
 #include "thread.hpp"
 #include "util_math.hpp"
+#include <memory>
 #include <mutex>
 #include <queue>
 
@@ -49,23 +51,34 @@ private:
   Allocator allocator_;
 };
 
+// a block of a Metal buffer, in the device's residency set while it exists where its allocator has the set
+struct ResidentBufferBlock {
+  std::shared_ptr<void> memory; // the host memory the buffer wraps, if it does
+  WMT::Reference<WMT::Buffer> buffer;
+  uint64_t gpu_address = 0;
+  std::shared_ptr<DeviceResidency> residency;
+
+  ResidentBufferBlock() = default;
+  ResidentBufferBlock(ResidentBufferBlock &&) = default;
+
+  ~ResidentBufferBlock() {
+    if (residency)
+      residency->Remove(buffer, memory);
+  }
+};
+
 class GpuPrivateBufferBlockAllocator {
 public:
-  GpuPrivateBufferBlockAllocator(WMT::Device device, WMTResourceOptions block_options) {
+  GpuPrivateBufferBlockAllocator(
+      WMT::Device device, WMTResourceOptions block_options, std::shared_ptr<DeviceResidency> residency
+  ) :
+      residency_(std::move(residency)) {
     device_ = device;
     buffer_info_.memory.set(nullptr);
     buffer_info_.options = block_options;
   }
 
-  class Block {
-  public:
-    WMT::Reference<WMT::Buffer> buffer;
-    uint64_t gpu_address;
-
-    Block() = default;
-    Block(const Block &copy) = delete;
-    Block(Block &&move) = default;
-  };
+  using Block = ResidentBufferBlock;
 
   Block
   allocate(size_t block_size) {
@@ -73,60 +86,55 @@ public:
     buffer_info_.length = block_size;
     block.buffer = device_.newBuffer(buffer_info_);
     block.gpu_address = buffer_info_.gpu_address;
+    residency_->Add(block.buffer);
+    block.residency = residency_;
     return block;
   };
 
 private:
+  std::shared_ptr<DeviceResidency> residency_;
   WMT::Device device_;
   WMTBufferInfo buffer_info_;
 };
 
 class StagingBufferBlockAllocator {
 public:
-  StagingBufferBlockAllocator(WMT::Device device, WMTResourceOptions block_options, bool placed_buffer = true) {
+  // residency: null where encoders only bind the blocks, which makes them resident
+  StagingBufferBlockAllocator(
+      WMT::Device device, WMTResourceOptions block_options, bool placed_buffer,
+      std::shared_ptr<DeviceResidency> residency
+  ) :
+      residency_(std::move(residency)) {
     device_ = device;
     buffer_info_ = block_options;
     placed_buffer_ = placed_buffer;
   }
 
-  class Block {
-  public:
-    WMT::Reference<WMT::Buffer> buffer;
-    uint64_t gpu_address;
-    void *mapped_address;
-
-    ~Block() {
-      if (mapped_address) {
-        free(mapped_address);
-        mapped_address = nullptr;
-      }
-    };
-
-    Block() = default;
-
-    Block(const Block &) = delete;
-    Block(Block &&move) {
-      buffer = std::move(move.buffer);
-      gpu_address = move.gpu_address;
-      mapped_address = move.mapped_address;
-      move.mapped_address = nullptr;
-    };
+  struct Block : ResidentBufferBlock {
+    void *mapped_address = nullptr;
   };
 
   Block
   allocate(size_t block_size) {
     Block block{};
-    block.mapped_address = placed_buffer_ ? malloc(block_size) : nullptr;
+    if (placed_buffer_)
+      block.memory = std::shared_ptr<void>(malloc(block_size), free);
+    block.mapped_address = block.memory.get();
     WMTBufferInfo info;
     info.options = buffer_info_;
     info.memory.set(block.mapped_address);
     info.length = block_size;
     block.buffer = device_.newBuffer(info);
     block.gpu_address = info.gpu_address;
+    if (residency_) {
+      residency_->Add(block.buffer);
+      block.residency = residency_;
+    }
     return block;
   };
 
 private:
+  std::shared_ptr<DeviceResidency> residency_;
   WMT::Device device_;
   WMTResourceOptions buffer_info_;
   bool placed_buffer_;

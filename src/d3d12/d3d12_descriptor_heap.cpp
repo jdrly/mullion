@@ -184,7 +184,9 @@ public:
     }
 
     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
-      buffer_ = new Buffer(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage), device_->GetMTLDevice());
+      buffer_ = new Buffer(
+          descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage), device_->GetMTLDevice(), nullptr
+      );
 
       Flags<BufferAllocationFlag> flags;
 #ifdef __i386__
@@ -709,7 +711,7 @@ public:
     samplers_.resize(pDesc->NumDescriptors);
 
     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
-      buffer_ = new Buffer(samplers_.size() * 2 * sizeof(SamplerGPUStorage), device_->GetMTLDevice());
+      buffer_ = new Buffer(samplers_.size() * 2 * sizeof(SamplerGPUStorage), device_->GetMTLDevice(), nullptr);
 
       Flags<BufferAllocationFlag> flags;
 #ifdef __i386__

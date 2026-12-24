@@ -106,7 +106,6 @@ public:
 
   WMT::Reference<WMT::Texture> texture;
   uint64_t gpuResourceID;
-  MULLION_RESOURCE_RESIDENCY_STATE residency{};
   TextureAllocation *allocation; // `TextureAllocation` holds strong reference to `TextureView`
   TextureViewKey key;
   // no Metal view: one in another layout of an allocation without Metal's format view, of a texture that moves to an
@@ -170,9 +169,10 @@ public:
   small_vector<GenericAccessTracker, 1> fenceTrackers;
 
 private:
+  // memory: the host memory `buffer` wraps, if it does
   TextureAllocation(
-      Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
-      unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+      Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, std::shared_ptr<void> memory,
+      const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
   );
   TextureAllocation(
       Texture *descriptor, WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &textureDescriptor,
@@ -180,12 +180,17 @@ private:
   );
 
   void free();
+  // resident with `allocation`, the texture, its buffer or the heap it is on, until the texture is freed
+  Rc<TextureAllocation> enter(const std::shared_ptr<DeviceResidency> &residency, WMT::Allocation allocation);
 
   TextureAllocation(const TextureAllocation &) = delete;
   TextureAllocation(TextureAllocation &&) = delete;
 
+  std::shared_ptr<void> memory_;
   WMT::Reference<WMT::Texture> obj_;
   WMT::Reference<WMT::Buffer> buffer_;
+  std::shared_ptr<DeviceResidency> residency_;
+  WMT::Reference<WMT::Allocation> resident_;
   uint32_t version_ = 0;
   Flags<TextureAllocationFlag> flags_;
   small_vector<TextureViewRef, 4> cached_view_;
@@ -199,7 +204,6 @@ private:
   std::vector<std::unique_ptr<TextureView *[]>> published_arrays_;
 
   void publishViews();
-  bool kept_ = false; // in the residency heartbeat's set
 
 public:
   // where the allocation goes when its last reference does, instead of being freed, with the description a texture
@@ -368,8 +372,12 @@ public:
   // without a texture where Metal could not make it, which the next call tries again. its caller serializes calls
   Rc<TextureAllocation> formatViewMove();
   Rc<TextureAllocation> import(mach_port_t mach_port);
-  // an allocation of a Metal texture another API made, of this texture's description (D3D11On12's wrapped resources)
-  Rc<TextureAllocation> wrap(WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &info, Flags<TextureAllocationFlag> flags);
+  // an allocation of a Metal texture another API made, of this texture's description (D3D11On12's wrapped resources).
+  // heap: the one the texture is on, if any
+  Rc<TextureAllocation> wrap(
+      WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &info, Flags<TextureAllocationFlag> flags,
+      WMT::Heap heap
+  );
 
   TextureView &view(TextureViewKey key);
   TextureView &view(TextureViewKey key, TextureAllocation *allocation);
@@ -380,9 +388,13 @@ public:
   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);
   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation, std::vector<TextureViewRef> &retiredViews);
 
-  Texture(const WMTTextureInfo &info, WMT::Device device);
+  // residency: as Buffer's
+  Texture(const WMTTextureInfo &info, WMT::Device device, std::shared_ptr<DeviceResidency> residency);
 
-  Texture(unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device);
+  Texture(
+      unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device,
+      std::shared_ptr<DeviceResidency> residency
+  );
 
 private:
   void prepareAllocationViews(TextureAllocation* allocation);
@@ -405,6 +417,7 @@ private:
   std::unordered_map<uint64_t, uint32_t> viewIndices_;
   mullion::shared_mutex mutex_;
   WMT::Device device_;
+  std::shared_ptr<DeviceResidency> residency_;
 };
 
 class RenamableTexturePool {

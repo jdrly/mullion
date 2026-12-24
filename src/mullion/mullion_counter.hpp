@@ -94,7 +94,7 @@ private:
 
 class CounterPool {
 public:
-  CounterPool(WMT::Device device);
+  CounterPool(WMT::Device device, std::shared_ptr<DeviceResidency> residency);
 
   CounterAllocation *getCurrentAllocation(const Rc<Counter> &counter) {
     if (unlikely(!*counter))

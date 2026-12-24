@@ -572,6 +572,8 @@ public:
     heap_props_ = *pHeapProps;
     heap_flags_ = HeapFlags;
     heap_ = pHeap;
+    if (pHeap)
+      placement_heap = pHeap->heap;
 
     switch (InitialState) {
     case D3D12_RESOURCE_STATE_RENDER_TARGET: {
@@ -676,7 +678,7 @@ public:
           return E_INVALIDARG;
         texture_info = pTexture->texture_info;
       }
-      Rc<Texture> storage = new Texture(texture_info, device_->GetMTLDevice());
+      Rc<Texture> storage = new Texture(texture_info, device_->GetMTLDevice(), nullptr);
       WMT::Texture adopted;
       adopted.handle = pTexture ? pTexture->texture : NULL_OBJECT_HANDLE;
       static const bool pooling = env::getEnvVar("MULLION_D3D12_TEXTURE_POOL") != "0";
@@ -705,7 +707,8 @@ public:
         // a capture names it by its new owner, or by none
         LabelForCapture(storage->current()->texture().handle, L"");
       } else
-        storage->rename(pTexture ? storage->wrap(WMT::Reference<WMT::Texture>(adopted), texture_info, pTexture->flags)
+        storage->rename(pTexture ? storage->wrap(WMT::Reference<WMT::Texture>(adopted), texture_info, pTexture->flags,
+                                                 {})
                         : pHeap ? storage->allocate(flags, pHeap->heap, offset) : storage->allocate(flags));
       if (!storage->current()->texture())
         return FAIL(E_OUTOFMEMORY);
@@ -805,7 +808,7 @@ public:
       if (FAILED(PopulateWMTTextureInfo(device_, info, desc, ~0u, castable)) ||
           !memory::Admit(device_->GetMTLDevice(), [&] { return device_->GetMTLDevice().heapTextureSizeAndAlign(info).size; }))
         return nullptr;
-      Rc<Texture> twin = new Texture(info, device_->GetMTLDevice());
+      Rc<Texture> twin = new Texture(info, device_->GetMTLDevice(), nullptr);
       Flags<TextureAllocationFlag> flags;
       flags.set(TextureAllocationFlag::CpuInvisible);
       twin->rename(twin->allocate(flags));
@@ -865,7 +868,7 @@ public:
         if (!memory::Admit(device_->GetMTLDevice(),
                            [&] { return device_->GetMTLDevice().heapTextureSizeAndAlign(cast_twin_info_).size; }))
           return FAIL(E_OUTOFMEMORY);
-        Rc<Texture> twin = new Texture(cast_twin_info_, device_->GetMTLDevice());
+        Rc<Texture> twin = new Texture(cast_twin_info_, device_->GetMTLDevice(), nullptr);
         twin->rename(twin->allocate(cast_twin_flags_));
         if (!twin->current()->texture())
           return FAIL(E_OUTOFMEMORY);
@@ -933,7 +936,7 @@ public:
     // within the working set, as the texture they are of (CreateCommittedResource)
     if (!memory::Admit(device_->GetMTLDevice(), [&] { return device_->GetMTLDevice().heapTextureSizeAndAlign(info).size; }))
       return FAIL(E_OUTOFMEMORY);
-    Rc<Texture> planes = new Texture(info, device_->GetMTLDevice());
+    Rc<Texture> planes = new Texture(info, device_->GetMTLDevice(), nullptr);
     Flags<TextureAllocationFlag> flags;
     flags.set(TextureAllocationFlag::CpuInvisible);
     planes->rename(planes->allocate(flags));
@@ -973,7 +976,7 @@ public:
       return FAIL(E_INVALIDARG);
     }
     WMT::SharedNameHold hold(data.mach_port_name);
-    Rc<Texture> storage = new Texture(texture_info, device_->GetMTLDevice());
+    Rc<Texture> storage = new Texture(texture_info, device_->GetMTLDevice(), nullptr);
     auto allocation = storage->import(mach_port);
     if (!allocation || !allocation->texture())
       return FAIL(E_FAIL);

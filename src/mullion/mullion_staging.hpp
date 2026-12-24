@@ -61,7 +61,10 @@ public:
    */
   uint64_t length;
 
-  StagingResource(WMT::Device device, uint64_t length, uint32_t bytes_per_row, uint32_t bytes_per_image);
+  StagingResource(
+      WMT::Device device, uint64_t length, uint32_t bytes_per_row, uint32_t bytes_per_image,
+      std::shared_ptr<DeviceResidency> residency
+  );
 
 private:
   struct QueueEntry {

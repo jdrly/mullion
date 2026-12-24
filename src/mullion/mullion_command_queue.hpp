@@ -28,6 +28,7 @@
 #include "mullion_diag.hpp"
 #include "mullion_counter.hpp"
 #include "mullion_query.hpp"
+#include "mullion_residency.hpp"
 #include "mullion_resource_initializer.hpp"
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_statistics.hpp"
@@ -193,6 +194,7 @@ private:
   mullion::thread encodeThread;
   mullion::thread finishThread;
   WMT::Device device;
+  std::shared_ptr<DeviceResidency> residency_;
   WMT::Reference<WMT::CommandQueue> commandQueue;
 
   obj_handle_t shared_event_listener;
@@ -221,7 +223,7 @@ public:
   CounterPool counter_pool;
   diag::TimestampSamples timestamp_samples;
 
-  CommandQueue(WMT::Device device);
+  CommandQueue(WMT::Device device, std::shared_ptr<DeviceResidency> residency);
 
   ~CommandQueue();
 

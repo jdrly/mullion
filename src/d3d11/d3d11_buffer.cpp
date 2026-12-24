@@ -145,7 +145,7 @@ private:
       info.height = info.depth = info.array_length = info.mipmap_level_count = info.sample_count = 1;
       info.usage = WMTTextureUsageRenderTarget;
       // Metal's linear-texture alignment cannot represent every D3D11.3 5.2.1 buffer view offset
-      attachment_ = new Texture(info, pDevice->GetMTLDevice());
+      attachment_ = new Texture(info, pDevice->GetMTLDevice(), pDevice->GetMullionDevice().residency());
       Flags<TextureAllocationFlag> flags;
       flags.set(TextureAllocationFlag::GpuPrivate);
       attachment_->rename(attachment_->allocate(flags));
@@ -163,7 +163,7 @@ private:
 public:
   D3D11Buffer(const tag_buffer::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, MTLD3D11Device *device) :
       TResourceBase<tag_buffer>(*pDesc, device) {
-    buffer_ = new Buffer(pDesc->ByteWidth, device->GetMTLDevice());
+    buffer_ = new Buffer(pDesc->ByteWidth, device->GetMTLDevice(), device->GetMullionDevice().residency());
     Flags<BufferAllocationFlag> flags;
     // if (pDesc->Usage != D3D11_USAGE_DEFAULT)
     if (pDesc->Usage == D3D11_USAGE_IMMUTABLE)
@@ -464,7 +464,7 @@ WrapSharedBuffer(MTLD3D11Device *pDevice, HANDLE mapping, const D3D11_BUFFER_DES
   auto contents = MapSharedBufferContents(mapping, length);
   if (!contents)
     return nullptr;
-  auto buffer = Rc<Buffer>(new Buffer(length, pDevice->GetMTLDevice()));
+  auto buffer = Rc<Buffer>(new Buffer(length, pDevice->GetMTLDevice(), pDevice->GetMullionDevice().residency()));
   auto allocation = buffer->allocate({}, 0, std::move(contents));
   if (!allocation->buffer())
     return nullptr;
@@ -582,13 +582,15 @@ WrapBuffer(
   InitReturnPtr(ppBuffer);
   if (!pDesc->ByteWidth || pDesc->Usage != D3D11_USAGE_DEFAULT)
     return E_INVALIDARG;
-  auto buffer = Rc<Buffer>(new Buffer(pDesc->ByteWidth, pDevice->GetMTLDevice()));
+  auto buffer = Rc<Buffer>(
+      new Buffer(pDesc->ByteWidth, pDevice->GetMTLDevice(), pDevice->GetMullionDevice().residency())
+  );
   // a default buffer of CPU access only D3D11On12 makes, over a heap its caller checked the CPU reaches
   auto checked = *pDesc;
   checked.CPUAccessFlags = 0;
   if (FAILED(pDevice->CreateBuffer(&checked, nullptr, nullptr)))
     return E_INVALIDARG;
-  auto allocation = buffer->wrap(std::move(Metal), Info.buffer_info, Info.flags);
+  auto allocation = buffer->wrap(std::move(Metal), Info.buffer_info, Info.flags, Info.heap);
   if (!allocation)
     return E_INVALIDARG;
   buffer->rename(std::move(allocation));

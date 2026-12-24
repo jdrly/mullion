@@ -137,7 +137,7 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
     buffer_flags.set(BufferAllocationFlag::CpuPlaced);
 #endif
     Subresource subresource;
-    subresource.buffer = new Buffer(buf_len, pDevice->GetMTLDevice());
+    subresource.buffer = new Buffer(buf_len, pDevice->GetMTLDevice(), pDevice->GetMullionDevice().residency());
     subresource.buffer->rename(subresource.buffer->allocate(buffer_flags));
     subresource.dynamic = new DynamicBuffer(subresource.buffer.ptr(), buffer_flags);
     subresource.bytes_per_row = bpr;
@@ -150,7 +150,7 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
     subresources.push_back(std::move(subresource));
   }
 
-  auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
+  auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice(), pDevice->GetMullionDevice().residency()));
   MTL_DXGI_FORMAT_DESC format;
   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format);
   if (format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
@@ -159,7 +159,7 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
     chroma_info.pixel_format = format.PixelFormat;
     chroma_info.width /= format.SubsampleWidth;
     chroma_info.height /= format.SubsampleHeight;
-    texture->chroma = new Texture(chroma_info, pDevice->GetMTLDevice());
+    texture->chroma = new Texture(chroma_info, pDevice->GetMTLDevice(), pDevice->GetMullionDevice().residency());
   }
   Flags<TextureAllocationFlag> flags;
   flags.set(TextureAllocationFlag::GpuManaged);
