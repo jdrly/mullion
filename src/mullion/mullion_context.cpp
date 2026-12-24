@@ -1191,10 +1191,13 @@ ArgumentEncodingContext::presentMetal4(
   };
 
   if (mode.mtl3_present) {
-    if (mode.present_fences)
-      relayFences(cmdbuf, data, encoder_count);
+    // the native present below updates the fences itself, so they pass on here only once there is a command buffer
+    auto pass_fences = [&] {
+      if (mode.present_fences)
+        relayFences(cmdbuf, data, encoder_count);
+    };
     // the frame's work is committed here, before nextDrawable blocks
-    if (auto metal3 = queue_.BeginMetal3(cmdbuf)) {
+    if (auto metal3 = queue_.BeginMetal3(cmdbuf, pass_fences)) {
       // the events order the pass, whose fences are the Metal 4 queue's
       auto none = [](WMT::RenderCommandEncoder) {};
       auto drawable = encode(metal3, none, none);
@@ -1375,7 +1378,7 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId, uin
 
   // work that Metal 4 has no encoder for, in a Metal 3 command buffer between the Metal 4 ones
   [[maybe_unused]] auto handOff = [&](gw2::Mtl4Encoding &encoding, auto &&encode) {
-    if (auto metal3 = queue_.BeginMetal3(encoding)) {
+    if (auto metal3 = queue_.BeginMetal3(encoding, [] {})) {
       encode(metal3);
       encoding.CommitMetal3(metal3, true);
     } else {

@@ -368,9 +368,10 @@ void
 Present(gw2::Mtl4Encoding &encoding, gw2::ShownWaits &waits, const gw2::ShownWaits::Present &present, std::string work,
         bool fails = false) {
   auto &mode = encoding.queue().mode();
-  if (mode.present_fences)
-    Encode(encoding, "fences");
-  auto metal3 = encoding.BeginMetal3(WMT::CommandQueue{kMetal3});
+  auto metal3 = encoding.BeginMetal3(WMT::CommandQueue{kMetal3}, [&] {
+    if (mode.present_fences)
+      Encode(encoding, "fences");
+  });
   CHECK(metal3);
   metal.buffers.at(metal3.handle).work.push_back(std::move(work));
   metal.buffers.at(metal3.handle).fails = fails;
@@ -637,10 +638,14 @@ PresentsOnMetal3() {
       CHECK(metal.events[end.event.handle] == 2);
       chunk.Reset();
 
-      // nothing is committed or signalled where Metal gives no command buffer
+      // nothing is committed, signalled or passed on where Metal gives no command buffer: the Metal 4 present that
+      // takes its place updates the fences, and a relay before it would update them too early
       metal.command_buffers = false;
       Encode(encoding, "draw");
-      CHECK(!encoding.BeginMetal3(WMT::CommandQueue{kMetal3}) && chunk.open);
+      bool passed = false;
+      const auto submitted = metal.submitted;
+      CHECK(!encoding.BeginMetal3(WMT::CommandQueue{kMetal3}, [&] { passed = true; }) && !passed);
+      CHECK(chunk.open && chunk.buffers.size() == 1 && metal.submitted == submitted);
       metal.command_buffers = true;
       end.Finish(encoding);
       queue.mtl4->Wait(chunk);
@@ -944,6 +949,22 @@ Timestamps() {
   CHECK(TimestampNanoseconds(years + 12, 24'000'000) == years / 24 * 1000 + 500);
 }
 
+void
+GpuSpans() {
+  gw2::GpuSpan span;
+  CHECK(!span.start && !span.end);
+  // a chunk with nothing to run has no times
+  span.Add(0, 0);
+  CHECK(!span.start && !span.end);
+  // the handoffs come after the Metal 4 command buffers, whenever they ran
+  span.Add(200, 300);
+  span.Add(0, 0);
+  span.Add(100, 150);
+  span.Add(250, 400);
+  span.Add(0, 0);
+  CHECK(span.start == 100 && span.end == 400);
+}
+
 // the encode and the finish thread, as CommandQueue has them, for the thread sanitizer
 void
 TwoThreads() {
@@ -1006,5 +1027,6 @@ main() {
   DetachLeavesTheGPUAlone();
   MarksHeldOperands();
   Timestamps();
+  GpuSpans();
   TwoThreads();
 }

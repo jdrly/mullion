@@ -57,7 +57,7 @@ a change while it runs does nothing for most of them. A build has the switches i
 | `MULLION_RELEASE_POOL` | `1` | Gives the last release of a Metal object an autorelease pool of its own. Without one, what Apple's drivers autorelease there stays for as long as the thread lives. |
 | `MULLION_LAYER_ALPHA` | `1` | Makes the window's layer transparent where the frame's alpha is, for overlays such as Blish HUD. |
 | `MULLION_GETDATA_SKIP_FLUSH` | `1` | Answers a `D3D11_QUERY_TIMESTAMP_DISJOINT` at once, so it ends no render pass and splits no command buffer, whether the immediate context or a command list ended it. It works only with `d3d11.timestampQueries = False` in `mullion.conf`. |
-| `MULLION_STATS` | `1` | Logs `STATS`, `ENCODE`, `PRESENT`, `GPU` and `COMPILE` lines every 2 seconds. `COMPILE` counts the encode thread's waits for graphics, geometry, tessellation and compute pipelines. It also turns on the two switches below, unless I set them otherwise. |
+| `MULLION_STATS` | `1` | Logs `STATS`, `ENCODE`, `PRESENT`, `GPU`, `COMPILE`, `RESIDENCY` and `DEPS` lines every 2 seconds. `COMPILE` counts the encode thread's waits for graphics, geometry, tessellation and compute pipelines. `RESIDENCY` and `DEPS` are [below](#residency-and-dependencies). It also turns on the two switches below, unless I set them otherwise. |
 | `MULLION_HITCH_MS` | milliseconds, `0` for none | Logs a `HITCH` line for each frame that takes at least this long. Not set, it is `50` with `MULLION_STATS=1` and `0` without. |
 | `MULLION_SESSION_HEADER` | `1`, `0` | Logs one `SESSION` line with the version and the settings at the first Present. `1` writes it without `MULLION_STATS`, `0` leaves it out with it. |
 | `MULLION_MAP_FAST` | `1` | Updates a dynamic buffer through `UpdateSubresource` in one call on the immediate context, instead of through a map. |
@@ -74,8 +74,44 @@ a change while it runs does nothing for most of them. A build has the switches i
 | `MULLION_BG_POLICY` | `focus`, `occlusion` | What counts as the background for `MULLION_BG_FPS`. `focus`, the default, is another process's window in front, or none. `occlusion` is a window nobody can see, so a game beside a small window in front keeps its rate. Any other value is `focus`, with a warning in the log. |
 | `MULLION_WARM` | `all`, `cache` | Remembers the pipelines the game draws with, up to 16,384 of them, and makes them ahead in its next session, two at a time. `cache` makes only those whose converted shaders the shader cache still holds, so it converts nothing ahead. Without a shader cache it is off. |
 | `MULLION_COMPILE_DEMAND` | `1` | Compiles the pipelines a draw waits for before those nothing waits for yet. `MULLION_WARM` turns it on by itself. |
+| `MULLION_RESIDENCY_SET` | `1` | Keeps the memory shaders use in one residency set of the Metal device, so a pass doesn't name each resource again. See [below](#residency-and-dependencies). |
+| `MULLION_DEPENDENCY_COMPRESSION` | `1` | Lets only every 63rd pass wait for the passes far behind it, where otherwise each one does. |
+| `MULLION_RENDER_FENCE_ALL_STAGES` | `1` | Makes a render pass's fences cover all its stages, not only those that need them. I set it with `MULLION_METAL4`. |
+| `MULLION_METAL4` | `1` | Runs Direct3D 11 on a Metal 4 command queue. Without Metal 4 (macOS 26 and Apple silicon that has it) it stays on Metal 3, with a warning in the log. See [below](#metal-4). |
+| `MULLION_MTL4_PRESENT` | `mtl3` | With `MULLION_METAL4`, presents from a Metal 3 command buffer. Any other value presents from the Metal 4 queue. |
+| `MULLION_SHOWN_WAIT` | `write` | With `MULLION_MTL4_PRESENT=mtl3`, the next frame waits for the present only before it first writes to a back buffer the present may still read. Otherwise it waits before any of its work. |
+| `MULLION_PRESENT_FENCES` | `1` | With `MULLION_MTL4_PRESENT=mtl3`, passes the present's fences on in the Metal 4 queue. `MULLION_SHOWN_WAIT=write` turns it on by itself. |
+| `MULLION_MTL4_BLIT_RESIDENT_SKIP` | `1` | With `MULLION_METAL4`, a copy doesn't add memory to its command buffer's residency set that the device's set already holds. |
 | `MULLION_SUBSAMPLE_METALFX` | `1`, `log` | With the game's Render Sampling at Subsample, upscales the 3D scene with MetalFX and leaves the UI at its full resolution. `log` changes nothing and logs the draws that could be the one to upscale for. See [below](#subsample-with-metalfx). |
 | `MULLION_SUBSAMPLE_METALFX_PS` | the first hex digits of a SHA-1 | Lets `MULLION_SUBSAMPLE_METALFX` take only a draw whose pixel shader's SHA-1 begins with this. Not set, it takes any. |
+
+### Residency and dependencies
+
+With `MULLION_STATS=1`, two lines say what the passes cost in calls to Metal. What ends in `/f` is per frame:
+
+- `RESIDENCY`: `set` is `on` when the queue has the residency set. `useres/f` counts the resources that passes still
+  name one by one, `resident` the allocations in the set. `adds`, `removes` and `commits` are the set's changes since
+  the last line. `devmb` is all the memory the Metal device has allocated, in MB.
+- `DEPS`: `policy` is `compressed` with `MULLION_DEPENDENCY_COMPRESSION=1` and `legacy` without. `stages` is `all` with
+  `MULLION_RENDER_FENCE_ALL_STAGES=1` and `narrow` without. `encoders/f`, `waits/f` and `updates/f` count the passes and
+  their fence waits and updates.
+
+Memory in a heap, sparse memory, memory other processes share and some memory the CPU maps stay out of the set, and
+passes name them as before.
+
+### Metal 4
+
+I ported `MULLION_METAL4=1` from my DXMT fork. No Mac has run it here yet, so I have no numbers for it. Things to know:
+
+- It always uses the residency set, whether or not `MULLION_RESIDENCY_SET` is set.
+- I run it with `MULLION_RENDER_FENCE_ALL_STAGES=1`. Without that, Metal 4 render passes hung an M2 in DXMT. Mullion
+  logs a warning and doesn't turn it on by itself.
+- `MULLION_PRESENT_SPLIT` changes nothing, as the present has a command buffer of its own anyway.
+- MetalFX's temporal upscale still runs on Metal 3, between the Metal 4 work. Its spatial upscale does so only when
+  MetalFX makes no Metal 4 scaler.
+
+At the start the log says `Metal 4: D3D11 records into a Metal 4 queue`, followed by the present, the wait, the fences
+and the copies as the switches left them.
 
 ### Subsample with MetalFX
 

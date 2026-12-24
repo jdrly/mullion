@@ -6875,7 +6875,8 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
     MullionMetal4Encoder *state = (MullionMetal4Encoder *)p->handle;
     if (!state)
       return STATUS_SUCCESS;
-    if (state->samples.sample_buffer) {
+    // a pass sampled only at its start, as before a scaler's (scaler_boundary), has an end of MTLCounterDontSample
+    if (state->samples.sample_buffer && state->samples.end_of_encoder_sample_index != MTLCounterDontSample) {
       if (state->render) {
         if (SamplesVertexStage(&state->samples))
           [(id<MTL4RenderCommandEncoder>)state->encoder
@@ -6897,8 +6898,8 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
         state->owner->stamp_heap = state->samples.sample_buffer;
         state->owner->stamp_index = state->samples.end_of_encoder_sample_index;
       }
-      state->samples.sample_buffer = 0;
     }
+    state->samples.sample_buffer = 0;
     if (state->render) {
       MullionMetal4Buffer *owner = state->owner;
       for (unsigned stage = 0; stage < Metal4ComputeBinding; stage++) {

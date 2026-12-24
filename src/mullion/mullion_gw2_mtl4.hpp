@@ -193,6 +193,20 @@ TimestampNanoseconds(uint64_t ticks, uint64_t frequency) {
   return ticks / frequency * second + ticks % frequency * second / frequency;
 }
 
+// the GPU time of a chunk's command buffers, from the first one's start to the last one's end. one that had nothing to
+// run has no times (0), and takes no part
+struct GpuSpan {
+  uint64_t start = 0, end = 0;
+
+  void
+  Add(uint64_t from, uint64_t to) {
+    if (!from)
+      return;
+    start = start ? std::min(start, from) : from;
+    end = std::max(end, to);
+  }
+};
+
 // says in each copy, for WMTMetal4BlitHeld, which of its operands `held(handle)` finds in the device's residency set.
 // the recorded commands leave the word unset, so every command gets one
 template <typename Held>
@@ -418,12 +432,15 @@ public:
   }
 
   // a Metal 3 command buffer of `metal3` that runs after all the queue has so far, for work that Metal 4 can't do or is
-  // not to do; null where Metal gives none. nothing else is encoded before CommitMetal3
+  // not to do; null where Metal gives none, and then nothing has happened. `before` encodes the last of the queue's
+  // work before it. nothing else is encoded before CommitMetal3
+  template <typename Before>
   WMT::CommandBuffer
-  BeginMetal3(WMT::CommandQueue metal3) {
+  BeginMetal3(WMT::CommandQueue metal3, Before &&before) {
     auto cmdbuf = metal3.commandBuffer();
     if (!cmdbuf)
       return cmdbuf;
+    before();
     CommitOpen();
     queue_->queue_.signalEvent(queue_->frame_, ++queue_->handoff_value_);
     cmdbuf.encodeWaitForEvent(queue_->frame_, queue_->handoff_value_);

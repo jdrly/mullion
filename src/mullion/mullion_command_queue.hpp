@@ -343,10 +343,12 @@ public:
   // the passes' fences keep the present behind the work. Returns `cmdbuf` where it can't split
   WMT::CommandBuffer SplitForPresent(uint64_t seq, WMT::CommandBuffer cmdbuf);
 
-  // of the encode thread, on Metal 4: a command buffer of commandQueue that runs after what `encoding` has so far
+  // of the encode thread, on Metal 4: a command buffer of commandQueue that runs after what `encoding` has so far and
+  // what `before` adds, which is asked only where Metal gives one
+  template <typename Before>
   WMT::CommandBuffer
-  BeginMetal3(gw2::Mtl4Encoding &encoding) {
-    return encoding.BeginMetal3(commandQueue);
+  BeginMetal3(gw2::Mtl4Encoding &encoding, Before &&before) {
+    return encoding.BeginMetal3(commandQueue, before);
   }
 
   // the pipelines EmulatedCommandContext draws its marshals with: DrawAuto's, the geometry and the tessellation ones

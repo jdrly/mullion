@@ -448,6 +448,12 @@ CommandQueue::WaitForFinishThread() {
             ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
     });
 
+    gw2::GpuSpan gpu_span;
+    if (profile_ || d3d11_stats::Enabled())
+      chunk.forEachCommandBuffer([&](auto &cmdbuf, bool) {
+        gpu_span.Add(cmdbuf.gpuStartTime(), cmdbuf.gpuEndTime());
+      });
+
     if (profile_) {
       auto &buffer = profile_->buffers[internal_seq % kCommandChunkCount];
       uint64_t cpu_end, gpu_end;
@@ -461,13 +467,8 @@ CommandQueue::WaitForFinishThread() {
           for (auto &time : clock)
             time = gw2::TimestampNanoseconds(time, mtl4_->timestampFrequency());
       }
-      uint64_t gpu_start_time = ~uint64_t(0), gpu_end_time = 0;
-      chunk.forEachCommandBuffer([&](auto &cmdbuf, bool) {
-        gpu_start_time = std::min<uint64_t>(gpu_start_time, cmdbuf.gpuStartTime());
-        gpu_end_time = std::max<uint64_t>(gpu_end_time, cmdbuf.gpuEndTime());
-      });
       auto lines = diag::Line("cmdbuf", profile_->id, internal_seq, buffer.committed, completed,
-                              gpu_start_time, gpu_end_time, buffer.submitted, buffer.passes.size(), buffer.presents,
+                              gpu_span.start, gpu_span.end, buffer.submitted, buffer.passes.size(), buffer.presents,
                               buffer.timestamps);
       lines += diag::Line("calibration", profile_->id, internal_seq, buffer.cpu_begin, buffer.gpu_begin, cpu_end, gpu_end);
       for (auto &pass : buffer.passes) {
@@ -499,9 +500,12 @@ CommandQueue::WaitForFinishThread() {
     }
     if (d3d11_stats::Enabled())
       chunk.forEachCommandBuffer([&](auto &cmdbuf, bool last) {
-        d3d11_stats::gpu.Completed(
-            this, last && chunk.signal_frame_latency_fence_ != ~0ull, cmdbuf.gpuStartTime(), cmdbuf.gpuEndTime()
-        );
+        uint64_t start = cmdbuf.gpuStartTime(), end = cmdbuf.gpuEndTime();
+        // on Metal 4 a chunk has command buffers with nothing to run, which would count as times Metal doesn't have.
+        // the times of a failed one are missing
+        if (mtl4_ && !start && cmdbuf.status() == WMTCommandBufferStatusCompleted)
+          start = gpu_span.start, end = gpu_span.end;
+        d3d11_stats::gpu.Completed(this, last && chunk.signal_frame_latency_fence_ != ~0ull, start, end);
       });
     if (chunk.completed)
       chunk.completed();
