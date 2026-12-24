@@ -20,7 +20,6 @@
 #endif
 
 #include "util_env.hpp"
-#include <cstring>
 #include "unknwn.h"
 
 namespace mullion::env {
@@ -46,9 +45,6 @@ std::string getEnvVar(const char *name) {
   const char *result = std::getenv(name);
   value = result ? result : "";
 #endif
-  // a variable that had DXMT's name still answers to it
-  if (value.empty() && !std::strncmp(name, "MULLION_", 8))
-    return getEnvVar(("DXMT_" + std::string(name + 8)).c_str());
   return value;
 }
 

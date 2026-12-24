@@ -657,7 +657,7 @@ def kept(test, env, pe, unix, prefix, wine, outside):
     paths = {path.name.lower(): path for path in pe.values()}
     libraries = [(name, digest(paths[name]), unix.get(paths[name].stem + ".so") and digest(unix[paths[name].stem + ".so"]))
                  for name in sorted(loaded(program, pe, wine))]
-    said = sorted((k, v) for k, v in env.items() if k.startswith(("MULLION_", "DXMT_", "MTL_", "WINEDLLOVERRIDES", "NSZombie"))
+    said = sorted((k, v) for k, v in env.items() if k.startswith(("MULLION_", "MTL_", "WINEDLLOVERRIDES", "NSZombie"))
                   and k not in OUTPUTS)
     named = [k for k, _ in said]
     for value in [*test["cmd"], *(v for _, v in said)]:
@@ -677,7 +677,7 @@ def outside(binary, repeat, installed):
     wine = binary.resolve().parent.parent
     files = [(str(path.relative_to(wine)), path.stat().st_size, path.stat().st_mtime_ns)
              for path in sorted((wine / "lib" / "wine").rglob("*")) if path.is_file() and path.name not in installed]
-    configuration = [(name, digest(name)) for name in ("mullion.conf", "dxmt.conf") if Path(name).is_file()]
+    configuration = [(name, digest(name)) for name in ("mullion.conf",) if Path(name).is_file()]
     macos = subprocess.run(["sw_vers", "-buildVersion"], capture_output=True, text=True).stdout.strip()
     chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
     return [digest(__file__), digest(binary), files, configuration, macos, chip, repeat]

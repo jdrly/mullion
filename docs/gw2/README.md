@@ -7,6 +7,15 @@ AI agents write the changes. Nothing from it goes to upstream Mullion or DXMT, i
 
 My decisions are in [`adr/`](adr/README.md).
 
+## What differs from upstream
+
+- The build and its workflow, and the shader cache's version, both below.
+- A swap chain on another process's window, as Steam's web helper makes one, gets no Metal view and presents through
+  GDI. `winemac.drv` returns no data for such a window, and upstream reads through that `NULL`.
+- Only `MULLION_*` variables and `mullion.conf` configure it. Upstream also reads the `DXMT_*` names and `dxmt.conf`.
+
+There are no switches of my own ([ADR 0002](adr/0002-no-gw2-switches.md)).
+
 ## The build
 
 `.github/workflows/gw2.yml` builds every pull request into `gw2-on-mac` and every push to it, unless the change
@@ -37,7 +46,8 @@ The first line is `git describe`. The others start with their name:
 - `commit:` the full SHA.
 - `switches:` every `MULLION_*` variable the archive's files read, sorted. `.github/gw2/switches.py` takes the names
   from the sources and keeps those the built files hold, so nobody maintains a list. Names made at run time
-  (`MULLION_TRACE_<channel>`, `MULLION_ROUTER_<API>`) aren't in it.
+  (`MULLION_TRACE_<channel>`, `MULLION_ROUTER_<API>`) aren't in it. A name that upstream's `f75e0684` doesn't have
+  fails the build.
 - `engine:` the Mach9 version, its archive's SHA-256 and its Wine version.
 - `AIRCONV_VERSION:` upstream's hand-raised number for the shader converter.
 - `MULLION_CODEGEN_ID:` the converter's id, below.

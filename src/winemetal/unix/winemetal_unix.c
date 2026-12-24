@@ -79,7 +79,7 @@ static bool encoder_errors;
 
 __attribute__((constructor)) static void
 init_encoder_errors(void) {
-  encoder_errors = getenv("MULLION_D3D12_GPU_ERRORS") || getenv("DXMT_D3D12_GPU_ERRORS");
+  encoder_errors = getenv("MULLION_D3D12_GPU_ERRORS");
 }
 
 static NTSTATUS
@@ -1736,7 +1736,7 @@ static unsigned
 emulated_family(void) {
   static int family = -1;
   if (family < 0) {
-    const char *value = (getenv("MULLION_GPU_FAMILY") ?: getenv("DXMT_GPU_FAMILY"));
+    const char *value = getenv("MULLION_GPU_FAMILY");
     family = value ? atoi(value) : 0;
   }
   return family;
@@ -2855,6 +2855,9 @@ _CreateMetalViewFromHWND(void *obj) {
   if (pfn_get_win_data && pfn_release_win_data && pfn_macdrv_view_create_metal_view &&
       pfn_macdrv_view_get_metal_layer) {
     struct macdrv_win_data *win_data = pfn_get_win_data((HWND)params->hwnd);
+    // winemac.drv has none for another process's window: no view, and the swap chain presents through GDI
+    if (!win_data)
+      return STATUS_SUCCESS;
     macdrv_metal_view view =
         pfn_macdrv_view_create_metal_view(win_data->client_cocoa_view, (macdrv_metal_device)params->device);
     params->ret_view = (obj_handle_t)view;
@@ -4758,7 +4761,7 @@ _MTLRenderPipelineState_maxTotalThreadgroupsPerMeshGrid(void *obj) {
   unsigned family = emulated_family();
   uint64_t limit = family && family < sizeof(limits) / sizeof(*limits) && limits[family] ? limits[family] : 1048575;
   // or a limit to test with, which no family has: MULLION_MESH_GRID_LIMIT
-  const char *given = (getenv("MULLION_MESH_GRID_LIMIT") ?: getenv("DXMT_MESH_GRID_LIMIT"));
+  const char *given = getenv("MULLION_MESH_GRID_LIMIT");
   if (given)
     limit = strtoull(given, NULL, 10);
   if (limit && limit < params->ret)

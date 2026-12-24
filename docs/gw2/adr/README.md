@@ -7,3 +7,4 @@ next free number.
 | ADR | Decided | Decision |
 |---|---|---|
 | [0001](0001-gw2-mullion-branch-and-ci.md) | 2026-12-24 | The branch starts at upstream's `main`, has one workflow of its own that builds on one Mac against Mach9's files, and keys the shader cache on the converter's codegen id. Nothing goes upstream. |
+| [0002](0002-no-gw2-switches.md) | 2026-12-24 | No `MULLION_*` switches beyond upstream's `f75e0684`, which CI enforces. A change replaces the old path inside Mullion's own classes, and the `DXMT_*` and `dxmt.conf` fallbacks are deleted. |

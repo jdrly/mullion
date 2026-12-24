@@ -15,3 +15,11 @@ and how it differs from upstream, [`docs/gw2/adr/`](docs/gw2/adr/README.md) hold
   [`docs/DEBUGGING.md`](docs/DEBUGGING.md) still say how the code and its tests are written. Upstream's
   [`CONTRIBUTING.md`](CONTRIBUTING.md) doesn't apply where it says to report something or where a change starts.
 - In what I publish: first person, no em dashes.
+
+## Hard rules
+
+My reasons are in [ADR 0002](docs/gw2/adr/0002-no-gw2-switches.md).
+
+1. **No `MULLION_*` switches beyond upstream's `f75e0684`.** CI fails a build that has one.
+2. **Out with the old, in with the new.** A change deletes the path it replaces and is written in Mullion's own
+   classes: no wrappers ported from DXMT, no second path beside the first.
