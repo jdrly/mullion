@@ -9,6 +9,7 @@
 #include "dxgi_object.hpp"
 #include "dxgi_output.hpp"
 #include "d3d11_context.hpp"
+#include "d3d11_gw2_metalfx.hpp"
 #include "mullion_context.hpp"
 #include "mullion_d3d11_stats.hpp"
 #include "mullion_gw2_pace.hpp"
@@ -151,6 +152,8 @@ public:
     if constexpr (EnableMetalFX) {
       scale_factor = std::max(Config::getInstance().getOption<float>("d3d11.metalSpatialUpscaleFactor", 2), 1.0f);
     }
+
+    LogSubsample();
 
     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_,
                                  pDevice->GetMullionDevice().queue().cmd_library,
@@ -597,6 +600,7 @@ public:
     backbuffers_ = std::move(backbuffers);
     settings_.Resized();
     screen_refresh_rate_ = -1;
+    subsample::swapchain_size.Set({desc_.Width, desc_.Height});
     ApplyLayerProps();
     return S_OK;
   };
@@ -1038,6 +1042,11 @@ public:
 
     if (d3d11_stats::settings().header)
       LogSession();
+    // again, for another swap chain may have been made since
+    if (subsample::Enabled()) {
+      subsample::swapchain_size.Set({desc_.Width, desc_.Height});
+      subsample::counters.Presented();
+    }
     if (hitch_ms > 0) {
       auto &queue = device_->GetMullionDevice().queue();
       auto line = hitches_.Begin(presented, queue.CurrentFrameStatistics(), queue.CurrentFrameSeq(), hitch_ms);
@@ -1209,9 +1218,30 @@ public:
     Logger::info(frames_.Stats(shown.interval));
     Logger::info(frames_.Encode());
     frames_.Restart();
-    for (auto &line : {times ? times->Line() : std::string(), d3d11_stats::gpu.Line(&queue), d3d11_stats::compile.Line()})
+    for (auto &line : {times ? times->Line() : std::string(), d3d11_stats::gpu.Line(&queue), d3d11_stats::compile.Line(),
+                       subsample::counters.Line(subsample::settings().mode)})
       if (!line.empty())
         Logger::info(line);
+  }
+
+  // once in the process, what MULLION_SUBSAMPLE_METALFX was read as
+  static void
+  LogSubsample() {
+    static std::atomic_flag logged;
+    if (logged.test_and_set())
+      return;
+    auto &settings = subsample::settings();
+    if (settings.unknown)
+      WARN("SUBSAMPLE: off, MULLION_SUBSAMPLE_METALFX is neither 1, log nor 0");
+    if (settings.mode == subsample::Mode::Off)
+      return;
+    Logger::info(
+        settings.mode == subsample::Mode::On
+            ? "SUBSAMPLE: on, the draw that stretches the 3D scene samples a MetalFX upscale of it"
+            : "SUBSAMPLE: log, the draws that could stretch the 3D scene are logged and nothing is upscaled"
+    );
+    if (!settings.pin.empty())
+      Logger::info("SUBSAMPLE: only with a pixel shader whose SHA-1 begins with " + settings.pin);
   }
 
   // once in the process, at its first Present

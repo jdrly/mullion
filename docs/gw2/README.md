@@ -48,7 +48,7 @@ The first line is `git describe`. The others start with their name:
 
 What I add to Direct3D 11 for GW2 sits behind environment variables, and all of it is off by default. `1` turns a
 switch on and any other value leaves it off, except where the table says otherwise. I set them before the game starts:
-a change while it runs does nothing for most of them.
+a change while it runs does nothing for most of them. A build has the switches its `VERSION` names.
 
 | Switch | Values | What it does |
 |---|---|---|
@@ -65,6 +65,45 @@ a change while it runs does nothing for most of them.
 | `MULLION_ELIDE_UNUSED_DS` | `1` | Leaves the depth stencil target out of a render pass of the immediate context that has a color target and whose draws neither test nor write depth or stencil. The pass runs as before until its pipelines are compiled for that. It also stops storing planes such a pass doesn't use when the next command clears them. |
 | `MULLION_ELIDE_UNUSED_STENCIL` | `1` | Does the same for the stencil plane alone, in passes that use the depth and not the stencil. |
 | `MULLION_SKIP_REBIND` | `1` | Doesn't bind a pipeline again when the render pass has it bound already. |
+| `MULLION_PACE` | `1` | Gives a present without a minimum duration a deadline one refresh ahead, so macOS doesn't drop the GPU to its lowest clock. A frame interval that is no whole number of refreshes (50 fps at 60 Hz) is kept by sleeping. The refresh rate is read again when a display mode ends, and a present that got no drawable still passes its fences on. |
+| `MULLION_DISPLAY_SYNC` | `1` | With vsync on, a frame meant for one refresh waits for the display's vsync alone, without a minimum duration on top. Longer minimum durations are half a refresh short, so a frame that is a hair late doesn't wait a whole refresh more. |
+| `MULLION_STEADY_SLEEP` | `1` | Measures the presenting thread's sleeps on `QueryPerformanceCounter` instead of the wall clock, so a clock that is set back can't make one longer. |
+| `MULLION_PRESENT_SPLIT` | `1` | Commits the frame's work first and gives the present a command buffer of its own. |
+| `MULLION_BG_FPS` | frames per second up to `1000`, `0` for none | Holds a window in the background to this rate. macOS paces no window it doesn't show, so without a limit the game renders there as fast as it can. |
+| `MULLION_BG_FPS_MINIMIZED` | frames per second up to `1000`, `0` for none | The rate of a minimized window. Without it, a minimized window is in the background like any other. |
+| `MULLION_BG_POLICY` | `focus`, `occlusion` | What counts as the background for `MULLION_BG_FPS`. `focus`, the default, is another process's window in front, or none. `occlusion` is a window nobody can see, so a game beside a small window in front keeps its rate. Any other value is `focus`, with a warning in the log. |
+| `MULLION_WARM` | `all`, `cache` | Remembers the pipelines the game draws with, up to 16,384 of them, and makes them ahead in its next session, two at a time. `cache` makes only those whose converted shaders the shader cache still holds, so it converts nothing ahead. Without a shader cache it is off. |
+| `MULLION_COMPILE_DEMAND` | `1` | Compiles the pipelines a draw waits for before those nothing waits for yet. `MULLION_WARM` turns it on by itself. |
+| `MULLION_SUBSAMPLE_METALFX` | `1`, `log` | With the game's Render Sampling at Subsample, upscales the 3D scene with MetalFX and leaves the UI at its full resolution. `log` changes nothing and logs the draws that could be the one to upscale for. See [below](#subsample-with-metalfx). |
+| `MULLION_SUBSAMPLE_METALFX_PS` | the first hex digits of a SHA-1 | Lets `MULLION_SUBSAMPLE_METALFX` take only a draw whose pixel shader's SHA-1 begins with this. Not set, it takes any. |
+
+### Subsample with MetalFX
+
+At Render Sampling: Subsample, GW2 renders its 3D scene smaller than the window, stretches it over a full-size target
+with one draw, and draws its UI on top. `MULLION_SUBSAMPLE_METALFX=1` finds that draw and lets it sample a MetalFX
+spatial upscale of the scene. The game's own pixel shader still runs, and no other draw changes. I ported the idea from
+my DXMT fork. Which draw it is was worked out from the game's description, not from a capture, so the first session
+should run with `log`.
+
+The draw has to be all of this:
+
+- one or two triangles, once, without geometry or tessellation shaders and without blending, over the whole of a
+  single target that isn't multisampled and has the swap chain's size;
+- with one texture that is 1.25 to 4 times smaller than the target, by the same ratio on both axes, and none that
+  covers it. The texture has one level and no multisampling, in a color format MetalFX takes;
+- with a pixel shader that only samples. One that loads texels by their coordinates would read the wrong place of a
+  larger texture.
+
+Anything else runs as it would without the switch. At Render Sampling: Native that is every draw: nothing is upscaled,
+and no scaler is made. A resize drops the scalers. When MetalFX makes none, the log says so once and the game's own
+stretch runs until the next resize.
+
+Each kind of draw that could be the one is logged once, up to 64, as `SUBSAMPLE candidate:` with `accept=yes` or
+`accept=no(<reason>)`. The reasons are `rtvs`, `swapchain`, `viewport`, `rtv_msaa`, `blend`, `pin`, `ps_unparsed`,
+`ps_load`, `srvs`, `fullsize`, `ratio`, `view`, `mips`, `msaa`, `format`, `usage` and `metalfx`. With `1` a draw that
+fails before its textures are looked at isn't logged, with `log` it is. The line's `ps=` is what
+`MULLION_SUBSAMPLE_METALFX_PS` takes. `MULLION_STATS=1` adds a `SUBSAMPLE` line with the candidates, the accepted and
+the upscaled draws per frame: `upscaled=1.00` is what it should say.
 
 ## The shader cache
 
