@@ -40,6 +40,7 @@
 #include "d3d11_query.hpp"
 #include "mullion_buffer.hpp"
 #include "mullion_context.hpp"
+#include "mullion_diag.hpp"
 #include "mullion_format.hpp"
 #include "mullion_info.hpp"
 #include "mullion_memory.hpp"
@@ -3569,7 +3570,7 @@ public:
     }
 
     if (should_invalidate_pass) {
-      InvalidateCurrentPass();
+      InvalidateCurrentPass(false, false);
     }
   }
 
@@ -5852,6 +5853,157 @@ public:
     EmitST([](ArgumentEncodingContext &enc) { enc.splitVisibilityResult(); });
   }
 
+  // MULLION_ELIDE_UNUSED_DS and MULLION_ELIDE_UNUSED_STENCIL (off unless 1, read once): a render pass of the immediate
+  // context leaves out the depth stencil planes no draw of it tests or writes, which Metal would load and store around
+  // it. what the pass uses is known only at its end, so its commands take the pipelines of the new targets there. until
+  // those are compiled the pass runs as it is
+  using DepthStencilGroup = ds::PassGroup<MTLCompiledGraphicsPipeline, IMTLD3D11DepthStencilState>;
+  ds::PassTracker<DepthStencilGroup> ds_passes_;
+  // the pipeline bound since the last draw
+  MTLCompiledGraphicsPipeline *ds_pipeline_ = nullptr;
+
+  static_assert(ds::kDepth == D3D11_CLEAR_DEPTH && ds::kStencil == D3D11_CLEAR_STENCIL &&
+                ds::kDepth == D3D11_DSV_READ_ONLY_DEPTH && ds::kStencil == D3D11_DSV_READ_ONLY_STENCIL &&
+                ds::kCompareAlways == D3D11_COMPARISON_ALWAYS && ds::kStencilKeep == D3D11_STENCIL_OP_KEEP &&
+                ds::kDepthWriteZero == D3D11_DEPTH_WRITE_MASK_ZERO);
+
+  static ds::Switches
+  DepthStencilSwitches() {
+    static const ds::Switches switches{
+        env::getEnvVar("MULLION_ELIDE_UNUSED_DS") == "1", env::getEnvVar("MULLION_ELIDE_UNUSED_STENCIL") == "1"
+    };
+    return switches;
+  }
+
+  static bool
+  ElidesDepthStencil() {
+    if constexpr (kIsImmediate)
+      return bool(DepthStencilSwitches());
+    else
+      return false;
+  }
+
+  void
+  BeginDepthStencilPass(bool has_color) {
+    static_assert(kIsImmediate); // a list may run in several chunks, or more than once
+    auto &om = state_.OutputMerger;
+    ds::Signature signature;
+    for (unsigned i = 0; i < om.NumRTVs; i++)
+      if (auto &rtv = om.RTVs[i])
+        signature.colors[i] = {rtv->texture().ptr(), rtv->viewId(), rtv->description().DepthPlane};
+    signature.depth_stencil = {om.DSV->texture().ptr(), om.DSV->viewId(), 0};
+    signature.color_count = om.NumRTVs;
+    signature.array_length = om.ArrayLength;
+    signature.dsv_readonly = om.DSV->readonlyFlags();
+    auto format = om.DSV->pixelFormat();
+    ds_passes_.Begin(
+        signature,
+        {DepthStencilPlanarFlags(format), om.DSV->readonlyFlags(), has_color,
+         format == WMTPixelFormatDepth32Float_Stencil8},
+        ctx_state.cmd_queue.CurrentSeqId()
+    );
+  }
+
+  // the planes the draw being recorded uses, where they may differ from the last draw's
+  void
+  RecordDepthStencilUse(DepthStencilGroup &group) {
+    if (!ds_pipeline_ && !dirty_state.any(DirtyState::DepthStencilState, DirtyState::RasterizerState))
+      return;
+    IMTLD3D11DepthStencilState *state =
+        state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state;
+    D3D11_DEPTH_STENCIL_DESC desc;
+    state->GetDesc(&desc);
+    group.used |= ds::PlanesUsed(desc);
+    // Metal biases the depth a pixel shader reads only where the pass has a depth attachment
+    if (auto shader = GetManagedShader<PipelineStage::Pixel>()) {
+      auto &pixel = shader->reflection().PixelShader;
+      if (pixel.DepthOutput || (pixel.PositionDepth && !(depth_bias_ == MetalDepthBias{})))
+        group.used |= ds::kDepth;
+    }
+    group.Add(DepthStencilSwitches(), std::exchange(ds_pipeline_, nullptr), state);
+  }
+
+  // on the encoding thread, before the pass ends: an attachment left out here is not written by it (endPass)
+  static void
+  ElideDepthStencil(ArgumentEncodingContext &enc, DepthStencilGroup &group, MTLD3D11Device *device) {
+    auto &pass = *enc.currentRenderEncoder();
+    if (!group.decision)
+      group.decision = DecideDepthStencil(group, device);
+    auto &decision = *group.decision;
+    uint32_t omitted = decision.omitted;
+    if (omitted && !ds::ReplaceHandles(decision.pipelines, decision.states, [&](auto &&visit) {
+          for (auto cmd = reinterpret_cast<wmtcmd_base *>(&pass.cmd_head); cmd;
+               cmd = reinterpret_cast<wmtcmd_base *>(cmd->next.ptr)) {
+            if (cmd->type == WMTRenderCommandSetPSO)
+              visit(true, reinterpret_cast<wmtcmd_render_setpso *>(cmd)->pso);
+            else if (cmd->type == WMTRenderCommandSetDSSO)
+              visit(false, reinterpret_cast<wmtcmd_render_setdsso *>(cmd)->dsso);
+          }
+        }))
+      omitted = 0;
+    uint32_t discarded = group.Discards(DepthStencilSwitches()) & ~omitted;
+    if (discarded & ds::kDepth) {
+      pass.depth.load_action = WMTLoadActionDontCare;
+      pass.depth.store_action = WMTStoreActionDontCare;
+    }
+    if (discarded & ds::kStencil) {
+      pass.stencil.load_action = WMTLoadActionDontCare;
+      pass.stencil.store_action = WMTStoreActionDontCare;
+    }
+    if (omitted & ds::kDepth)
+      pass.depth = {};
+    if (omitted & ds::kStencil)
+      pass.stencil = {};
+    pass.dsv_planar_flags &= ~omitted;
+    pass.dsv_readonly_flags &= ~omitted;
+    if (diag::trace_encoders && (omitted || discarded))
+      Logger::info(str::format("depth stencil ", pass.render_target_width, "x", pass.render_target_height,
+                               ": planes omitted ", omitted, ", discarded ", discarded));
+  }
+
+  // nothing is left out until every pipeline of the passes has its variant: the device's cache compiles them meanwhile
+  static DepthStencilGroup::Decision
+  DecideDepthStencil(const DepthStencilGroup &group, MTLD3D11Device *device) {
+    DepthStencilGroup::Decision decision;
+    uint32_t omitted = group.Omits(DepthStencilSwitches());
+    if (!omitted)
+      return decision;
+    bool all = omitted == group.target.planes, ready = true;
+    for (auto pipeline : group.pipelines) {
+      auto variant = pipeline->ds_variants.Get(all ? ds::Variant::NoDepthStencil : ds::Variant::NoStencil, [&] {
+        auto desc = *pipeline->description;
+        if (all) {
+          desc.DepthStencilFormat = WMTPixelFormatInvalid;
+          desc.DepthUnorm24 = false;
+        } else {
+          desc.OmitStencil = true;
+        }
+        MTLCompiledGraphicsPipeline *made = nullptr;
+        device->CreateGraphicsPipeline(&desc, &made);
+        return made;
+      });
+      if (!variant || !variant->GetIsDone() || !pipeline->GetIsDone()) {
+        ready = false;
+        continue;
+      }
+      MTL_COMPILED_GRAPHICS_PIPELINE from{}, to{};
+      pipeline->GetPipeline(&from);
+      variant->GetPipeline(&to);
+      if (!from.PipelineState || !to.PipelineState)
+        ready = false;
+      else
+        decision.pipelines.Add(from.PipelineState.handle, to.PipelineState.handle);
+    }
+    if (!ready)
+      return {};
+    uint32_t planes = group.target.planes, readonly = group.target.readonly;
+    for (auto state : group.states)
+      decision.states.Add(state->GetDepthStencilState(planes, readonly).handle,
+                          state->GetDepthStencilState(planes & ~omitted, readonly & ~omitted).handle);
+    decision.omitted = omitted;
+    return decision;
+  }
+
   // on the encoding thread: a depth stencil texture made without Metal's format view (MULLION_DEPTH_COMPRESS), which no
   // stencil view has moved to an allocation with it (Texture::deferFormatView)
   static bool
@@ -5907,10 +6059,12 @@ public:
   All pass can be invalidated by reasons:
   - a encoder type switch
   - flush/present
+  `reads_targets` is false where nothing recorded before the next pass can read the depth stencil the last one left
+  (ds::PassTracker)
   Return value indicates if a commit happens
   */
   bool
-  InvalidateCurrentPass(bool defer_commit = false) {
+  InvalidateCurrentPass(bool defer_commit = false, bool reads_targets = true) {
     VisibilityQueryBoundary(false);
     switch (cmdbuf_state) {
     case CommandBufferState::Idle:
@@ -5925,9 +6079,17 @@ public:
       //   ctx.dsv_planar_flags = 0;
       // });
       // vro_state.endEncoder();
-      EmitST([](ArgumentEncodingContext& enc) {
-        enc.endPass();
-      });
+      if (auto group = ds_passes_.End()) {
+        EmitST([group = std::move(group), device = device](ArgumentEncodingContext &enc) {
+          ElideDepthStencil(enc, *group, device);
+          enc.endPass();
+        });
+      } else {
+        EmitST([](ArgumentEncodingContext& enc) {
+          enc.endPass();
+        });
+      }
+      ds_pipeline_ = nullptr;
       allocated_encoder_argbuf_size_ = nullptr;
       visibility_result_segments_ = 0;
       pass_scissors_ = pass_viewports_ = 0;
@@ -5957,6 +6119,9 @@ public:
       break;
     }
 
+    // after the pass ended: the caller may record a copy of its targets next, without asking again
+    if (reads_targets)
+      ds_passes_.Interrupt();
     cmdbuf_state = CommandBufferState::Idle;
     if (promote_flush && !defer_commit) {
       Commit();
@@ -6000,7 +6165,7 @@ public:
   void
   ClearRenderTargetView(D3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4]) {
     PrepareTextureUse({pRenderTargetView->texture()});
-    InvalidateCurrentPass();
+    InvalidateCurrentPass(false, false);
     UseWrappedView(pRenderTargetView, true);
     auto stored = RenderTargetColor(pRenderTargetView->pixelFormat(), ColorRGBA);
     auto clear_color = WMTClearColor{stored[0], stored[1], stored[2], stored[3]};
@@ -6019,7 +6184,10 @@ public:
     ClearFlags &= DepthStencilPlanarFlags(pDepthStencilView->pixelFormat());
     if (ClearFlags == 0)
       return;
-    InvalidateCurrentPass();
+    InvalidateCurrentPass(false, false);
+    if (ElidesDepthStencil())
+      ds_passes_.Clear(pDepthStencilView->texture().ptr(), pDepthStencilView->viewId(), ClearFlags,
+                       ctx_state.cmd_queue.CurrentSeqId());
     UseWrappedView(pDepthStencilView, true);
     auto &props = pDepthStencilView->description();
 
@@ -6168,6 +6336,11 @@ public:
 
       auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
       allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
+
+      if constexpr (kIsImmediate) {
+        if (ElidesDepthStencil() && state_.OutputMerger.DSV)
+          BeginDepthStencilPass(effective_render_target != 0);
+      }
 
       bool single_raster = !uav_only && rs->ForcedSampleCount() == 1;
       std::shared_ptr<Prelude> prelude;
@@ -6650,6 +6823,9 @@ public:
       return DrawCallStatus::Invalid;
     }
 
+    if (auto group = ds_passes_.Open())
+      group->UseAll();
+
     MTLCompiledTessellationMeshPipeline *pipeline;
 
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
@@ -6709,6 +6885,9 @@ public:
     if (!SwitchToRenderEncoder()) {
       return DrawCallStatus::Invalid;
     }
+
+    if (auto group = ds_passes_.Open())
+      group->UseAll();
 
     MTLCompiledGeometryPipeline *pipeline;
 
@@ -6783,6 +6962,7 @@ public:
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
 
     MTLCompiledGraphicsPipeline *pipeline = RecentGraphicsPipeline(pipelineDesc);
+    ds_pipeline_ = pipeline;
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
       if (enc.pipelineStatisticsActive())
         enc.currentRenderEncoder()->statistics_separate_rasterization = false;
@@ -6880,6 +7060,8 @@ public:
         UseWrappedView(dsv, dsv->readonlyFlags() != DepthStencilPlanarFlags(dsv->pixelFormat()));
     }
     UpdateVertexBuffer();
+    if (auto group = ds_passes_.Open())
+      RecordDepthStencilUse(*group);
     if (dirty_state.any(DirtyState::DepthStencilState)) {
       IMTLD3D11DepthStencilState *state =
           state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state;
