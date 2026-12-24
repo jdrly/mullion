@@ -40,6 +40,8 @@ WMTSampleBufferAttachmentInfo
 CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
   auto &buffer = profile_->buffers[argument_encoding_ctx.currentSeqId() % kCommandChunkCount];
   buffer.presents += pass->type == EncoderType::Present;
+  if (pass->type == EncoderType::Present)
+    buffer.presenter = static_cast<PresentData *>(pass)->presenter;
   const char *kind = pass->type == EncoderType::Render            ? "Render"
                      : pass->type == EncoderType::Compute         ? "Compute"
                      : pass->type == EncoderType::Blit            ? "Blit"
@@ -369,6 +371,11 @@ CommandQueue::WaitForFinishThread() {
           lines += diag::Line("event", profile_->id, internal_seq, pass.id, pass.event);
       }
       diag::Write(lines);
+      DXGI_FRAME_STATISTICS shown{};
+      if (buffer.presenter && FAILED(buffer.presenter->frameStatistics(&shown, 1)))
+        shown = {};
+      diag::Completed(profile_->id, internal_seq, buffer, completed, gpu.start, gpu.end, shown.PresentCount,
+                      diag::Nanoseconds(shown.SyncQPCTime.QuadPart));
       for (auto &samples : buffer.samples)
         if (samples.buffer)
           timestamp_samples.Return(std::move(samples.buffer));
