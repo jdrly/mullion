@@ -892,6 +892,12 @@ public:
     );
   }
 
+  void
+  UpscaleScenesTo(uint32_t width, uint32_t height) {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+    subsample_.Resize(width, height);
+  }
+
 private:
   std::vector<Com<MTLD3D11OcclusionQuery>> pending_occlusion_queries;
   CommandQueue &cmd_queue;
@@ -905,6 +911,11 @@ private:
 std::unique_ptr<MTLD3D11DeviceContextBase>
 InitializeImmediateContext(MTLD3D11Device *pDevice, CommandQueue &cmd_queue) {
   return std::make_unique<MTLD3D11ImmediateContext>(pDevice, cmd_queue);
+}
+
+void
+UpscaleScenesTo(IMTLD3D11DeviceContext *immediate, uint32_t width, uint32_t height) {
+  static_cast<MTLD3D11ImmediateContext *>(immediate)->UpscaleScenesTo(width, height);
 }
 
 }; // namespace mullion
