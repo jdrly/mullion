@@ -1,8 +1,10 @@
+#include <map>
 #include <mutex>
 #include <set>
 #include <cstdlib>
 #include <cstring>
 #include "nt/air_builder.hpp"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
@@ -30,7 +32,6 @@
 #include "llvm/Transforms/IPO/GlobalOpt.h"
 #include "llvm/Transforms/IPO/SCCP.h"
 #include "llvm/Transforms/IPO/Annotation2Metadata.h"
-#include "llvm/Transforms/IPO/ForceFunctionAttrs.h"
 #include "llvm/Transforms/IPO/InferFunctionAttrs.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
 
@@ -84,6 +85,16 @@ void initializeModule(llvm::Module &M) {
 
 static std::once_flag llvm_overwrite;
 
+static bool
+hasDeclaredFunctionWithPrefix(const llvm::Module &M, std::initializer_list<StringRef> Prefixes) {
+  for (const auto &F : M)
+    if (F.isDeclaration())
+      for (auto Prefix : Prefixes)
+        if (F.getName().startswith(Prefix))
+          return true;
+  return false;
+}
+
 // Metal's compiler counts the leading zeros and the ones of a 32-bit value it can tell is all ones or zero (a
 // sign-extended bool, or what it folds to one) as if the value were 16 bits wide: clz(c == 0 ? ~0u : 0u) is 16 for
 // c = 0, and popcount of it 16, not 0 and 32, for scalars and vectors alike (an M6, macOS 27.3; tests/fuzz.py found
@@ -95,6 +106,8 @@ static std::once_flag llvm_overwrite;
 static void
 AvoidNarrowedSignBitCounts(llvm::Module &M) {
   if (auto skip = getenv("MULLION_AIRCONV_SKIP"); skip && strstr(skip, "sign-bit-counts"))
+    return;
+  if (!hasDeclaredFunctionWithPrefix(M, {"air.clz.", "air.popcount."}))
     return;
   std::vector<CallInst *> counts;
   for (auto &F : M)
@@ -334,38 +347,44 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // But a full optimization pipeline is also too heavy
   // So we choose some passes that really matter to run
 
-  // Create the analysis managers.
-  // These must be declared in this order so that they are destroyed in the
-  // correct order due to inter-analysis-manager references.
-  LoopAnalysisManager LAM;
-  FunctionAnalysisManager FAM;
-  CGSCCAnalysisManager CGAM;
-  ModuleAnalysisManager MAM;
+  // registered once per thread. only the registrations outlive a shader: what the analyses found is kept by the
+  // addresses of its IR, which the next one can reuse.
+  // TargetLibraryAnalysis also keeps what it read from the first triple, which is the same for every triple the
+  // converter sets
+  struct AnalysisManagers {
+    // the managers' callbacks refer to these two, and each manager to those before it, so they go in reverse
+    PassInstrumentationCallbacks PIC;
+    PassBuilder PB;
+    LoopAnalysisManager LAM;
+    FunctionAnalysisManager FAM;
+    CGSCCAnalysisManager CGAM;
+    ModuleAnalysisManager MAM;
 
-  // Create the new pass manager builder.
-  // Take a look at the PassBuilder constructor parameters for more
-  // customization, e.g. specifying a TargetMachine or various debugging
-  // options.
-  llvm::PassInstrumentationCallbacks PIC;
-  PassBuilder PB(nullptr, PipelineTuningOptions(), {}, &PIC);
-
-  // Register all the basic analyses with the managers.
-  PB.registerModuleAnalyses(MAM);
-  PB.registerCGSCCAnalyses(CGAM);
-  PB.registerFunctionAnalyses(FAM);
-  PB.registerLoopAnalyses(LAM);
-  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
-
-  // llvm::StandardInstrumentations SI(true);
-  // SI.registerCallbacks(PIC, &FAM);
+    AnalysisManagers() : PB(nullptr, PipelineTuningOptions(), {}, &PIC) {
+      PB.registerModuleAnalyses(MAM);
+      PB.registerCGSCCAnalyses(CGAM);
+      PB.registerFunctionAnalyses(FAM);
+      PB.registerLoopAnalyses(LAM);
+      PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+    }
+  };
+  thread_local AnalysisManagers Managers;
+  auto Clear = make_scope_exit([] {
+    // the outer ones first: their proxies clear the inner managers
+    Managers.MAM.clear();
+    Managers.CGAM.clear();
+    Managers.FAM.clear();
+    Managers.LAM.clear();
+  });
 
   ModulePassManager MPM;
 
-  // Convert @llvm.global.annotations to !annotation metadata.
-  MPM.addPass(Annotation2MetadataPass());
+  // a pass is left out where the module has nothing for it to change
 
-  // Force any function attributes we want the rest of the pipeline to observe.
-  MPM.addPass(ForceFunctionAttrsPass());
+  // Convert @llvm.global.annotations to !annotation metadata.
+  if (M.getNamedGlobal("llvm.global.annotations"))
+    MPM.addPass(Annotation2MetadataPass());
+
   // Do basic inference of function attributes from known properties of system
   // libraries and other oracles.
   MPM.addPass(InferFunctionAttrsPass());
@@ -376,18 +395,40 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     FunctionPassManager EarlyFPM;
     // Lower llvm.expect to metadata before attempting transforms.
     // Compare/branch metadata may alter the behavior of passes like SimplifyCFG.
-    EarlyFPM.addPass(LowerExpectIntrinsicPass());
+    if (hasDeclaredFunctionWithPrefix(M, {"llvm.expect."}))
+      EarlyFPM.addPass(LowerExpectIntrinsicPass());
     EarlyFPM.addPass(SimplifyCFGPass());
     EarlyFPM.addPass(SROAPass());
     EarlyFPM.addPass(EarlyCSEPass());
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(EarlyFPM), true /* ? */));
   }
 
-  MPM.addPass(AlwaysInlinerPass());
+  bool HasAlwaysInline = false;
+  bool HasDeadArgumentCandidate = false;
+  for (const auto &F : M) {
+    if (F.isDeclaration())
+      continue;
+    HasAlwaysInline |= F.hasFnAttribute(Attribute::AlwaysInline);
+    // of a function visible outside, the pass still drops what its callers give for arguments it doesn't use
+    HasDeadArgumentCandidate |= F.hasLocalLinkage() || !F.use_empty();
+  }
+  if (HasAlwaysInline)
+    MPM.addPass(AlwaysInlinerPass());
   MPM.addPass(IPSCCPPass());
   MPM.addPass(GlobalOptPass());
-  MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass()));
-  MPM.addPass(DeadArgumentEliminationPass());
+
+  struct ConditionalPromotePass : PassInfoMixin<ConditionalPromotePass> {
+    PreservedAnalyses
+    run(Function &F, FunctionAnalysisManager &AM) {
+      for (auto &I : F.getEntryBlock())
+        if (isa<AllocaInst>(I))
+          return PromotePass().run(F, AM);
+      return PreservedAnalyses::all();
+    }
+  };
+  MPM.addPass(createModuleToFunctionPassAdaptor(ConditionalPromotePass()));
+  if (HasDeadArgumentCandidate)
+    MPM.addPass(DeadArgumentEliminationPass());
 
   {
     // Create a small function pass pipeline to cleanup after all the global
@@ -413,8 +454,29 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     if (!skip || !strstr(skip, "simdgroup-barrier"))
       GlobalCleanupPM.addPass(air::SimdgroupImplicitMemBarrierPass());
     GlobalCleanupPM.addPass(air::GuardOutOfBoundsPass());
-    GlobalCleanupPM.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true));
-    GlobalCleanupPM.addPass(EarlyCSEPass(/*UseMemorySSA=*/true));
+
+    // without a loop, there is nothing to put into canonical form for LICM either
+    struct ConditionalLICMPass : PassInfoMixin<ConditionalLICMPass> {
+      PreservedAnalyses
+      run(Function &F, FunctionAnalysisManager &AM) {
+        if (F.size() == 1 || AM.getResult<LoopAnalysis>(F).empty())
+          return PreservedAnalyses::all();
+        return createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true).run(F, AM);
+      }
+    };
+    GlobalCleanupPM.addPass(ConditionalLICMPass());
+
+    // EarlyCSE asks MemorySSA only about reads of different memory generations, and a single block that writes
+    // nothing has one
+    struct AdaptiveEarlyCSEPass : PassInfoMixin<AdaptiveEarlyCSEPass> {
+      PreservedAnalyses
+      run(Function &F, FunctionAnalysisManager &AM) {
+        bool UseMemorySSA =
+            F.size() > 1 || any_of(instructions(F), [](const Instruction &I) { return I.mayWriteToMemory(); });
+        return EarlyCSEPass(UseMemorySSA).run(F, AM);
+      }
+    };
+    GlobalCleanupPM.addPass(AdaptiveEarlyCSEPass());
     GlobalCleanupPM.addPass(ADCEPass());
     // loads move ahead of what uses them, at most 32 registers of values ahead (MULLION_AIRCONV_HOIST_LOADS, which
     // the shader cache's key has, for another window): more, and Metal's compiler spills them
@@ -429,7 +491,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // MPM.addPass(VerifierPass());
 
   // Optimize the IR!
-  MPM.run(M, MAM);
+  MPM.run(M, Managers.MAM);
   ContractOutsidePosition(M);
   AvoidNarrowedSignBitCounts(M);
   AvoidConstantDividends(M);
@@ -443,8 +505,39 @@ removeNamedMetadata(llvm::Module &M, StringRef Name) {
   }
 }
 
+// whether the shader declares a function the library defines: one that calls none has nothing to link
+static bool
+callsLibrary(const llvm::Module &M, StringRef bitcode) {
+  static std::mutex lock;
+  // never destroyed: another thread may still convert a shader while the process exits
+  static auto &libraries = *new std::map<const char *, std::vector<std::string>>;
+  const std::vector<std::string> *names;
+  {
+    std::lock_guard guard(lock);
+    auto [entry, fresh] = libraries.try_emplace(bitcode.data());
+    if (fresh) {
+      LLVMContext context;
+      if (auto module = getLazyBitcodeModule(MemoryBufferRef(bitcode, "air"), context)) {
+        for (auto &F : **module)
+          if (!F.isDeclaration())
+            entry->second.push_back(F.getName().str());
+      } else {
+        // not expected to see this unless something really bad happened in compile time
+        errs() << "Failed to parse air bitcode: " << toString(module.takeError()) << "\n";
+      }
+    }
+    names = &entry->second;
+  }
+  return any_of(*names, [&](const std::string &name) {
+    auto F = M.getFunction(name);
+    return F && F->isDeclaration();
+  });
+}
+
 template<size_t N>
 void linkShader(llvm::Module &M, const unsigned char (&bitcode)[N], bool inline_all = false) {
+  if (!callsLibrary(M, StringRef((const char *)bitcode, N)))
+    return;
   // read in place, and lazily: the linker materializes only the functions the shader calls, and what they need
   Expected<std::unique_ptr<Module>> modOrErr =
       getLazyBitcodeModule(MemoryBufferRef(StringRef((const char *)bitcode, N), "air"), M.getContext());
@@ -493,8 +586,7 @@ linkDenorm(llvm::Module &M) {
 // a target-independent rasterizer's coverage) where no instruction of the shader names them
 void
 linkSamplePos(llvm::Module &M) {
-  if (M.getFunction("mullion.sample_pos.i32") || M.getFunction("mullion.forced_coverage.i32"))
-    linkShader(M, air_samplepos);
+  linkShader(M, air_samplepos);
 }
 
 void
