@@ -2416,3 +2416,9 @@ WMTBootstrapKeep(const char *name, obj_handle_t object) {
   params.name[sizeof(params.name) - 1] = '\0';
   UNIX_CALL(WMTUnixBootstrapKeep, &params);
 }
+
+WINEMETAL_API void
+MTLCommandBuffer_presentDrawableWithDeadline(obj_handle_t cmdbuf, obj_handle_t drawable, double deadline) {
+  struct unixcall_generic_obj_obj_double_noret params = {.handle = cmdbuf, .arg0 = drawable, .arg1 = deadline};
+  UNIX_CALL(WMTUnixCommandBufferPresentDrawableWithDeadline, &params);
+}

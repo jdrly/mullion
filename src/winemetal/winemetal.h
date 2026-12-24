@@ -1807,6 +1807,10 @@ WINEMETAL_API void MTLCommandBuffer_presentDrawable(obj_handle_t cmdbuf, obj_han
 WINEMETAL_API void
 MTLCommandBuffer_presentDrawableAfterMinimumDuration(obj_handle_t cmdbuf, obj_handle_t drawable, double after);
 
+// presentDrawable:atTime: `deadline` seconds from now, on the clock Metal takes the time on (CACurrentMediaTime)
+WINEMETAL_API void
+MTLCommandBuffer_presentDrawableWithDeadline(obj_handle_t cmdbuf, obj_handle_t drawable, double deadline);
+
 enum WMTGPUFamily {
   WMTGPUFamilyApple1 = 1001,
   WMTGPUFamilyApple2 = 1002,
@@ -2791,7 +2795,7 @@ enum { WMTUnixSampledEncoder = 167, WMTUnixDiagWrite, WMTUnixDispatchDataBytes, 
        WMTUnixRemoveOtherVersions, WMTUnixGetMemoryState, WMTUnixResidencySetRequestResidency,
        WMTUnixDeviceTemporalScalerSupport, WMTUnixDeviceNewFrameInterpolator, WMTUnixCommandBufferFrameInterpolate,
        WMTUnixMetalViewIsOccluded, WMTUnixMetalViewWaitVisible,
-       WMTUnixSetThreadQoS, WMTUnixCallCount };
+       WMTUnixSetThreadQoS, WMTUnixCommandBufferPresentDrawableWithDeadline, WMTUnixCallCount };
 WINEMETAL_API obj_handle_t MTLCommandBuffer_sampledCommandEncoder(obj_handle_t cmdbuf, enum WMTSampledEncoder type,
                                                                   const struct WMTSampleBufferAttachmentInfo *samples,
                                                                   const struct WMTRenderPassInfo *render_info);
