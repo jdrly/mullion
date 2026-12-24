@@ -18,7 +18,9 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   IMTLD3D11StreamOutputLayout *SOLayout;
   UINT NumColorAttachments;
   WMTPixelFormat ColorAttachmentFormats[8];
-  WMTPixelFormat DepthStencilFormat;
+  // of the planes the pass attaches (PassPlanes), Invalid for the others
+  WMTPixelFormat DepthFormat;
+  WMTPixelFormat StencilFormat;
   // the pixel shader writes depth to D24_UNORM_S8_UINT, which Metal keeps as 32-bit float: it rounds it to 24 bits
   bool DepthUnorm24;
   WMTPrimitiveTopologyClass TopologyClass;
@@ -97,7 +99,8 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.InputLayout);
     // the blending the pipeline takes of its state, which states made apart share (IMTLD3D11BlendState::PipelineHash)
     state.add(v.BlendState ? v.BlendState->PipelineHash(v.NumColorAttachments) : 0);
-    state.add((size_t)v.DepthStencilFormat);
+    state.add((size_t)v.DepthFormat);
+    state.add((size_t)v.StencilFormat);
     state.add(v.DepthUnorm24);
     state.add((size_t)v.TopologyClass);
     state.add((size_t)v.IndexBufferFormat);
@@ -142,7 +145,8 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
            (x.DomainShader == y.DomainShader) && 
            (x.GeometryShader == y.GeometryShader) &&
            (x.InputLayout == y.InputLayout) &&
-           (x.DepthStencilFormat == y.DepthStencilFormat) && (x.DepthUnorm24 == y.DepthUnorm24) &&
+           (x.DepthFormat == y.DepthFormat) && (x.StencilFormat == y.StencilFormat) &&
+           (x.DepthUnorm24 == y.DepthUnorm24) &&
            (x.TopologyClass == y.TopologyClass) &&
            (x.RasterizationEnabled == y.RasterizationEnabled) &&
            (x.GSStripTopology == y.GSStripTopology) &&

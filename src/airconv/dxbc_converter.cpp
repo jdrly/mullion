@@ -2419,6 +2419,7 @@ static int SM50InitializeUncached(
       pRefl->PixelShader.PrimitiveID = sm50_shader->ps_primitive_id;
       pRefl->PixelShader.Barycentrics = sm50_shader->shader_info.use_barycentrics;
       pRefl->PixelShader.DepthOutput = sm50_shader->ps_depth_output;
+      pRefl->PixelShader.StencilOutput = sm50_shader->ps_stencil_output;
       pRefl->PixelShader.EarlyTests = sm50_shader->func_signature.EarlyFragmentTests();
       pRefl->PixelShader.Discards = sm50_shader->shader_info.discards;
       pRefl->PixelShader.VertexValues = sm50_shader->shader_info.vertex_value_reg_mask != 0;

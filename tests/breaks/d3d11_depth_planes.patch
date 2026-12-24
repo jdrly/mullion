@@ -1,0 +1,12 @@
+# goes on in a pass without the plane a draw tests.
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -6823,8 +6823,6 @@
+       if (std::exchange(depth_bias_, bias).offset != bias.offset)
+         dirty_state.set(DirtyState::Viewport);
+     }
+-    if (omitted_planes_ && (omitted_planes_ & UsedPlanes()))
+-      InvalidateCurrentPass(true);
+     if (PreRasterAfterFragment<IndexedDraw>(pArgs))
+       InvalidateCurrentPass(true);
+     RecordFragmentAccess();

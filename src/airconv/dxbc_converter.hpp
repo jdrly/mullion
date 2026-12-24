@@ -673,6 +673,8 @@ public:
   bool ps_primitive_id = false;
   // a pixel shader that outputs depth (MTL_PIXEL_SHADER_REFLECTION's DepthOutput)
   bool ps_depth_output = false;
+  // one that outputs a stencil reference (StencilOutput)
+  bool ps_stencil_output = false;
   std::string dxil; // bitcode of a DXIL shader, empty for DXBC
   // a DXIL library's ray tracing shaders, by their functions' names
   struct RayShader {

@@ -581,6 +581,12 @@ public:
     return states_[planar_flags & 3][readonly_flags & 3];
   }
 
+  virtual uint32_t UsedPlanes() {
+    bool depth = desc_.DepthEnable &&
+                 (desc_.DepthFunc != D3D11_COMPARISON_ALWAYS || desc_.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO);
+    return (depth ? 1 : 0) | (desc_.StencilEnable ? 2 : 0);
+  }
+
   virtual bool IsEnabled() {
     return desc_.DepthEnable || desc_.StencilEnable;
   }

@@ -697,6 +697,7 @@ void handle_signature_ps(
     }
     case D3D11_SB_OPERAND_TYPE_OUTPUT_STENCIL_REF: {
       sm50_shader->ps_fine_shading = true;
+      sm50_shader->ps_stencil_output = true;
       signature_handlers.push_back([=](SignatureContext &ctx) {
         ctx.prologue << make_effect([](struct context ctx) -> std::monostate {
           assert(ctx.resource.stencil_ref_reg == nullptr && "otherwise oStencil is defined twice");

@@ -137,7 +137,7 @@ CommandQueue::CommandQueue(WMT::Device device, std::shared_ptr<DeviceResidency> 
     event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
     staging_allocator({
         device, WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceHazardTrackingModeUntracked |
-                    WMTResourceStorageModeManaged, false, nullptr
+                    WMTResourceStorageModeManaged, false, residency_
     }),
     copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate, residency_}),
     argbuf_allocator({

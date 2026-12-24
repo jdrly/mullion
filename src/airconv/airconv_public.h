@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 152
+#define AIRCONV_VERSION 153
 
 #ifdef __cplusplus
 #include <string>
@@ -193,6 +193,8 @@ struct MTL_PIXEL_SHADER_REFLECTION {
   uint32_t InnerCoverage;
   /* the shader reads SV_Position.z, which a depth bias moves (SM50_SHADER_PSO_PIXEL_SHADER_DATA's depth_bias) */
   uint32_t PositionDepth;
+  /* the shader outputs a stencil reference (SV_StencilRef) */
+  uint32_t StencilOutput;
 };
 
 struct MTL_SHADER_REFLECTION {
