@@ -646,13 +646,15 @@ public:
   void retainAllocation(Allocation* allocation);
 
   // whether the device's residency set keeps the allocation resident, which `state` is of, so no encoder need name it
-  // (MULLION_RESIDENCY_SET=1). what spills: memory in a heap or of sparse tiles, a texture other processes share, and
-  // memory of the CPU's that is freed with the allocation, or a texture in it
+  // (MULLION_RESIDENCY_SET=1). what spills: memory in a heap or of sparse tiles, a texture or buffer other processes
+  // share, and memory of the CPU's that is freed or unmapped with the allocation, before the set lets go of it, or a
+  // texture in it
   bool
   residencySetHolds(BufferAllocation *allocation, MULLION_RESOURCE_RESIDENCY_STATE &state) {
     if (!HeldByResidencySet(residency_, state, allocation->buffer(), [&] {
           return allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap) ||
-                 allocation->flags().test(BufferAllocationFlag::CpuPlaced) || allocation->sparse_tile_bytes;
+                 allocation->flags().test(BufferAllocationFlag::CpuPlaced) || allocation->hasExternalMemory() ||
+                 allocation->sparse_tile_bytes;
         }))
       return false;
     // a useResource kept the Metal object until the command buffer completed. the set doesn't, so the chunk must

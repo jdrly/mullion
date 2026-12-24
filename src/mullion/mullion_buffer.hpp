@@ -123,6 +123,13 @@ public:
 
   const WMTBufferInfo &info() const noexcept { return info_; }
 
+  // over pages that Metal didn't allocate and that go with the allocation: another process's mapping, or an
+  // application's memory
+  bool
+  hasExternalMemory() const noexcept {
+    return memory_ != nullptr;
+  }
+
   void
   useSuballocation(uint32_t suballocation) noexcept {
     current_suballocation_ = suballocation;
