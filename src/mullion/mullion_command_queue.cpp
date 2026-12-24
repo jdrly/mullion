@@ -158,6 +158,18 @@ CommandQueue::CommandQueue(WMT::Device device) :
     chunk.reset();
   };
   event = device.newSharedEvent();
+  if (d3d11_stats::EnvSwitch("MULLION_RESIDENCY_SET")) {
+    if (residency_.Attach(gw2::DeviceResidency::Get(), device, commandQueue)) {
+      Logger::info("Residency: the device's residency set holds what shaders name (MULLION_RESIDENCY_SET=1)");
+    } else {
+      WARN("Residency: Metal made no residency set, or it is another device's; every encoder names its resources");
+    }
+  }
+  argument_encoding_ctx.useResidencySet(residency_.get());
+  if (argument_encoding_ctx.compressesDependencies())
+    Logger::info("Dependencies: fences follow checkpoints (MULLION_DEPENDENCY_COMPRESSION=1)");
+  if (argument_encoding_ctx.fencesAllRenderStages())
+    Logger::info("Dependencies: render fences cover all stages (MULLION_RENDER_FENCE_ALL_STAGES=1)");
 }
 
 CommandQueue::~CommandQueue() {
@@ -289,11 +301,39 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
   FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_,
                chunk.attached_cmdbuf.handle);
   // not `cmdbuf`, which a split has committed already
-  chunk.attached_cmdbuf.commit();
-  heartbeat::Submitted();
+  Commit(chunk.attached_cmdbuf);
+  if (d3d11_stats::Enabled() && chunk.signal_frame_latency_fence_ != ~0ull)
+    LogEncodeTotals();
 
   ready_for_commit.fetch_add(1, std::memory_order_release);
   ready_for_commit.notify_one();
+}
+
+void
+CommandQueue::Commit(WMT::CommandBuffer cmdbuf) {
+  if (residency_)
+    residency_->Commit();
+  cmdbuf.commit();
+  heartbeat::Submitted();
+}
+
+void
+CommandQueue::LogEncodeTotals() {
+  logged_frames_++;
+  auto now = std::chrono::steady_clock::now();
+  if (now - logged_ < d3d11_stats::kWindow)
+    return;
+  auto encoded = argument_encoding_ctx.takeEncodeTotals();
+  gw2::DeviceResidency::Totals set{};
+  if (residency_)
+    set = residency_->Take();
+  Logger::info(gw2::ResidencyLine(encoded, logged_frames_, residency_ ? &set : nullptr, device.currentAllocatedSize()));
+  Logger::info(gw2::DependencyLine(
+      encoded, logged_frames_, argument_encoding_ctx.compressesDependencies(),
+      argument_encoding_ctx.fencesAllRenderStages()
+  ));
+  logged_frames_ = 0;
+  logged_ = now;
 }
 
 WMT::CommandBuffer
@@ -307,8 +347,7 @@ CommandQueue::SplitForPresent(uint64_t seq, WMT::CommandBuffer cmdbuf) {
     return cmdbuf;
   FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu commits its work before the present as %#llx", this, seq,
                cmdbuf.handle);
-  cmdbuf.commit();
-  heartbeat::Submitted();
+  Commit(cmdbuf);
   chunk.split_cmdbuf = std::move(chunk.attached_cmdbuf);
   chunk.attached_cmdbuf = present;
   return present;

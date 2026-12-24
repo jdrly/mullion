@@ -1,7 +1,8 @@
 #pragma once
 #include "winemetal.h"
 #include <cstdint>
-#include "ftl.hpp"
+#include "../../include/ftl.hpp"
+#include "mullion_gw2_residency.hpp"
 
 namespace mullion {
 
@@ -30,6 +31,8 @@ enum MULLION_RESOURCE_RESIDENCY : uint32_t {
 struct MULLION_RESOURCE_RESIDENCY_STATE {
   uint64_t last_encoder_id = 0;
   MULLION_RESOURCE_RESIDENCY last_residency_mask = MULLION_RESOURCE_RESIDENCY_NULL;
+  // held once the device's residency set has the allocation, whose encoders then need no useResource for it
+  gw2::ResidencyTicket ticket;
 };
 
 constexpr bool
@@ -52,6 +55,17 @@ CheckResourceResidency(MULLION_RESOURCE_RESIDENCY_STATE &state, uint64_t encoder
   // invalid
   return false;
 };
+
+// whether a residency set keeps `object` resident, which `state` is of, so that no encoder need name it. the first time
+// asked it enters the set, unless there is none (`residency` is null) or it `spills`: then CheckResourceResidency says
+// which encoders name it
+template <typename Spills>
+bool
+HeldByResidencySet(
+    gw2::DeviceResidency *residency, MULLION_RESOURCE_RESIDENCY_STATE &state, WMT::Allocation object, Spills &&spills
+) {
+  return state.ticket || (residency && !spills() && residency->Enter(state.ticket, object));
+}
 
 constexpr WMTResourceUsage
 GetUsageFromResidencyMask(MULLION_RESOURCE_RESIDENCY mask) {

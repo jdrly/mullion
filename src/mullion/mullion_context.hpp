@@ -645,9 +645,38 @@ public:
 
   void retainAllocation(Allocation* allocation);
 
+  // whether the device's residency set keeps the allocation resident, which `state` is of, so no encoder need name it
+  // (MULLION_RESIDENCY_SET=1). what spills: memory in a heap or of sparse tiles, a texture or buffer other processes
+  // share, and memory of the CPU's that is freed or unmapped with the allocation, before the set lets go of it, or a
+  // texture in it
+  bool
+  residencySetHolds(BufferAllocation *allocation, MULLION_RESOURCE_RESIDENCY_STATE &state) {
+    if (!HeldByResidencySet(residency_, state, allocation->buffer(), [&] {
+          return allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap) ||
+                 allocation->flags().test(BufferAllocationFlag::CpuPlaced) || allocation->hasExternalMemory() ||
+                 allocation->sparse_tile_bytes;
+        }))
+      return false;
+    // a useResource kept the Metal object until the command buffer completed. the set doesn't, so the chunk must
+    retainAllocation(allocation);
+    return true;
+  }
+  bool
+  residencySetHolds(TextureAllocation *allocation, MULLION_RESOURCE_RESIDENCY_STATE &state) {
+    if (!HeldByResidencySet(residency_, state, allocation->texture(), [&] {
+          return allocation->flags().test(TextureAllocationFlag::AllocatedOnHeap) ||
+                 allocation->flags().test(TextureAllocationFlag::Shared) || allocation->mappedMemory ||
+                 allocation->descriptor->isSparse();
+        }))
+      return false;
+    retainAllocation(allocation);
+    return true;
+  }
+
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(WMT::Resource resource, MULLION_RESOURCE_RESIDENCY requested) {
+    encoded_.use_resources++;
     if constexpr (stage == PipelineStage::Compute) {
       auto &cmd = encodeComputeCommand<wmtcmd_compute_useresource>();
       cmd.type = WMTComputeCommandUseResource;
@@ -665,6 +694,8 @@ public:
   void
   makeResident(Counter *counter) {
     auto allocation = getCounterAllocation(counter)->buffer();
+    if (residencySetHolds(allocation, allocation->residencyState))
+      return;
     uint64_t encoder_id = currentEncoder()->id;
     MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, true, true);
     if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
@@ -675,6 +706,8 @@ public:
   void
   makeResident(Buffer *buffer, bool read = true, bool write = false) {
     auto allocation = buffer->current();
+    if (residencySetHolds(allocation, allocation->residencyState))
+      return;
     uint64_t encoder_id = currentEncoder()->id;
     MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
@@ -685,15 +718,20 @@ public:
   void
   makeResident(Buffer *buffer, uint64_t viewId, bool read = true, bool write = false) {
     auto allocation = buffer->current();
+    auto &state = buffer->residency(viewId, allocation);
+    if (residencySetHolds(allocation, state))
+      return;
     uint64_t encoder_id = currentEncoder()->id;
     MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    if (CheckResourceResidency(buffer->residency(viewId, allocation), encoder_id, requested)) {
+    if (CheckResourceResidency(state, encoder_id, requested)) {
       makeResident<stage, kind>(buffer->view(viewId, allocation), requested);
     };
   }
   template <PipelineStage stage, PipelineKind kind>
   void
-  makeResident(BufferView &view, bool read = true, bool write = false) {
+  makeResident(BufferAllocation *allocation, BufferView &view, bool read = true, bool write = false) {
+    if (residencySetHolds(allocation, view.residency))
+      return;
     MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(view.residency, currentEncoder()->id, requested))
       makeResident<stage, kind>(view.texture, requested);
@@ -705,6 +743,8 @@ public:
     uint64_t encoder_id = currentEncoder()->id;
     MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     auto &view = texture->view(viewId, allocation);
+    if (residencySetHolds(allocation, view.residency))
+      return;
     if (CheckResourceResidency(view.residency, encoder_id, requested)) {
       makeResident<stage, kind>(view.texture, requested);
     };
@@ -979,6 +1019,27 @@ public:
     intrapass_barrier_control_bits_ = control_bits;
   }
 
+  // the residency set of the queue's device, before the first chunk; none without MULLION_RESIDENCY_SET=1
+  void
+  useResidencySet(gw2::DeviceResidency *residency) {
+    residency_ = residency;
+  }
+
+  bool
+  compressesDependencies() const {
+    return fence_locality_.compressed();
+  }
+
+  bool
+  fencesAllRenderStages() const {
+    return fence_stages_.all();
+  }
+
+  gw2::EncodeTotals
+  takeEncodeTotals() {
+    return std::exchange(encoded_, {});
+  }
+
   ArgumentEncodingContext(CommandQueue &queue, WMT::Device device, InternalCommandLibrary &lib);
   ~ArgumentEncodingContext();
 
@@ -1049,6 +1110,9 @@ private:
   uint64_t encoder_id_ = kParityLane; // actually important to not start from 0
   std::array<WMT::Reference<WMT::Fence>, kParityLane> fence_pool_;
   FenceLocalityCheck fence_locality_;
+  const RenderFenceStages fence_stages_;
+  gw2::DeviceResidency *residency_ = nullptr;
+  gw2::EncodeTotals encoded_;
 
   uint64_t seq_id_;
   uint64_t frame_id_;
@@ -1151,10 +1215,10 @@ ArgumentEncodingContext::track(GenericAccessTracker &tracker, int flags) {
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
   if (flags & ResourceAccess::Write)
     tracker.accessExclusivePreRaster(
-        id, current_encoder->fence_wait_vertex, barrier_state, flags & ResourceAccess::UAV
+        id, current_encoder->fence_wait_vertex, barrier_state, flags & ResourceAccess::UAV, fence_locality_.horizon()
     );
   else
-    tracker.accessSharedPreRaster(id, current_encoder->fence_wait_vertex, barrier_state);
+    tracker.accessSharedPreRaster(id, current_encoder->fence_wait_vertex, barrier_state, fence_locality_.horizon());
 }
 
 template <>
@@ -1164,10 +1228,11 @@ ArgumentEncodingContext::track<PipelineStage::Compute>(GenericAccessTracker &tra
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
   if (flags & ResourceAccess::Write)
     tracker.accessExclusive(
-        currentEncoderId(), current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV
+        currentEncoderId(), current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV,
+        fence_locality_.horizon()
     );
   else
-    tracker.accessShared(currentEncoderId(), current_encoder->fence_wait, barrier_state);
+    tracker.accessShared(currentEncoderId(), current_encoder->fence_wait, barrier_state, fence_locality_.horizon());
 }
 
 template <>
@@ -1177,10 +1242,13 @@ ArgumentEncodingContext::track<PipelineStage::Pixel>(GenericAccessTracker &track
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
   if (flags & ResourceAccess::Write)
     tracker.accessExclusiveFragment(
-        currentEncoderId(), current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV
+        currentEncoderId(), current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV,
+        fence_locality_.horizon()
     );
   else
-    tracker.accessSharedFragment(currentEncoderId(), current_encoder->fence_wait, barrier_state);
+    tracker.accessSharedFragment(
+        currentEncoderId(), current_encoder->fence_wait, barrier_state, fence_locality_.horizon()
+    );
   return;
 }
 
