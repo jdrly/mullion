@@ -18,8 +18,8 @@ handles need 64 bits, so `i386-windows/` has only the Direct3D 10 and 11 files. 
 | Option | Why it is `False` |
 |---|---|
 | `d3d12.metal4` | Direct3D 12 stays on Metal 3 until testers on an M2 and M3 have run it on Metal 4 |
-| `d3d12.raytracing` | The client doesn't need ray tracing, and the device then reports feature level 12_1 |
-| `d3d12.reportUMA` | Told of shared memory, the client keeps setting residency priorities, which Mullion ignores |
+| `d3d12.raytracing` | The default I settled on in `swtor-on-mac`. The device then reports feature level 12_1 |
+| `d3d12.reportUMA` | The default I settled on in `swtor-on-mac`. It also gives custom heaps the memory pool of a discrete GPU |
 
 A line in `mullion.conf` or `MULLION_CONFIG` wins over the profile, and upstream's variables `MULLION_D3D12_METAL4`,
 `MULLION_D3D12_RAYTRACING` and `MULLION_D3D12_UMA` win over both. To try Metal 4: `MULLION_D3D12_METAL4=1`.
