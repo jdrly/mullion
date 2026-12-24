@@ -23,6 +23,7 @@
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
 #include "log/log.hpp"
+#include "mullion_qos.hpp"
 
 namespace mullion {
 
@@ -131,7 +132,10 @@ public:
       device_->CreateGeometryPipeline(&desc, &pipeline);
       return pipeline->GetPipeline(pPipeline);
     }
-    wait_while(ready_, false, std::memory_order_acquire);
+    pipeline_waits::Time(
+        [&] { return ready_.load(std::memory_order_acquire); },
+        [&] { wait_while(ready_, false, std::memory_order_acquire); }
+    );
     *pPipeline = {state_mesh_[0], state_mesh_[1], GeometryInstances, MeshInstances, MeshInvocations};
   }
 

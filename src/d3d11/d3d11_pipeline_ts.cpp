@@ -26,6 +26,7 @@
 #include "d3d11_pipeline.hpp"
 #include "d3d11_shader.hpp"
 #include "log/log.hpp"
+#include "mullion_qos.hpp"
 
 namespace mullion {
 
@@ -130,7 +131,10 @@ public:
       device_->CreateTessellationMeshPipeline(&desc, &pipeline);
       return pipeline->GetPipeline(pPipeline);
     }
-    wait_while(ready_, false, std::memory_order_acquire);
+    pipeline_waits::Time(
+        [&] { return ready_.load(std::memory_order_acquire); },
+        [&] { wait_while(ready_, false, std::memory_order_acquire); }
+    );
     *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement, hull_reflection.ThreadsPerPatch, parts,
                   state_counting_, so_workloads, so_invocations};
   }
