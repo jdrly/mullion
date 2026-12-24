@@ -40,7 +40,6 @@ WMTSampleBufferAttachmentInfo
 CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
   auto &buffer = profile_->buffers[argument_encoding_ctx.currentSeqId() % kCommandChunkCount];
   buffer.presents += pass->type == EncoderType::Present;
-  buffer.timestamps += pass->type == EncoderType::SampleTimestamp;
   const char *kind = pass->type == EncoderType::Render            ? "Render"
                      : pass->type == EncoderType::Compute         ? "Compute"
                      : pass->type == EncoderType::Blit            ? "Blit"
@@ -257,6 +256,7 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     auto &buffer = profile_->buffers[seq % kCommandChunkCount];
     device.sampleTimestamps(buffer.cpu_begin, buffer.gpu_begin);
     buffer.committed = diag::Now();
+    buffer.timestamps = chunk.readback.timestamp ? chunk.readback.timestamp->count() : 0;
   }
   FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle);
   cmdbuf.commit();
@@ -343,7 +343,6 @@ CommandQueue::WaitForFinishThread() {
           lines += diag::Line("event", profile_->id, internal_seq, pass.id, pass.event);
       }
       diag::Write(lines);
-      chunk.readback.timestamp.reset();
       for (auto &samples : buffer.samples)
         if (samples.buffer)
           timestamp_samples.Return(std::move(samples.buffer));

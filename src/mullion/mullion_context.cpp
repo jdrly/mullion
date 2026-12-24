@@ -41,8 +41,7 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
     blit_depth_stencil_cmd(device, lib, *this),
     clear_uav_cmd(device, *this),
     mv_scale_cmd(device, lib, *this),
-    tile_barrier_cmd(device, lib, *this),
-    timestamp_state_(device) {
+    tile_barrier_cmd(device, lib, *this) {
   // Metal feature set tables, "Maximum visibility query offset": 256 KB from Apple7, 65,528 B before it
   visibility_result_size_ = device.supportsFamily(WMTGPUFamilyApple7) ? 256 * 1024 : 65528 + sizeof(uint64_t);
   // the sampler of a slot that has none: "Any sampler may be set to NULL; this invokes the default state"
@@ -83,7 +82,6 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   so_scratch_overflow_ = device.newBuffer(overflow_info);
   so_scratch_overflow_va_ = overflow_info.gpu_address;
   cpu_buffer_chunks_.emplace_back();
-  barrier_event_ = device_.newEvent();
   for (unsigned i = 0; i < kParityLane; i++) {
     fence_pool_[i] = device.newFence();
   }
@@ -1088,22 +1086,10 @@ ArgumentEncodingContext::currentFrameStatistics() {
 }
 
 void
-ArgumentEncodingContext::sampleTimestamp(Rc<TimestampQuery> &&query) {
-  assert(!encoder_current);
-  if (encoder_last && encoder_last->type == EncoderType::SampleTimestamp) {
-    timestamp_state_.coalesceQuery(query.ptr());
-    static_cast<SampleTimestampData *>(encoder_last)->queries.push_back(std::move(query));
-    return;
-  }
-  auto encoder_info = allocate<SampleTimestampData>();
-  encoder_info->type = EncoderType::SampleTimestamp;
-  encoder_info->id = ~0ull;
-  encoder_info->readback_index = timestamp_state_.addQuery(query.ptr());
-  encoder_info->queries = {};
-  encoder_info->queries.push_back(std::move(query));
-
-  encoder_current = encoder_info;
-  endPass();
+ArgumentEncodingContext::markTimestamp(Rc<TimestampQuery> &&query) {
+  timestamp_marks_.queries.push_back(std::move(query));
+  if (!encoder_count_ && !encoder_current)
+    timestamp_marks_.before_encoders = timestamp_marks_.queries.size();
 }
 
 void
@@ -1224,10 +1210,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   visibility_result_offsets_.clear();
   std::erase_if(pending_queries_, [=](auto &query) -> bool { return query->queryEndAt() == seqId; });
 
-  readbacks.timestamp = timestamp_state_.flush(cmdbuf, queue_.timestamp_samples);
+  if (!timestamp_marks_.queries.empty())
+    readbacks.timestamp = std::make_unique<TimestampReadback>(
+        cmdbuf, std::exchange(timestamp_marks_, {}), latest_timestamp_
+    );
 
   unsigned metal_encoder_count = 0;
-  WMTSampleBufferAttachmentInfo timestamp_sample{};
   diag::DebugGroups groups;
   while (encoder_index) {
     auto current = encoders[encoder_count - encoder_index];
@@ -1237,26 +1225,6 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     WMTSampleBufferAttachmentInfo samples{};
     if constexpr (Profile)
       samples = queue_.ProfilePass(current, profiled);
-    if (readbacks.timestamp && encoder_index > 1 &&
-        encoders[encoder_count - encoder_index + 1]->type == EncoderType::SampleTimestamp) {
-      switch (current->type) {
-      case EncoderType::Render:
-      case EncoderType::Compute:
-      case EncoderType::Blit:
-      case EncoderType::Clear:
-      case EncoderType::Resolve: {
-        auto next = static_cast<SampleTimestampData *>(encoders[encoder_count - encoder_index + 1]);
-        if (!samples.sample_buffer)
-          samples = readbacks.timestamp->sampleBuffer(next->readback_index);
-        timestamp_sample = samples;
-        // D3D11.3 20.4.3 requires every preceding pass to complete, including unrelated resources.
-        barrierOnQueue(cmdbuf);
-        break;
-      }
-      default:
-        break;
-      }
-    }
     auto scaler_boundary = [&](bool end) {
       metal_encoder_count++;
       if constexpr (Profile) {
@@ -1265,7 +1233,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           boundary.start_of_encoder_sample_index = end ? ~uint64_t(0) : samples.start_of_encoder_sample_index;
           boundary.end_of_encoder_sample_index = end ? samples.end_of_encoder_sample_index : ~uint64_t(0);
           auto encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&boundary, 1);
-          // Metal does not sample an empty blit encoder (D3D11 timestamp sampling uses the same write)
+          // Metal does not sample an empty blit encoder
           wmtcmd_blit_fillbuffer fill{};
           fill.type = WMTBlitCommandFillBuffer;
           fill.buffer = dummy_cbuffer_;
@@ -1706,29 +1674,6 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       data->~TemporalUpscaleData();
       break;
     }
-    case EncoderType::SampleTimestamp: {
-      auto data = static_cast<SampleTimestampData *>(current);
-      barrierOnQueue(cmdbuf);
-      if (!timestamp_sample.sample_buffer) {
-        timestamp_sample = readbacks.timestamp->sampleBuffer(data->readback_index);
-        if (timestamp_sample.sample_buffer) {
-          auto encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&timestamp_sample, 1);
-          metal_encoder_count++;
-          // an empty blit pass does not sample its counters.
-          wmtcmd_blit_fillbuffer fill{};
-          fill.type = WMTBlitCommandFillBuffer;
-          fill.buffer = dummy_cbuffer_;
-          fill.length = sizeof(uint32_t);
-          MTLBlitCommandEncoder_encodeCommands(encoder, (const struct wmtcmd_base *)&fill);
-          encoder.endEncoding();
-          barrierOnQueue(cmdbuf);
-        }
-      }
-      readbacks.timestamp->resolve(data->readback_index, timestamp_sample, Profile);
-      timestamp_sample = {};
-      data->~SampleTimestampData();
-      break;
-    }
     default:
       break;
     }
@@ -1739,6 +1684,16 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   }
   if (diag::events)
     groups.Enter(cmdbuf, {});
+  if (readbacks.timestamp && !metal_encoder_count) {
+    // a command buffer without an encoder may have no GPU time
+    auto encoder = cmdbuf.blitCommandEncoder();
+    wmtcmd_blit_fillbuffer fill{};
+    fill.type = WMTBlitCommandFillBuffer;
+    fill.buffer = dummy_cbuffer_;
+    fill.length = sizeof(uint32_t);
+    encoder.encodeCommands(reinterpret_cast<const wmtcmd_blit_nop *>(&fill));
+    encoder.endEncoding();
+  }
   encoder_head.next = nullptr;
   encoder_last = &encoder_head;
   // a discard is of the chunk's passes: the next chunk's start is the same list head
@@ -1800,10 +1755,6 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
   if (former->type == EncoderType::WaitForEvent)
     return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
   if (latter->type == EncoderType::WaitForEvent)
-    return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
-  if (former->type == EncoderType::SampleTimestamp)
-    return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
-  if (latter->type == EncoderType::SampleTimestamp)
     return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
 
   while (former->type != latter->type) {

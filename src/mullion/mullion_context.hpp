@@ -122,7 +122,6 @@ enum class EncoderType {
   SignalEvent,
   TemporalUpscale,
   WaitForEvent,
-  SampleTimestamp,
 };
 
 struct EncoderData {
@@ -326,12 +325,6 @@ struct SignalEventData : EncoderData {
 struct WaitForEventData : EncoderData {
   WMT::Reference<WMT::Event> event;
   uint64_t value;
-};
-
-struct SampleTimestampData: EncoderData {
-  uint64_t readback_index;
-  // TODO: small_vector opt
-  std::vector<Rc<TimestampQuery>> queries;
 };
 
 struct TemporalUpscaleData : EncoderData {
@@ -959,13 +952,7 @@ public:
   }
 
   Rc<TimestampQuery> *deferred_timestamp_queries = nullptr;
-  void sampleTimestamp(Rc<TimestampQuery> &&query);
-
-  void barrierOnQueue(WMT::CommandBuffer cmdbuf) {
-    barrier_index_++;
-    cmdbuf.encodeSignalEvent(barrier_event_, barrier_index_);
-    cmdbuf.encodeWaitForEvent(barrier_event_, barrier_index_);
-  };
+  void markTimestamp(Rc<TimestampQuery> &&query);
 
   void resolveComputePassBarrier();
 
@@ -1086,11 +1073,10 @@ private:
   WMT::Reference<WMT::ComputePipelineState> dispatch_statistics_pso_;
   uint64_t visibility_result_size_;
   std::vector<uint64_t> visibility_result_offsets_;
-  TimestampQueryState timestamp_state_;
+  TimestampMarks timestamp_marks_;
+  // the last timestamp a query got, which only the thread that finishes chunks touches
+  uint64_t latest_timestamp_ = 0;
   std::vector<Rc<VisibilityResultQuery> *> deferred_visibility_query_stack_;
-
-  WMT::Reference<WMT::Event> barrier_event_;
-  uint64_t barrier_index_ = 0;
 
   uint64_t intrapass_barrier_control_bits_ = 0;
 };

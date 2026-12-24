@@ -1,18 +1,16 @@
-// contract: timestamps measure completed preceding GPU work, including in a replayed command list.
-// "The value should be sampled at the instant that the GPU is finished with all the preceding workload."
-// the disjoint frequency must match that clock and be "greater than 10 MHz" (D3D11.3 specification 20.4.3-4).
+// contract: a timestamp query costs no pass and no command buffer, on the immediate context and in a replayed list.
+// one that ends before its command buffer's first encoder reads when the GPU started the command buffer, a later one
+// when the GPU finished it, so the values follow the order of the queries but do not tell apart work in one command
+// buffer (docs/gw2/README.md).
+// a query that ended is not ready before its work is submitted, and is never an invalid call (Microsoft Learn,
+// ID3D11DeviceContext::GetData: S_FALSE while the data is not available).
+// https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-getdata
+// the disjoint frequency must match the clock and be "greater than 10 MHz" (D3D11.3 specification 20.4.3-4).
 // https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm
-// "How frequently the GPU counter increments in Hz." (Microsoft Learn, D3D11_QUERY_DATA_TIMESTAMP_DISJOINT).
-// https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_query_data_timestamp_disjoint
 // "When using this type of query, ID3D11DeviceContext::Begin is disabled." (Microsoft Learn, D3D11_QUERY).
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_query
-// independently sampled Metal pass time bounds the enclosing query interval from below; CPU time from
-// before submission until all results are ready bounds it from above, on fast and slow GPUs alike. timestamps'
-// unspecified initial value is not compared. the profile run checks that query positions share a command buffer.
-// "The number of nanoseconds for a point in absolute time or Mach absolute time." (Apple, MTLTimestamp).
-// https://developer.apple.com/documentation/metal/mtltimestamp
-// sample capacity is discovered through Metal; more distinct positions than that exercise rollover. exhaustion
-// returns E_FAIL without writing data; releasing the external sample buffers allows queries again.
+// CPU time from before submission until all results are ready bounds the interval from above. the profile run compares
+// the values with Metal's times of the command buffers, and counts those and the passes.
 #include "d3d11_test.hpp"
 #include <d3d10.h>
 #include <cstdlib>
@@ -46,7 +44,7 @@ RWBuffer<uint> result : register(u0);
         (char *(__cdecl *)(const WCHAR *))GetProcAddress(GetModuleHandleA("kernel32.dll"), "wine_get_unix_file_name");
     if (!expect(unix_name != nullptr, "Wine path conversion unavailable"))
       return verdict();
-    for (const char *mode : {"plain", "profile", "exhaust", "profile-exhaust"}) {
+    for (const char *mode : {"plain", "profile"}) {
       step("seed %u mode %s", seed, mode);
       if (!expect(temporary_directory(temporary, "tsq", directory), "temporary directory unavailable"))
         return verdict();
@@ -57,7 +55,7 @@ RWBuffer<uint> result : register(u0);
         return verdict();
       SetEnvironmentVariableA("MULLION_DIAG_PATH", path);
       HeapFree(GetProcessHeap(), 0, path);
-      SetEnvironmentVariableA("MULLION_DIAG", strstr(mode, "profile") ? "profile" : nullptr);
+      SetEnvironmentVariableA("MULLION_DIAG", strcmp(mode, "profile") ? nullptr : "profile");
       std::string command =
           std::string("\"") + exe + "\" " + std::to_string(seed) + " " + mode + " \"" + directory + "\"";
       STARTUPINFOA startup{sizeof(startup)};
@@ -79,25 +77,8 @@ RWBuffer<uint> result : register(u0);
     }
     return verdict();
   }
-  const bool profile = strstr(argv[2], "profile"), exhaust = strstr(argv[2], "exhaust");
+  const bool profile = !strcmp(argv[2], "profile");
   std::minstd_rand next(seed);
-  auto bridge = LoadLibraryA("winemetal.dll");
-  auto devices = (UINT64 (*)())GetProcAddress(bridge, "WMTCopyAllDevices");
-  auto object = (UINT64 (*)(UINT64, UINT64))GetProcAddress(bridge, "NSArray_object");
-  auto make = (UINT64 (*)(UINT64, UINT, bool))GetProcAddress(bridge, "MTLCounterSampleBuffer_newTimestampBuffer");
-  auto release = (void (*)(UINT64))GetProcAddress(bridge, "NSObject_release");
-  if (!expect(devices && object && make && release, "Metal counter bridge unavailable"))
-    return verdict();
-  const auto all = devices(), metal = object(all, 0);
-  UINT capacity = 1;
-  while (auto samples = make(metal, capacity * 2, true)) {
-    release(samples);
-    capacity *= 2;
-  }
-  std::vector<UINT64> held;
-  if (exhaust)
-    while (auto samples = make(metal, 1, true))
-      held.push_back(samples);
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> immediate, deferred;
   const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
@@ -140,39 +121,31 @@ RWBuffer<uint> result : register(u0);
   LARGE_INTEGER frequency;
   QueryPerformanceFrequency(&frequency);
   std::map<std::filesystem::path, std::streamoff> offsets;
-  ComPtr<ID3D11Query> failed_query;
-  for (UINT variant = 0; variant < 12; variant++) {
-    if (variant == 5) {
-      for (auto samples : held)
-        release(samples);
-      held.clear();
-    }
-    const bool exhausted = exhaust && variant < 5;
-    step("seed %u mode %s variant %u capacity %u", seed, argv[2], variant, capacity);
+  for (UINT variant = 0; variant < 10; variant++) {
+    step("seed %u mode %s variant %u", seed, argv[2], variant);
     if (profile)
       for (auto &entry : std::filesystem::directory_iterator(argv[3]))
         if (entry.path().extension() == ".diag")
           offsets[entry.path()] = std::filesystem::file_size(entry.path());
     next.seed(seed);
     next.discard(variant);
-    const bool many = variant == 2 || variant == 5 || variant >= 9;
-    const bool replay = variant == 3 || variant == 5 || variant == 6 || variant == 11;
-    const UINT count = variant == 9 ? capacity - 1 : variant == 10 ? capacity
-                                  : variant == 11 ? 2 * capacity + 2 : many ? capacity + 2 : 3;
-    const UINT work_count = many || variant >= 7 ? count - 1 : 1;
+    const bool many = variant == 2 || variant == 5;
+    const bool replay = variant == 3 || variant == 5 || variant == 6 || variant == 9;
+    const bool draws = variant == 7 || variant == 9, dispatches = variant == 8;
+    const UINT count = many ? 100 : draws || dispatches ? 9 : 3;
+    const UINT work_count = many || draws || dispatches ? count - 1 : 1;
+    auto context = replay ? deferred.Get() : immediate.Get();
     ComPtr<ID3D11Texture2D> target, staging;
-    if (variant == 7) {
+    if (draws) {
       D3D11_TEXTURE2D_DESC desc{work_count, 1, 1, 1, DXGI_FORMAT_R32_UINT, {1, 0}, D3D11_USAGE_DEFAULT,
                                D3D11_BIND_RENDER_TARGET};
       CHECK(device->CreateTexture2D(&desc, nullptr, &target));
       ComPtr<ID3D11RenderTargetView> view;
       CHECK(device->CreateRenderTargetView(target.Get(), nullptr, &view));
-      immediate->OMSetRenderTargets(1, view.GetAddressOf(), nullptr);
-      const float clear[4]{};
-      immediate->ClearRenderTargetView(view.Get(), clear);
-      immediate->VSSetShader(vs.Get(), nullptr, 0);
-      immediate->PSSetShader(ps.Get(), nullptr, 0);
-      immediate->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      context->OMSetRenderTargets(1, view.GetAddressOf(), nullptr);
+      context->VSSetShader(vs.Get(), nullptr, 0);
+      context->PSSetShader(ps.Get(), nullptr, 0);
+      context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
       desc.Usage = D3D11_USAGE_STAGING;
       desc.BindFlags = 0;
       desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -196,8 +169,7 @@ RWBuffer<uint> result : register(u0);
       deferred->End(queries[1].Get());
       CHECK(deferred->FinishCommandList(FALSE, &inner));
     }
-    auto context = replay ? deferred.Get() : immediate.Get();
-    if (variant == 8) {
+    if (dispatches) {
       context->CSSetShader(cs.Get(), nullptr, 0);
       context->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
       expected[0] = 1;
@@ -215,7 +187,7 @@ RWBuffer<uint> result : register(u0);
         context->End(queries[i].Get());
       if (variant == 1 && !i) {
         immediate->Flush();
-        expect(ready(queries[i].Get(), nullptr, 0) == (exhausted ? E_FAIL : S_OK), "flush query status differs");
+        expect(ready(queries[i].Get(), nullptr, 0) == S_OK, "flush query status differs");
         QueryPerformanceCounter(&waited_from);
         Sleep(20);
         QueryPerformanceCounter(&waited_to);
@@ -227,7 +199,7 @@ RWBuffer<uint> result : register(u0);
           D3D11_VIEWPORT viewport{float(i), 0, 1, 1, 0, 1};
           context->RSSetViewports(1, &viewport);
           context->Draw(3, 0);
-        } else if (variant == 8) {
+        } else if (dispatches) {
           context->Dispatch(1, 1, 1);
         } else {
           work(context);
@@ -238,24 +210,23 @@ RWBuffer<uint> result : register(u0);
       context->End(disjoint.Get());
       ComPtr<ID3D11CommandList> list;
       CHECK(deferred->FinishCommandList(FALSE, &list));
+      // the second replay ends every query again, in a command buffer of its own
       immediate->ExecuteCommandList(list.Get(), TRUE);
+      immediate->Flush();
       immediate->ExecuteCommandList(list.Get(), TRUE);
     } else if (disjoint10) {
       disjoint10->End();
     } else {
       immediate->End(disjoint.Get());
     }
+    for (auto query : {queries.back().Get(), disjoint.Get()})
+      expect(immediate->GetData(query, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE,
+             "ended query not pending before its work is submitted");
     immediate->Flush();
     std::vector<UINT64> values(count, ~UINT64(0));
     for (UINT i = 0; i < count; i++) {
       HRESULT hr = ready(queries[i].Get(), &values[i], sizeof(values[i]));
-      expect(hr == (exhausted ? E_FAIL : S_OK), "query %u status %#lx", i, hr);
-      if (exhausted) {
-        expect(values[i] == ~UINT64(0), "failed query %u wrote data", i);
-        expect(immediate->GetData(queries[i].Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) == E_FAIL,
-               "failed query %u status-only read differs", i);
-        failed_query = queries[i];
-      }
+      expect(hr == S_OK, "query %u status %#lx", i, hr);
       if (ten[i]) {
         UINT64 value = ~UINT64(0);
         expect(ten[i]->GetData(&value, sizeof(value), 0) == hr && value == values[i], "D3D10 query %u differs", i);
@@ -272,23 +243,17 @@ RWBuffer<uint> result : register(u0);
     QueryPerformanceCounter(&finished);
     expect(range.Frequency > 10 * std::mega::num && range.Disjoint == FALSE, "frequency %llu disjoint %d",
            range.Frequency, range.Disjoint);
-    if (!exhausted) {
-      for (UINT i = 0; i < count; i++) {
-        if (i)
-          expect(many ? values[i - 1] < values[i] : values[i - 1] <= values[i],
-                 "query %u did not follow its preceding work", i);
-      }
-      const double seconds = double(finished.QuadPart - began.QuadPart) / frequency.QuadPart;
-      const double elapsed = double(values.back() - values.front()) / range.Frequency;
-      expect(values[1] > values[0] && elapsed <= seconds, "elapsed %.9g outside (0, %.9g]", elapsed, seconds);
-      if (variant == 1)
-        expect(elapsed >= double(waited_to.QuadPart - waited_from.QuadPart) / frequency.QuadPart,
-               "elapsed did not include CPU wait across flush");
-    }
-    if (profile && !exhausted) {
-      UINT64 lower = 0;
-      std::vector<std::pair<UINT64, UINT64>> passes;
-      bool together = false;
+    for (UINT i = 1; i < count; i++)
+      expect(values[i - 1] <= values[i], "query %u is before the one that ended before it", i);
+    const double seconds = double(finished.QuadPart - began.QuadPart) / frequency.QuadPart;
+    const double elapsed = double(values.back() - values.front()) / range.Frequency;
+    expect(values.back() > values.front() && elapsed <= seconds, "elapsed %.9g outside (0, %.9g]", elapsed, seconds);
+    if (variant == 1)
+      expect(elapsed >= double(waited_to.QuadPart - waited_from.QuadPart) / frequency.QuadPart,
+             "elapsed did not include CPU wait across flush");
+    if (profile) {
+      std::vector<std::vector<std::string>> buffers;
+      UINT passes = 0;
       for (auto &entry : std::filesystem::directory_iterator(argv[3])) {
         if (entry.path().extension() != ".diag")
           continue;
@@ -300,28 +265,26 @@ RWBuffer<uint> result : register(u0);
           for (std::string field; std::getline(stream, field, '\t');)
             fields.push_back(field);
           if (fields.size() == 11 && fields[0] == "cmdbuf")
-            together |= std::stoul(fields[10]) >= work_count + 1;
-          if (!fields.empty() && fields[0] == "pass" &&
-              ((fields.size() == 9 && fields[4] == (variant == 8 ? "Compute" : "Blit") && !target) ||
-               (fields.size() == 11 && fields[4] == "Render" && target))) {
-            UINT64 start = std::stoull(fields[fields.size() - 2]), end = std::stoull(fields.back());
-            passes.push_back({start, end});
-          }
+            buffers.push_back(fields);
+          passes += fields.size() > 4 && fields[0] == "pass" && fields[4] == (draws ? "Render" : "Compute");
         }
       }
-      if (expect(passes.size() == work_count * (replay ? 2 : 1), "Metal work pass count %zu", passes.size()))
-        for (UINT i = 0; i < work_count; i++) {
-          auto [start, end] = passes[passes.size() - work_count + i];
-          expect(start < end && values[i] < values[i + 1] &&
-                     double(values[i + 1] - values[i]) / range.Frequency >= double(end - start) / std::nano::den,
-                 "query interval %u [%llu, %llu] is shorter than Metal work [%llu, %llu]", i,
-                 values[i], values[i + 1], start, end);
-          lower += end - start;
-        }
-      expect(lower > 0 && double(values.back() - values.front()) / range.Frequency >= double(lower) / std::nano::den,
-             "elapsed is shorter than Metal work %llu ns", lower);
-      if (variant != 1)
-        expect(together, "query positions did not share one command buffer");
+      if (draws || dispatches)
+        expect(passes == (replay ? 2 : 1), "%u passes: a timestamp ended one", passes);
+      if (expect(buffers.size() == (replay || variant == 1 ? 2 : 1), "%zu command buffers: a query committed one",
+                 buffers.size())) {
+        const UINT64 start = std::stoull(buffers.back()[5]), end = std::stoull(buffers.back()[6]);
+        const UINT marks = count - (variant == 1) + (inner != nullptr);
+        expect(std::stoul(buffers.back()[10]) == marks, "%s timestamps in the command buffer, not %u",
+               buffers.back()[10].c_str(), marks);
+        expect(values.back() == end, "last query %llu is not the command buffer's end %llu", values.back(), end);
+        if (variant == 1)
+          expect(values.front() <= start, "query %llu flushed before the command buffer began at %llu", values.front(),
+                 start);
+        else
+          expect(values.front() >= start && values.front() < end, "first query %llu outside [%llu, %llu)",
+                 values.front(), start, end);
+      }
     }
     expect(read(device.Get(), immediate.Get(), output.Get()) == expected, "work bytes differ");
     if (target) {
@@ -333,15 +296,5 @@ RWBuffer<uint> result : register(u0);
       immediate->Unmap(staging.Get(), 0);
     }
   }
-  for (auto samples : held)
-    release(samples);
-  if (exhaust) {
-    step("seed %u recover after counter exhaustion", seed);
-    immediate->End(failed_query.Get());
-    UINT64 value = 0;
-    expect(ready(failed_query.Get(), &value, sizeof(value)) == S_OK && value != ~UINT64(0), "recovery query failed");
-  }
-  release(all);
-  FreeLibrary(bridge);
   return verdict();
 }
