@@ -19,7 +19,8 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
   layer_.getProps(layer_props_);
   native_contents_scale_ = layer_props_.contents_scale;
   layer_props_.device = device;
-  layer_props_.opaque = true;
+  // MULLION_LAYER_ALPHA=1: the frame's alpha shows what is behind the window (an overlay's window)
+  layer_props_.opaque = !d3d11_stats::EnvSwitch("MULLION_LAYER_ALPHA");
   layer_props_.display_sync_enabled = false;
   layer_props_.framebuffer_only = true;
   layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
