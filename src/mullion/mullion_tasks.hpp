@@ -98,7 +98,7 @@ private:
   };
   void lane_worker_func();
   void queue_released(Task done);
-  void raise_locked(Task task, task_lane lane);
+  bool raise_locked(Task task, task_lane lane);
   void grow();
   std::deque<Task> *next_queue();
 
@@ -277,6 +277,7 @@ task_scheduler<Task>::submit(Task task) {
 template <typename Task>
 void
 task_scheduler<Task>::submit(Task task, task_lane lane, std::vector<Task> needs) {
+  bool raised = false;
   {
     std::lock_guard<mullion::mutex> lock(worker_mutex_);
     if (destroyed.load()) {
@@ -285,12 +286,16 @@ task_scheduler<Task>::submit(Task task, task_lane lane, std::vector<Task> needs)
       return;
     }
     for (auto need : needs)
-      raise_locked(need, lane);
+      raised |= raise_locked(need, lane);
     lane_tasks_.insert({task, {lane, true, std::move(needs)}});
     lane_queues_[size_t(lane)].push_back(task);
     grow();
   }
-  worker_cond_.notify_one();
+  // each of `needs` that moved up can run now too: whom its own submit woke found the warm lane full, and waits again
+  if (raised)
+    worker_cond_.notify_all();
+  else
+    worker_cond_.notify_one();
 }
 
 template <typename Task>
@@ -323,17 +328,20 @@ task_scheduler<Task>::wait_for(Task task, Wait &&wait) {
   worker_cond_.notify_all();
 }
 
+// whether a queued task moved
 template <typename Task>
-void
+bool
 task_scheduler<Task>::raise_locked(Task task, task_lane lane) {
   auto found = lane_tasks_.find(task);
   if (found == lane_tasks_.end() || found->second.lane <= lane)
-    return;
+    return false;
   found->second.lane = lane;
+  bool raised = found->second.queued;
   for (auto need : found->second.needs)
-    raise_locked(need, lane);
+    raised |= raise_locked(need, lane);
   if (found->second.queued)
     lane_queues_[size_t(lane)].push_back(task);
+  return raised;
 }
 
 // more workers where those idle are fewer than the tasks that are asked for: warm ones may have all there are

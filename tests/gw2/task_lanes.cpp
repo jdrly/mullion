@@ -239,6 +239,44 @@ Promotion() {
     expect(job->built == 1, job->name + " is built once");
 }
 
+// a new pipeline that takes its shaders out of the warm lane has them converted at once, by workers that were idle
+static void
+Wakeups() {
+  if (kMostWorkers < 4)
+    return;
+  const unsigned count = kMostWorkers - 1;
+  Gate ahead, together;
+  std::atomic<unsigned> running{0};
+  Job first{"", {}, [&] { ahead.pass(); }}, pipeline;
+  std::vector<std::unique_ptr<Job>> shaders;
+  for (unsigned i = 0; i < count; i++) {
+    pipeline.needs.push_back(shaders.emplace_back(std::make_unique<Job>()).get());
+    shaders.back()->body = [&] {
+      running++;
+      together.pass();
+    };
+  }
+  Blockers held;
+  Scheduler scheduler({.lanes = true, .warm_workers = 1});
+  // it has all its workers from here on, so none is started for the shaders
+  held.hold(scheduler, kMostWorkers);
+  held.gate.release();
+  expect(eventually([&] { return scheduler.get_running_threads() == 0; }), "every worker is idle");
+  scheduler.submit(&first, task_lane::warm, {});
+  expect(eventually([&] { return scheduler.get_running_threads() == 1; }), "the warm lane is held");
+  for (auto &shader : shaders)
+    scheduler.submit(shader.get(), task_lane::warm, {});
+  // the workers those woke found nothing they may run, and wait again
+  std::this_thread::sleep_for(20ms);
+  expect(running == 0, "no shader is converted yet");
+  scheduler.submit(&pipeline, task_lane::normal, pipeline.needs);
+  bool all = eventually([&] { return running == count; });
+  expect(all, "all shaders at once, not " + std::to_string(running));
+  together.release();
+  pipeline.wait();
+  ahead.release();
+}
+
 static void
 WarmLimits() {
   std::atomic<unsigned> running{0}, most{0}, begun{0};
@@ -446,6 +484,7 @@ int
 main() {
   Lanes();
   Promotion();
+  Wakeups();
   WarmLimits();
   Growth();
   Undeclared();
