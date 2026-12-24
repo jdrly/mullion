@@ -73,7 +73,7 @@ so a run can be compared with and without it. Unset, each reports what Mullion s
 - `MULLION_D3D12_TILED_RESOURCES=<0-4>`: another tiled resources tier; below 2 the feature level is 11_1 at most
 - `MULLION_D3D12_MESH_SHADERS=0`, `MULLION_D3D12_ATOMIC64=0`, `MULLION_D3D12_NATIVE16=0`: no mesh shaders, 64-bit
   atomics or native 16-bit shader operations
-- `MULLION_D3D12_UMA=0`: a GPU of its own memory; `MULLION_D3D12_TBR=0`: no tile-based renderer
+- `MULLION_D3D12_UMA=0`: a GPU of its own memory, as `d3d12.reportUMA = False` reports it; `MULLION_D3D12_TBR=0`: no tile-based renderer
 - `MULLION_D3D12_MINMAX_FILTER=0`: pipelines without the minimum and maximum filters' emulation
 - `MULLION_D3D12_PLACED_UNOPTIMIZED=1`: placed textures made without Metal's GPU-optimized layout
 

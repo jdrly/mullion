@@ -38,6 +38,7 @@
 #include "mullion_memory.hpp"
 #include "mullion_texture.hpp"
 #include "com/com_pointer.hpp"
+#include "config/config.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
 #include <array>
@@ -1051,7 +1052,10 @@ public:
 
   bool
   UsesMetal4() {
-    static const bool enabled = env::getEnvVar("MULLION_D3D12_METAL4") != "0";
+    static const bool enabled = [] {
+      auto set = env::getEnvVar("MULLION_D3D12_METAL4");
+      return set.empty() ? Config::getInstance().getOption<bool>("d3d12.metal4", true) : set != "0";
+    }();
     return enabled && GetMTLDevice().supportsFamily(WMTGPUFamilyMetal4);
   }
 
