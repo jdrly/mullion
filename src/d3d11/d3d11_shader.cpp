@@ -2,6 +2,7 @@
 #include "Metal.hpp"
 #include "airconv_public.h"
 #include "config/config.hpp"
+#include "mullion_d3d11_stats.hpp"
 #include "mullion_info.hpp"
 #include "d3d11_input_layout.hpp"
 #include "sha1/sha1_util.hpp"
@@ -50,6 +51,7 @@ public:
   ThreadpoolWork *
   RunThreadpoolWork() {
     auto pool = WMT::MakeAutoreleasePool();
+    d3d11_stats::ThisTask() = {.variant = true, .failed = true};
     WMT::Reference<WMT::Error> err;
     WMT::Reference<WMT::DispatchData> lib_data = shader_->find_cached_variant(variant_digest_);
 
@@ -72,6 +74,8 @@ public:
       break;
     }
 
+    if (d3d11_stats::Enabled())
+      d3d11_stats::compile.Library(lib_data != nullptr);
     if (!lib_data) {
       SM50_COMPILED_BITCODE bitcode;
       sm50_bitcode_t compile_result = proc(func_name.c_str(), &sm50_common);
@@ -100,6 +104,7 @@ public:
       }
     }
 
+    d3d11_stats::ThisTask().failed = function_ == nullptr;
     return this;
   }
 

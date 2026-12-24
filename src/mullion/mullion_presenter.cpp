@@ -192,11 +192,19 @@ Presenter::encodeCommands(
   layer_.setColorSpace(state.colorspace);
 
   auto drawable = layer_ ? layer_.nextDrawable() : WMT::MetalDrawable{};
-  if (layer_ && !drawable)
+  if (layer_ && !drawable) {
+    if (present_times_)
+      present_times_->NoDrawable();
     return {};
+  }
   auto number = ++frames_;
   if (drawable)
     drawable.countPresent(statistics_, number);
+  if (present_times_) {
+    auto shown = statistics_.get();
+    present_times_->Shown(shown.shown, shown.shown_time);
+    present_times_->Encoded(number, shown.now);
+  }
   if (!drawable && (!window_target_ || window_target_.width() != width || window_target_.height() != height)) {
     WMTTextureInfo texture_info{};
     texture_info.type = WMTTextureType2D;

@@ -18,6 +18,7 @@
  */
 
 #include "mullion_command_queue.hpp"
+#include "mullion_d3d11_stats.hpp"
 #include "util_cpu_fence.hpp"
 #include "mullion_heartbeat.hpp"
 #include "Metal.hpp"
@@ -192,6 +193,8 @@ CommandQueue::Shutdown() {
   if (encodeThread.joinable())
     encodeThread.join();
   finishThread.join();
+  if (d3d11_stats::Enabled())
+    d3d11_stats::gpu.Forget(this);
   for (unsigned i = 0; i < kCommandChunkCount; i++) {
     auto &chunk = chunks[i];
     chunk.reset();
@@ -359,6 +362,11 @@ CommandQueue::WaitForFinishThread() {
       WARN("Omitted indirect mesh draw (GS) because of too many object threadgroups (", omitted,
            "); later indirect draws reserve parts for this many");
     }
+    if (d3d11_stats::Enabled())
+      d3d11_stats::gpu.Completed(
+          this, chunk.signal_frame_latency_fence_ != ~0ull, chunk.attached_cmdbuf.gpuStartTime(),
+          chunk.attached_cmdbuf.gpuEndTime()
+      );
     if (chunk.completed)
       chunk.completed();
     if (chunk.signal_frame_latency_fence_ != ~0ull)

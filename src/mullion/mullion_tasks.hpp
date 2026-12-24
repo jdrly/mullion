@@ -5,6 +5,7 @@
 #include <atomic>
 #include <queue>
 #include <unordered_map>
+#include "mullion_d3d11_stats.hpp"
 #include "mullion_qos.hpp"
 
 namespace mullion {
@@ -104,7 +105,17 @@ task_scheduler<Task>::worker_func() {
     }
     running.fetch_add(1, std::memory_order_relaxed);
     while (true) {
+      const bool counted = d3d11_stats::Enabled();
+      d3d11_stats::steady::time_point began;
+      if (counted) {
+        d3d11_stats::ThisTask() = {};
+        began = d3d11_stats::steady::now();
+      }
       Task continuation = task_trait.run_task(task);
+      if (counted)
+        d3d11_stats::compile.Ran(
+            d3d11_stats::ThisTask(), continuation == task, d3d11_stats::steady::now() - began
+        );
       if (continuation == task) {
         {
           std::unique_lock<mullion::mutex> lock(deps_mutex_);
