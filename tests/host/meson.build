@@ -54,11 +54,13 @@ test('host_metal4', executable('host_metal4',
 # which depth-stencil planes a D3D11 render pass attaches (mullion_pass_planes.hpp)
 test('host_pass_planes', executable('host_pass_planes', 'pass_planes.cpp', override_options : ['cpp_std=c++20'],
                                     native : true), suite : 'host')
-# which clears a render pass takes and what they wait for (ArgumentEncodingContext::checkEncoderRelation), with the bridge
-# faked as far as the context's constructor calls it: what else mullion_context.cpp needs goes with its unused functions
+# which clears a render pass takes and what they wait for (ArgumentEncodingContext::checkEncoderRelation), and the order of
+# an encoder's commands (flushCommands), with the bridge faked as far as these call it: what else mullion_context.cpp
+# needs goes with its unused functions
 test('host_encoder_relation', executable('host_encoder_relation',
      ['encoder_relation.cpp', '../../src/mullion/mullion_deptrack.cpp', '../../src/mullion/mullion_allocation.cpp',
-      '../../src/mullion/mullion_format.cpp'],
+      '../../src/mullion/mullion_format.cpp', '../../src/mullion/mullion_metal4.cpp',
+      '../../src/mullion/mullion_residency.cpp'],
      include_directories : [mullion_include_path, mullion_native_include_path,
                             include_directories('../../src/mullion', '../../src/winemetal', '../../src/util')],
      # log.hpp's, which only a Windows compiler knows; vptr checks would name types of the functions that go

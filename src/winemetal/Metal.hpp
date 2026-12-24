@@ -482,17 +482,6 @@ public:
   }
 
   void
-  memoryBarrier(WMTBarrierScope scope, WMTRenderStages stages_after, WMTRenderStages stages_before) {
-    struct wmtcmd_render_memory_barrier cmd;
-    cmd.type = WMTRenderCommandMemoryBarrier;
-    cmd.next.set(nullptr);
-    cmd.scope = scope;
-    cmd.stages_before = stages_before;
-    cmd.stages_after = stages_after;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  }
-
-  void
   setRenderPipelineState(RenderPipelineState pso) {
     struct wmtcmd_render_setpso cmd;
     cmd.type = WMTRenderCommandSetPSO;
