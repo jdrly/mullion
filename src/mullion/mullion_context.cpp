@@ -1764,58 +1764,66 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
   if (latter->type == EncoderType::WaitForEvent)
     return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
 
-  while (former->type != latter->type) {
+  if (former->type != latter->type) {
     if (former->type == EncoderType::Clear && latter->type == EncoderType::Render) {
       auto render = reinterpret_cast<RenderEncoderData *>(latter);
       auto clear = reinterpret_cast<ClearEncoderData *>(former);
 
-      if (render->render_target_array_length != clear->array_length)
-        break;
-
-      if (clear->clear_dsv) {
-        if (auto depth_attachment = isClearDepthSignatureMatched(clear, render)) {
-          if (depth_attachment->load_action == WMTLoadActionLoad) {
-            depth_attachment->clear_depth = clear->depth_stencil.first;
-            depth_attachment->load_action = WMTLoadActionClear;
+      if (render->render_target_array_length == clear->array_length) {
+        if (clear->clear_dsv) {
+          auto depth_attachment = isClearDepthSignatureMatched(clear, render);
+          auto stencil_attachment = isClearStencilSignatureMatched(clear, render);
+          // later readers of a plane this pass only reads wait for the clear, not for the pass: it takes such a plane
+          // only with the whole clear, whose fence it then updates
+          if (clear->clear_dsv & ~((depth_attachment ? 1u : 0u) | (stencil_attachment ? 2u : 0u))) {
+            if (render->dsv_readonly_flags & 1)
+              depth_attachment = nullptr;
+            if (render->dsv_readonly_flags & 2)
+              stencil_attachment = nullptr;
           }
-          clear->clear_dsv &= ~1;
-        }
-        if (auto stencil_attachment = isClearStencilSignatureMatched(clear, render)) {
-          if (stencil_attachment->load_action == WMTLoadActionLoad) {
-            stencil_attachment->clear_stencil = clear->depth_stencil.second;
-            stencil_attachment->load_action = WMTLoadActionClear;
+          if (depth_attachment) {
+            if (depth_attachment->load_action == WMTLoadActionLoad) {
+              depth_attachment->clear_depth = clear->depth_stencil.first;
+              depth_attachment->load_action = WMTLoadActionClear;
+            }
+            clear->clear_dsv &= ~1;
           }
-          clear->clear_dsv &= ~2;
-        }
-        if (clear->clear_dsv == 0) {
-          render->fence_update.merge(clear->fence_update);
-          render->fence_wait.merge(clear->fence_wait);
-          render->fence_wait.subtract(clear->fence_update);
-          currentFrameStatistics().clear_pass_optimized++;
-          render->shown_wait |= clear->shown_wait;
-          clear->~ClearEncoderData();
-          clear->next = nullptr;
-          clear->type = EncoderType::Null;
-          return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
-        }
-      } else {
-        if (auto attachment = isClearColorSignatureMatched(clear, render)) {
-          if (attachment->load_action == WMTLoadActionLoad) {
-            attachment->load_action = WMTLoadActionClear;
-            attachment->clear_color = clear->color;
+          if (stencil_attachment) {
+            if (stencil_attachment->load_action == WMTLoadActionLoad) {
+              stencil_attachment->clear_stencil = clear->depth_stencil.second;
+              stencil_attachment->load_action = WMTLoadActionClear;
+            }
+            clear->clear_dsv &= ~2;
           }
-          render->fence_update.merge(clear->fence_update);
-          render->fence_wait.merge(clear->fence_wait);
-          render->fence_wait.subtract(clear->fence_update);
-          currentFrameStatistics().clear_pass_optimized++;
-          render->shown_wait |= clear->shown_wait;
-          clear->~ClearEncoderData();
-          clear->next = nullptr;
-          clear->type = EncoderType::Null;
-          return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
+          if (clear->clear_dsv == 0) {
+            render->fence_update.merge(clear->fence_update);
+            render->fence_wait.merge(clear->fence_wait);
+            render->fence_wait.subtract(clear->fence_update);
+            currentFrameStatistics().clear_pass_optimized++;
+            render->shown_wait |= clear->shown_wait;
+            clear->~ClearEncoderData();
+            clear->next = nullptr;
+            clear->type = EncoderType::Null;
+            return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
+          }
+        } else {
+          if (auto attachment = isClearColorSignatureMatched(clear, render)) {
+            if (attachment->load_action == WMTLoadActionLoad) {
+              attachment->load_action = WMTLoadActionClear;
+              attachment->clear_color = clear->color;
+            }
+            render->fence_update.merge(clear->fence_update);
+            render->fence_wait.merge(clear->fence_wait);
+            render->fence_wait.subtract(clear->fence_update);
+            currentFrameStatistics().clear_pass_optimized++;
+            render->shown_wait |= clear->shown_wait;
+            clear->~ClearEncoderData();
+            clear->next = nullptr;
+            clear->type = EncoderType::Null;
+            return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
+          }
         }
       }
-      break;
     }
     if (latter->type == EncoderType::Clear && former->type == EncoderType::Render) {
       auto render = reinterpret_cast<RenderEncoderData *>(former);
@@ -1861,6 +1869,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
     }
     return hasDataDependency(latter, former) ? MULLION_ENCODER_LIST_OP_SYNCHRONIZE : MULLION_ENCODER_LIST_OP_SWAP;
   }
+  assert(former->type == latter->type);
 
   if (former->type == EncoderType::Clear) {
     auto c0 = reinterpret_cast<ClearEncoderData *>(former);
