@@ -352,15 +352,15 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // TargetLibraryAnalysis also keeps what it read from the first triple, which is the same for every triple the
   // converter sets
   struct AnalysisManagers {
-    // the managers' callbacks refer to these two, and each manager to those before it, so they go in reverse
+    // the managers refer to it, and each manager to those before it, so they go in reverse
     PassInstrumentationCallbacks PIC;
-    PassBuilder PB;
     LoopAnalysisManager LAM;
     FunctionAnalysisManager FAM;
     CGSCCAnalysisManager CGAM;
     ModuleAnalysisManager MAM;
 
-    AnalysisManagers() : PB(nullptr, PipelineTuningOptions(), {}, &PIC) {
+    AnalysisManagers() {
+      PassBuilder PB(nullptr, PipelineTuningOptions(), {}, &PIC);
       PB.registerModuleAnalyses(MAM);
       PB.registerCGSCCAnalyses(CGAM);
       PB.registerFunctionAnalyses(FAM);
@@ -508,8 +508,8 @@ removeNamedMetadata(llvm::Module &M, StringRef Name) {
 // whether the shader declares a function the library defines: one that calls none has nothing to link
 static bool
 callsLibrary(const llvm::Module &M, StringRef bitcode) {
-  static std::mutex lock;
-  // never destroyed: another thread may still convert a shader while the process exits
+  // never destroyed, both: another thread may still convert a shader while the process exits
+  static auto &lock = *new std::mutex;
   static auto &libraries = *new std::map<const char *, std::vector<std::string>>;
   const std::vector<std::string> *names;
   {
