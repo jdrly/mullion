@@ -1364,6 +1364,13 @@ public:
     if (!pDstResource)
       return;
 
+    UINT buffer_len = 0, bind_flags = 0;
+    auto dynamic = GetDynamicBuffer(pDstResource, &buffer_len, &bind_flags);
+    if (dynamic && (!pDstBox || (pDstBox->left == 0 && pDstBox->right == buffer_len))) {
+      UpdateRenamedBuffer(pDstResource, dynamic, bind_flags, 0, pSrcData, buffer_len);
+      return;
+    }
+
     BlitObject Dst(device, pDstResource);
 
     if (Dst.Dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
@@ -1386,19 +1393,15 @@ public:
            ((copy_offset || copy_len != Dst.BufferDesc.ByteWidth) &&
             !(CopyFlags & (D3D11_COPY_DISCARD | D3D11_COPY_NO_OVERWRITE)))))
         return;
-      UINT buffer_len = 0;
-      UINT unused_bind_flag = 0;
-      if (auto dynamic = GetDynamicBuffer(pDstResource, &buffer_len, &unused_bind_flag)) {
-        // renamed or written in order with the commands: nothing on it goes before the open render pass after this
-        WrittenInPass(GetResourceCommon(pDstResource));
-        D3D11_MAPPED_SUBRESOURCE mapped;
-        if ((CopyFlags & D3D11_COPY_DISCARD) || (copy_len == buffer_len && copy_offset == 0)) {
-          MapResource(pDstResource, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-          auto [allocation, sub] = GetDynamicBufferAllocation(dynamic);
-          allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
+      if (dynamic) {
+        if (CopyFlags & D3D11_COPY_DISCARD) {
+          UpdateRenamedBuffer(pDstResource, dynamic, bind_flags, copy_offset, pSrcData, copy_len);
           return;
         }
+        // written in order with the commands: nothing on it goes before the open render pass after this
+        WrittenInPass(GetResourceCommon(pDstResource));
         if (CopyFlags & D3D11_COPY_NO_OVERWRITE) {
+          D3D11_MAPPED_SUBRESOURCE mapped;
           MapResource(pDstResource, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped);
           auto [allocation, sub] = GetDynamicBufferAllocation(dynamic);
           allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
@@ -3988,6 +3991,43 @@ public:
 
   template <CommandWithContext<ArgumentEncodingContext> cmd> void EmitST(cmd &&fn);
   template <CommandWithContext<ArgumentEncodingContext> cmd> void EmitOP(cmd &&fn);
+
+  // renames the buffer in order with the commands and writes `length` bytes at `offset` of its new contents, the rest
+  // of which are undefined
+  void
+  UpdateRenamedBuffer(ID3D11Resource *pResource, Rc<DynamicBuffer> &dynamic, UINT bind_flags, uint32_t offset,
+                      const void *data, uint32_t length) {
+    if constexpr (requires { ctx_state.current_cmdlist; }) {
+      // the command list tracks the allocations it fills, and the immediate name changes when it is executed
+      D3D11_MAPPED_SUBRESOURCE mapped;
+      MapResource(pResource, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+      auto [allocation, suballocation] = GetDynamicBufferAllocation(dynamic);
+      allocation->updateContents(offset, data, length, suballocation);
+    } else {
+      auto resource = GetResourceCommon(pResource);
+      WrittenInPass(resource);
+      DirtyBindingsOf(resource, bind_flags);
+      auto suballocation = dynamic->nextSuballocation();
+      if (!suballocation)
+        dynamic->updateImmediateName(
+            ctx_state.cmd_queue.CurrentSeqId(), dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId()), 0, false
+        );
+      auto allocation = dynamic->immediateName();
+      allocation->updateContents(offset, data, length, suballocation);
+      // the draws before this one read the old name on the encoding thread, so the new one takes its place in order; the
+      // application may have released the buffer by then
+      if (suballocation)
+        EmitST([allocation = std::move(allocation), suballocation](ArgumentEncodingContext &enc) {
+          allocation->useSuballocation(suballocation);
+        });
+      else
+        EmitST([allocation = std::move(allocation),
+                buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
+          allocation->useSuballocation(0);
+          auto _ = buffer->rename(std::move(allocation));
+        });
+    }
+  }
 
   // an operation predication can leave out (D3D11.3 20.2): the immediate context decides as it is called, and a
   // deferred context's are left out when its list is executed
