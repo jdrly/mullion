@@ -35,12 +35,14 @@
 #include "d3d11_private.h"
 #include "d3d11_context_state.hpp"
 #include "d3d11_device.hpp"
+#include "d3d11_gw2_ds.hpp"
 #include "d3d11_pipeline.hpp"
 #include "d3d11_query.hpp"
 #include "mullion_buffer.hpp"
 #include "mullion_context.hpp"
 #include "mullion_format.hpp"
 #include "mullion_info.hpp"
+#include "mullion_memory.hpp"
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_staging.hpp"
 #include "d3d11_resource.hpp"
@@ -5301,11 +5303,21 @@ public:
           InvalidateCurrentPass(true);
           UseWrappedSubresource(cmd.pSrc, cmd.SrcSubresource, false);
           UseCopyDestination(staging_dst);
-          EmitOP([src_ = std::move(src), dst_ = std::move(staging_dst),
-                  cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
+          EmitOP([src_ = std::move(src), dst_ = std::move(staging_dst), cmd = std::move(cmd),
+                  device = device->GetMTLDevice()](ArgumentEncodingContext &enc) {
+            uint32_t level = cmd.Src.MipLevel, slice = cmd.Src.ArraySlice;
+            auto copy_src = src_;
+            if (AwaitsFormatView(src_)) {
+              copy_src = StencilReadableCopy(enc, device, src_, level, slice);
+              level = slice = 0;
+              if (!copy_src) {
+                ERR("CopyTexture: no memory to read a depth stencil texture back");
+                return;
+              }
+            }
             enc.blit_depth_stencil_cmd.copyFromTexture(
-                src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, dst_->buffer(), 0, dst_->length, dst_->bytesPerRow,
-                dst_->bytesPerImage, cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_D24
+                copy_src, level, slice, dst_->buffer(), 0, dst_->length, dst_->bytesPerRow, dst_->bytesPerImage,
+                cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_D24
             );
           });
           promote_flush = true;
@@ -5840,6 +5852,55 @@ public:
     EmitST([](ArgumentEncodingContext &enc) { enc.splitVisibilityResult(); });
   }
 
+  // on the encoding thread: a depth stencil texture made without Metal's format view (MULLION_DEPTH_COMPRESS), which no
+  // stencil view has moved to an allocation with it (Texture::deferFormatView)
+  static bool
+  AwaitsFormatView(const Rc<Texture> &texture) {
+    return texture->pixelFormat() == WMTPixelFormatDepth32Float_Stencil8 &&
+           !(texture->usage() & WMTTextureUsagePixelFormatView) && !texture->current()->formatView;
+  }
+
+  // one subresource of such a texture in a new one whose stencil a copy can read, or null without memory for it. each
+  // time a command list runs makes its own
+  static Rc<Texture>
+  StencilReadableCopy(
+      ArgumentEncodingContext &enc, WMT::Device device, const Rc<Texture> &source, uint32_t level, uint32_t slice
+  ) {
+    WMTTextureInfo info{};
+    info.pixel_format = WMTPixelFormatDepth32Float_Stencil8;
+    info.width = std::max(1u, source->width() >> level);
+    info.height = std::max(1u, source->height() >> level);
+    info.depth = 1;
+    info.array_length = 1;
+    info.type = WMTTextureType2D;
+    info.mipmap_level_count = 1;
+    info.sample_count = 1;
+    info.usage = WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsagePixelFormatView);
+    info.options = WMTResourceStorageModePrivate;
+    if (!memory::Admit(device, [&] { return device.heapTextureSizeAndAlign(info).size; }))
+      return {};
+    Rc<Texture> copy = new Texture(info, device);
+    copy->rename(copy->allocate(TextureAllocationFlag::GpuPrivate));
+    if (!copy->current()->texture())
+      return {};
+    enc.startBlitPass();
+    auto from = enc.access(source, level, slice, ResourceAccess::Read);
+    auto to = enc.access(copy, 0, 0, ResourceAccess::Write);
+    auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
+    cmd.type = WMTBlitCommandCopyFromTextureToTexture;
+    cmd.src = from;
+    cmd.src_slice = slice;
+    cmd.src_level = level;
+    cmd.src_origin = {0, 0, 0};
+    cmd.src_size = {info.width, info.height, 1};
+    cmd.dst = to;
+    cmd.dst_slice = 0;
+    cmd.dst_level = 0;
+    cmd.dst_origin = {0, 0, 0};
+    enc.endPass();
+    return copy;
+  }
+
   /**
   Render pass can be invalidated by reasons:
   - render target changes (including depth stencil)
@@ -5966,7 +6027,15 @@ public:
           renamable = pDepthStencilView->renamable(), array_length = props.RenderTargetArrayLength,
           ClearFlags = ClearFlags & 0b11, Depth, Stencil](ArgumentEncodingContext &enc) mutable {
       if (renamable.ptr() && ClearFlags == DepthStencilPlanarFlags(texture->pixelFormat())) {
-        texture->rename(renamable->getNext(enc.currentSeqId()));
+        // the pool's allocations have no Metal format view either: a texture a stencil view moved to one that has stays
+        // there (Texture::deferFormatView)
+        bool defers = texture->pixelFormat() == WMTPixelFormatDepth32Float_Stencil8 &&
+                      !(texture->usage() & WMTTextureUsagePixelFormatView);
+        std::unique_lock lock(ds::format_view_mutex, std::defer_lock);
+        if (defers)
+          lock.lock();
+        if (ds::RenamesOnClear(defers, texture->current()->formatView))
+          texture->rename(renamable->getNext(enc.currentSeqId()));
       }
       enc.clearDepthStencil(forward_rc(texture), view, array_length, ClearFlags, Depth, Stencil);
     });

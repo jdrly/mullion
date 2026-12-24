@@ -1,4 +1,5 @@
 #include "d3d11_device.hpp"
+#include "d3d11_gw2_ds.hpp"
 #include "d3d11_private.h"
 #include "mullion_format.hpp"
 #include "d3d11_resource.hpp"
@@ -462,10 +463,17 @@ CreateMTLTextureDescriptorInternal(
   }
 
   // a copy into a staging depth stencil reads the stencil through an X32_Stencil8 view, as D3D12 does. A typeless
-  // depth texture keeps the view its planes are read through
+  // depth texture keeps the view its planes are read through. MULLION_DEPTH_COMPRESS (off unless 1, read once) leaves
+  // it out of the depth targets that can do without, or move to it at their first stencil view
+  static const bool compress_depth = env::getEnvVar("MULLION_DEPTH_COMPRESS") == "1";
+  auto depth_view = ds::FormatViewOf(
+      compress_depth, DepthStencilPlanarFlags(pDescOut->pixel_format), metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS,
+      BindFlags & D3D11_BIND_DEPTH_STENCIL, pDefersFormatView != nullptr
+  );
+  if (depth_view == ds::FormatView::Deferred)
+    *pDefersFormatView = true;
   if ((metal_format.Flag & (MTL_DXGI_FORMAT_VIDEO_PLANAR | MTL_DXGI_FORMAT_EMULATED_RGB32)) ||
-      pDescOut->pixel_format == WMTPixelFormatDepth32Float_Stencil8 ||
-      ((metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS) && DepthStencilPlanarFlags(pDescOut->pixel_format))) {
+      depth_view == ds::FormatView::Always) {
     metal_usage |= WMTTextureUsagePixelFormatView;
   }
   // a typeless color texture's views need Metal's format view only where its family's formats differ in layout, not
