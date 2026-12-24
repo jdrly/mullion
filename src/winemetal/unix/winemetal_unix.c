@@ -62,6 +62,19 @@ switched_on(const char *name) {
 
 static NTSTATUS
 _NSObject_release(NSObject **obj) {
+  // MULLION_RELEASE_POOL=1: what an object autoreleases as it goes is released with it. the calling thread may have no
+  // pool, and then it leaks. the last release alone gets a pool, and that of a pool must end no other
+  static dispatch_once_t once;
+  static bool drains;
+  dispatch_once(&once, ^{
+    drains = switched_on("MULLION_RELEASE_POOL");
+  });
+  if (drains && *obj && ![*obj isKindOfClass:[NSAutoreleasePool class]] && [*obj retainCount] == 1) {
+    @autoreleasepool {
+      [*obj release];
+    }
+    return STATUS_SUCCESS;
+  }
   [*obj release];
   return STATUS_SUCCESS;
 }
