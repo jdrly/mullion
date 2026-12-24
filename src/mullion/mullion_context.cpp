@@ -1371,7 +1371,8 @@ ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, ui
         }
         return cmdbuf.blitCommandEncoder();
       }();
-      encoder.setLabel(WMT::String::string(name, WMTUTF8StringEncoding));
+      if (diag::events)
+        encoder.setLabel(WMT::String::string(name, WMTUTF8StringEncoding));
       fences(commands);
       commands.encodeTo(encoder);
       encoder.endEncoding();
@@ -1756,7 +1757,8 @@ ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, ui
         info.render_target_array_length = data->array_length;
         auto encoder = samples.sample_buffer ? cmdbuf.renderCommandEncoder(info, samples)
                                             : cmdbuf.renderCommandEncoder(info);
-        encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+        if (diag::events)
+          encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
         auto index = metal_encoder_count++;
         if (diag::errors || diag::trace_encoders) {
           auto label = str::format(
@@ -1789,7 +1791,8 @@ ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, ui
 
         auto encoder = samples.sample_buffer ? cmdbuf.renderCommandEncoder(info, samples)
                                             : cmdbuf.renderCommandEncoder(info);
-        encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
+        if (diag::events)
+          encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
         auto index = metal_encoder_count++;
         if (diag::errors || diag::trace_encoders) {
           auto label = str::format(
