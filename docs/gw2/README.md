@@ -12,9 +12,28 @@ My decisions are in [`adr/`](adr/README.md).
 - The build and its workflow, and the shader cache's version, both below.
 - A swap chain on another process's window, as Steam's web helper makes one, gets no Metal view and presents through
   GDI. `winemac.drv` returns no data for such a window, and upstream reads through that `NULL`.
+- A Direct3D 11 timestamp query reads its command buffer's GPU time, below.
 - Only `MULLION_*` variables and `mullion.conf` configure it. Upstream also reads the `DXMT_*` names and `dxmt.conf`.
 
 There are no switches of my own ([ADR 0002](adr/0002-no-gw2-switches.md)).
+
+## Direct3D 11 timestamps
+
+A game that times its frames ends many timestamp and disjoint queries in each. Upstream ends the open render pass for
+every timestamp, makes the whole queue wait around it and samples a counter, and a disjoint query can lead to a commit
+of its own. Here neither ends a pass, commits or adds a barrier:
+
+- A timestamp query is a mark in the chunk being recorded. One that ends before the chunk's first encoder reads when
+  the GPU started the chunk's command buffer, a later one when the GPU finished it. The values never go backwards,
+  also from one command buffer to the next.
+- A disjoint query is ready with the next event, at the latest the one that ends its chunk, so never after the
+  timestamps before it.
+- Queries in a command list do the same when the list is executed.
+- A chunk with timestamps and no encoder gets one small blit, since Metal may give an empty command buffer no GPU time.
+
+So two timestamps in one chunk measure the whole command buffer or read the same value. A game's own GPU timers
+see whole command buffers, not single passes; `MULLION_DIAG=profile` still times every pass. I deleted upstream's
+option `d3d11.timestampQueries`: with it off, a query that ended never became ready.
 
 ## The build
 

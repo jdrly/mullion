@@ -405,6 +405,11 @@ public:
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
     switch (desc.Query) {
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
+      // with work since the last event, the next one: the chunk's own as it completes, if none is signaled before it
+      static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(
+          cmd_queue.GetCurrentEventSeqId() + ctx_state.has_dirty_op_since_last_event
+      );
+      break;
     case D3D11_QUERY_EVENT: {
       if (ctx_state.has_dirty_op_since_last_event) {
         auto event_id = cmd_queue.GetNextEventSeqId();
@@ -421,12 +426,10 @@ public:
       break;
     }
     case D3D11_QUERY_TIMESTAMP: {
-      if (auto query = static_cast<MTLD3D11TimestampQuery *>(pAsync)->End()) {
-        InvalidateCurrentPass(true);
-        EmitOP([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
-          enc.sampleTimestamp(std::move(query));
-        });
-      }
+      auto query = static_cast<MTLD3D11TimestampQuery *>(pAsync)->End();
+      EmitOP([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
+        enc.markTimestamp(std::move(query));
+      });
       break;
     }
     case D3D11_QUERY_OCCLUSION:
@@ -663,10 +666,6 @@ public:
       cmdlist->issued_visibility_query[i].first->DoDeferredQuery((*query_list)[i].ptr());
     }
 
-    for (const auto &query : cmdlist->ended_queries) {
-      End(query.ptr());
-    }
-
     for (const auto &used_dynamic : cmdlist->used_dynamic_buffers) {
       if (!used_dynamic.latest)
         continue;
@@ -695,8 +694,10 @@ public:
       std::shared_ptr<std::vector<Rc<TimestampQuery>>> timestamp_queries;
       if (auto &queries = cmdlist->regions[region].issued_timestamp_query; !queries.empty()) {
         timestamp_queries = std::make_shared<std::vector<Rc<TimestampQuery>>>();
-        for (const auto &query : queries)
+        for (const auto &query : queries) {
+          query->ended_seq = cmd_queue.CurrentSeqId();
           timestamp_queries->emplace_back(query->End());
+        }
       }
       EmitOP([cmdlist, query_list, timestamp_queries, region, skips](ArgumentEncodingContext &enc) {
         // Finished command list should clean up the encoding context
@@ -735,6 +736,11 @@ public:
       EmitOP([event_id](ArgumentEncodingContext &enc) mutable { enc.signalEvent(event_id); });
       promote_flush = true;
       ctx_state.has_dirty_op_since_last_event = false;
+    }
+
+    // after the list's work, so none is ready before the timestamps the list ends
+    for (const auto &query : cmdlist->ended_queries) {
+      End(query.ptr());
     }
   }
 

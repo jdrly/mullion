@@ -219,9 +219,6 @@ public:
 
 class TimestampQuery {
 public:
-  // Metal MTLCounters.h defines MTLCounterErrorValue as all bits set.
-  static constexpr uint64_t kCounterErrorValue = UINT64_MAX;
-
   void
   incRef() {
     refcount_.fetch_add(1u, std::memory_order_acquire);
@@ -241,9 +238,9 @@ public:
   }
 
   void
-  issue(uint64_t sampled_data) {
-    cached_value_ = sampled_data;
-    status_.store(sampled_data == kCounterErrorValue ? E_FAIL : S_OK, std::memory_order_release);
+  issue(HRESULT status, uint64_t value) {
+    cached_value_ = value;
+    status_.store(status, std::memory_order_release);
   }
 
 private:
@@ -252,99 +249,43 @@ private:
   std::atomic<uint32_t> refcount_ = {0u};
 };
 
-using TimestampQueryList = std::vector<std::pair<Rc<TimestampQuery>, uint64_t>>;
+// the timestamp queries a chunk ended, in order. a query ends no pass to sample the GPU's clock: one that ended before
+// the chunk's first encoder reads when the GPU started the command buffer, a later one when it finished it
+struct TimestampMarks {
+  std::vector<Rc<TimestampQuery>> queries;
+  size_t before_encoders = 0;
+};
 
 class TimestampReadback {
 public:
-  TimestampReadback(
-      WMT::Device device, WMT::CommandBuffer cmdbuf, diag::TimestampSamples &pool, uint64_t num_samples,
-      TimestampQueryList &&queries
-  ) :
-      queries_(std::move(queries)), pool_(pool), num_samples_(num_samples), cmdbuf_(cmdbuf) {
-    samples_.push_back(pool_.Take(device, false));
-    if (!samples_.front())
-      return;
-    for (auto remaining = num_samples_; remaining > pool_.limit; remaining -= pool_.limit)
-      samples_.push_back(pool_.Take(device, false));
-  }
+  TimestampReadback(WMT::CommandBuffer cmdbuf, TimestampMarks &&marks, uint64_t &latest) :
+      cmdbuf_(cmdbuf),
+      marks_(std::move(marks)),
+      latest_(latest) {}
 
   ~TimestampReadback() {
-    std::vector<uint64_t> results(num_samples_, TimestampQuery::kCounterErrorValue);
-    // CPU resolution follows GPU completion (Apple, Converting a GPU's counter data into a readable format).
-    if (cmdbuf_.status() == WMTCommandBufferStatusCompleted)
-      for (const auto &[index, source] : ranges_) {
-        auto count = source.end_of_encoder_sample_index - source.start_of_encoder_sample_index + 1;
-        WMT::CounterSampleBuffer{source.sample_buffer}.resolveCounterRange(
-            source.start_of_encoder_sample_index, count, results.data() + index, count * sizeof(uint64_t)
-        );
-      }
-    for (const auto &[query, sample_index] : queries_)
-      query->issue(results[sample_index]);
-    for (auto &samples : samples_)
-      if (samples)
-        pool_.Return(std::move(samples));
+    const HRESULT status = cmdbuf_.status() == WMTCommandBufferStatusCompleted ? S_OK : E_FAIL;
+    const uint64_t start = cmdbuf_.gpuStartTime(), end = cmdbuf_.gpuEndTime();
+    for (size_t i = 0; i < marks_.queries.size(); i++) {
+      // the GPU may start a command buffer before it finishes the one before it
+      if (status == S_OK)
+        latest_ = std::max(latest_, i < marks_.before_encoders ? start : end);
+      marks_.queries[i]->issue(status, latest_);
+    }
   }
 
   TimestampReadback(const TimestampReadback &) = delete;
   TimestampReadback(TimestampReadback &&) = delete;
 
-  WMTSampleBufferAttachmentInfo
-  sampleBuffer(uint64_t index) {
-    return {samples_.front() ? samples_[index / pool_.limit].handle : 0,
-            ~0ull /* MTLCounterDontSample */, index % pool_.limit};
-  }
-
-  void
-  resolve(uint64_t index, WMTSampleBufferAttachmentInfo source, bool single) {
-    if (!source.sample_buffer)
-      return;
-    auto count = single ? 1 : index % pool_.limit + 1;
-    if (!single && count != pool_.limit && index + 1 != num_samples_)
-      return;
-    source.start_of_encoder_sample_index = source.end_of_encoder_sample_index + 1 - count;
-    ranges_.push_back({index + 1 - count, source});
+  size_t
+  count() const {
+    return marks_.queries.size();
   }
 
 private:
-  TimestampQueryList queries_;
-  diag::TimestampSamples &pool_;
-  std::vector<WMT::Reference<WMT::CounterSampleBuffer>> samples_;
-  std::vector<std::pair<uint64_t, WMTSampleBufferAttachmentInfo>> ranges_;
-  uint64_t num_samples_;
   WMT::CommandBuffer cmdbuf_;
-};
-
-class TimestampQueryState {
-public:
-  TimestampQueryState(WMT::Device device) : device_(device) {}
-
-  uint64_t
-  addQuery(TimestampQuery *query) {
-    queries_.push_back({query, num_samples_});
-    return num_samples_++;
-  }
-
-  void
-  coalesceQuery(TimestampQuery *query) {
-    assert(num_samples_);
-    queries_.push_back({query, num_samples_ - 1});
-  }
-
-  std::unique_ptr<TimestampReadback>
-  flush(WMT::CommandBuffer cmdbuf, diag::TimestampSamples &pool) {
-    if (num_samples_ == 0)
-      return {};
-
-    auto ret = std::make_unique<TimestampReadback>(device_, cmdbuf, pool, num_samples_, std::move(queries_));
-    num_samples_ = 0;
-    queries_ = {};
-    return ret;
-  }
-
-private:
-  uint64_t num_samples_ = 0;
-  TimestampQueryList queries_;
-  WMT::Device device_;
+  TimestampMarks marks_;
+  uint64_t &latest_;
 };
 
 struct QueryReadbacks {
