@@ -641,11 +641,13 @@ HRESULT CreateDeviceTexture1D(MTLD3D11Device *pDevice,
                               const D3D11_SUBRESOURCE_DATA *pInitialData,
                               ID3D11Texture1D **ppTexture);
 
+// pooled: its memory may come from and go to the device's pool (D3D11TexturePool), which a swap chain's never does
 HRESULT CreateDeviceTexture2D(MTLD3D11Device *pDevice,
                               const D3D11_TEXTURE2D_DESC1 *pDesc,
                               const D3D11_SUBRESOURCE_DATA *pInitialData,
                               ID3D11Texture2D1 **ppTexture,
-                              WMTTextureUsage usage = WMTTextureUsageUnknown);
+                              WMTTextureUsage usage = WMTTextureUsageUnknown,
+                              bool pooled = false);
 
 HRESULT CreateDeviceTexture3D(MTLD3D11Device *pDevice,
                               const D3D11_TEXTURE3D_DESC1 *pDesc,

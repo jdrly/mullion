@@ -390,7 +390,11 @@ public:
       depthstencil_states_(this),
       device_(device),
       d3dmt_(static_cast<ID3D11Device *>(this), mutex) {
-    texture_pool = std::make_shared<D3D11TexturePool>(container->GetMTLDevice(), pAdapter);
+    // the adapter and the queue's event outlive this device (MTLD3D11DXGIDevice)
+    texture_pool = std::make_shared<D3D11TexturePool>(
+        container->GetMTLDevice(), device_.queue().initializer.event(),
+        [pAdapter](int64_t delta) { pAdapter->PooledMemory(delta); }
+    );
     commandlist_pool_ = InitializeCommandListPool(this);
     pipeline_cache_ = InitializePipelineCache(this);
     rasterizer_states_.CreateStateObject(&kDefaultRasterizerDesc, &default_rasterizer_state_);
@@ -1194,7 +1198,7 @@ public:
       switch (pDesc->Usage) {
       case D3D11_USAGE_DEFAULT:
       case D3D11_USAGE_IMMUTABLE:
-        return CreateDeviceTexture2D(this, pDesc, pInitialData, ppTexture2D);
+        return CreateDeviceTexture2D(this, pDesc, pInitialData, ppTexture2D, WMTTextureUsageUnknown, true);
       case D3D11_USAGE_DYNAMIC: {
         HRESULT hr = CreateDynamicLinearTexture2D(this, pDesc, pInitialData, ppTexture2D);
         if (SUCCEEDED(hr))
