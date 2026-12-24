@@ -6,6 +6,8 @@
 // of a store from before versions had their own, and keeps newer versions' and everything else. the pipeline archive's
 // files (d3d12_device.cpp, WMTRemoveOtherVersions) go the same way: those of older converter versions, and those named
 // before versions, go, and this version's, newer versions', another Metal version's and the store's stay.
+// Metal's own cache is another: it goes to the folder asked for (WMTSetMetalShaderCachePath) unless Metal has chosen
+// one, which the call then reports and leaves alone.
 // the keys and sizes differ per entry and every byte of a value follows from its key, so a lookup that returns
 // another entry's bytes, or part of its own, is told from a right one.
 #import <Foundation/Foundation.h>
@@ -22,7 +24,21 @@ int _CacheReader_get(void *obj);
 int _CacheWriter_alloc_init(void *obj);
 int _CacheWriter_set(void *obj);
 int _WMTRemoveOtherVersions(void *obj);
+int _WMTSetMetalShaderCachePath(void *obj);
 extern char **environ;
+
+// Metal's, which these stand in for: it takes a folder until the process makes a device
+static NSString *metal_folder;
+static bool metal_started;
+void
+MTLSetShaderCachePath(NSString *path) {
+  if (!metal_started)
+    metal_folder = [path copy];
+}
+NSString *
+MTLGetShaderCachePath(void) {
+  return metal_folder;
+}
 
 enum { kThreads = 12, kEach = 200, kQueued = 1000 };
 static obj_handle_t reader, writer;
@@ -241,6 +257,27 @@ main(int argc, char **argv) {
       printf("wrong: %s was %s\n", name.UTF8String, [stale containsObject:name] ? "kept" : "removed");
       wrong++;
     }
+  // Metal's folder, asked for before and after Metal has one: what an ended process left goes from the first only
+  NSString *taken = [folder stringByAppendingPathComponent:@"taken"];
+  NSString *late = [folder stringByAppendingPathComponent:@"late"];
+  for (NSString *cache in @[taken, late]) {
+    NSString *archiver = [cache stringByAppendingPathComponent:@"gpuarchiver-000001"];
+    [files createDirectoryAtPath:archiver withIntermediateDirectories:YES attributes:nil error:nil];
+    struct unixcall_setmetalcachepath cache_path = {{cache.UTF8String}, 2};
+    _WMTSetMetalShaderCachePath(&cache_path);
+    bool first = cache == taken;
+    if (cache_path.ret_success != first || ![metal_folder isEqualToString:taken]) {
+      printf("wrong: Metal's folder was reported %s\n", first ? "refused" : "taken after Metal had one");
+      wrong++;
+    }
+    for (int i = 0; first && i < 10000 && [files fileExistsAtPath:archiver]; i++)
+      usleep(1000);
+    if ([files fileExistsAtPath:archiver] == first) {
+      printf("wrong: an ended process's folder was %s\n", first ? "kept" : "removed from a folder Metal does not use");
+      wrong++;
+    }
+    metal_started = true;
+  }
   [files removeItemAtPath:folder error:nil];
   printf(wrong ? "failed: %d wrong\n" : "passed\n", atomic_load(&wrong));
   return wrong != 0;

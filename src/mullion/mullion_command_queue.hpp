@@ -347,10 +347,10 @@ public:
       diag::Waited("cpu", began);
   };
 
-  std::tuple<WMT::Buffer, uint64_t>
+  StagingSlice
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
-    return {block.buffer, offset};
+    return block.slice(offset);
   }
 
   std::pair<WMT::Buffer, uint64_t>

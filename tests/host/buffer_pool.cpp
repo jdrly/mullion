@@ -1,13 +1,17 @@
 // contract: a freed allocation's buffer stays in the device's residency set and serves the next allocation of its
 // options and capacity, without a call that makes a buffer or changes the set; the allocation has the length, names
 // and views it would have in a buffer of its own; memory of others is never kept; and what leaves the pool is in the
-// set until a commit takes it out (mullion_buffer_pool.hpp, mullion_residency.hpp). the bridge is a fake here
+// set until a commit takes it out (mullion_buffer_pool.hpp, mullion_residency.hpp). what the CPU writes to a buffer it
+// reaches, an allocation's or a staging block's (mullion_ring_bump_allocator.hpp), is copied there without a call to the
+// bridge. the bridge is a fake here
 #include <windows.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <set>
+#include <string_view>
 #include <thread>
 
 // what mullion_diag.hpp calls only while profiling
@@ -27,6 +31,7 @@ GetCurrentThreadId() {
 }
 
 #include "../../src/mullion/mullion_buffer.cpp"
+#include "mullion_ring_bump_allocator.hpp"
 
 using namespace mullion;
 using Flag = BufferAllocationFlag;
@@ -47,7 +52,7 @@ static std::mutex fake;
 static std::map<obj_handle_t, Object> objects;
 static std::set<obj_handle_t> pending, members;
 static obj_handle_t next = 100;
-static unsigned made, changed, commits;
+static unsigned made, changed, commits, updates;
 static uint64_t view_width, view_bytes;
 
 static obj_handle_t
@@ -124,7 +129,12 @@ MTLDevice_supportsFamily(obj_handle_t, WMTGPUFamily) {
   return true;
 }
 void
-MTLBuffer_updateContents(obj_handle_t, uint64_t, WMTConstMemoryPointer, uint64_t) {}
+MTLBuffer_updateContents(obj_handle_t buffer, uint64_t offset, WMTConstMemoryPointer data, uint64_t length) {
+  std::lock_guard lock(fake);
+  EXPECT(offset + length <= objects[buffer].length);
+  std::memcpy(static_cast<char *>(objects[buffer].memory) + offset, data.ptr, length);
+  updates++;
+}
 obj_handle_t
 MTLDevice_newResidencySet(obj_handle_t, uint64_t, obj_handle_t *) {
   std::lock_guard lock(fake);
@@ -175,6 +185,8 @@ WMTDiagWrite(const char *, const char *, uint64_t) {
 }
 void
 mullion::Logger::err(const std::string &) {}
+void
+mullion::Logger::warn(const std::string &) {}
 std::string
 mullion::env::getEnvVar(const char *) {
   return {};
@@ -413,6 +425,64 @@ Teardown() {
   ExpectNothingLeft();
 }
 
+// bytes at `offset` of a buffer's memory, as the GPU would read them
+static bool
+Holds(WMT::Buffer buffer, uint64_t offset, std::string_view bytes) {
+  std::lock_guard lock(fake);
+  auto &object = objects[buffer.handle];
+  EXPECT(offset + bytes.size() <= object.length);
+  return !std::memcmp(static_cast<char *>(object.memory) + offset, bytes.data(), bytes.size());
+}
+
+// writes to an allocation, at a name's place in it, and to staging slices
+static void
+Updates() {
+  auto residency = Residency();
+  updates = 0;
+  auto plain = Allocate(residency, 1024, {});
+  plain->updateContents(100, "plain", 5);
+  EXPECT(Holds(plain->buffer(), 100, "plain"));
+  auto named = Allocate(residency, 5000, {Flag::CpuWriteCombined, Flag::SuballocateFromOnePage}, 3);
+  named->updateContents(7, "named", 5, 2);
+  EXPECT(Holds(named->buffer(), 2 * 5008 + 7, "named"));
+  auto placed = Allocate(residency, 1024, Flag::CpuPlaced);
+  placed->updateContents(0, "placed", 6);
+  EXPECT(Holds(placed->buffer(), 0, "placed"));
+  EXPECT(!updates);
+  // Metal has to be told of a write to managed memory
+  auto managed = Allocate(residency, 1024, Flag::GpuManaged);
+  managed->updateContents(3, "managed", 7);
+  EXPECT(updates == 1 && Holds(managed->buffer(), 3, "managed"));
+
+  for (bool own_memory : {false, true}) {
+    updates = 0;
+    RingBumpState<StagingBufferBlockAllocator, 4096> ring(
+        {Device(), WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked, own_memory, residency}
+    );
+    auto allocate = [&](uint64_t seq, uint64_t coherent, size_t size) {
+      auto [block, offset] = ring.allocate(seq, coherent, size, 16);
+      return block.slice(offset);
+    };
+    // two in a block, one longer than a block, and one in the first block again once the GPU is done with it
+    auto a = allocate(1, 0, 5), b = allocate(1, 0, 4000), longer = allocate(1, 0, 9000);
+    EXPECT(a.buffer == b.buffer && b.offset == 16 && longer.buffer != a.buffer && !longer.offset);
+    a.updateContents(0, "first", 5);
+    b.updateContents(0, "second", 6);
+    b.updateContents(3995, "last", 4);
+    longer.updateContents(8996, "end", 3);
+    EXPECT(Holds(a.buffer, 0, "first") && Holds(b.buffer, 16, "second") && Holds(b.buffer, 16 + 3995, "last"));
+    EXPECT(Holds(longer.buffer, 8996, "end"));
+    auto again = allocate(3, 2, 4096);
+    EXPECT(again.buffer == a.buffer && !again.offset);
+    again.updateContents(1, "again", 5);
+    EXPECT(Holds(again.buffer, 1, "again") && !updates);
+    // a mapping an i386 process cannot reach
+    b.mapped = nullptr;
+    b.updateContents(9, "bridge", 6);
+    EXPECT(updates == 1 && Holds(b.buffer, 16 + 9, "bridge"));
+  }
+}
+
 // threads that allocate, one that releases what the GPU is done with, and the queue's and the heartbeat's commits
 static void
 Threads() {
@@ -477,6 +547,8 @@ main() {
   Cap();
   ExpectNothingLeft();
   Teardown();
+  Updates();
+  ExpectNothingLeft();
   Threads();
   std::puts("passed");
 }

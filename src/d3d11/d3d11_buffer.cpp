@@ -176,9 +176,7 @@ public:
 #ifdef __i386__
       flags.set(BufferAllocationFlag::CpuPlaced);
 #endif
-    } else if (pInitialData || !(pDesc->BindFlags & kD3D11OutputBindFlags)) {
-      flags.set(BufferAllocationFlag::GpuManaged);
-    } else {
+    } else if (!pInitialData && (pDesc->BindFlags & kD3D11OutputBindFlags)) {
       flags.set(BufferAllocationFlag::GpuPrivate);
     }
     auto allocation = buffer_->allocate(flags);

@@ -1415,13 +1415,13 @@ public:
       if (auto bindable = GetResourceCommon(pDstResource))
         dst = bindable->buffer();
       if (dst) {
-        auto [staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
-        staging_buffer.updateContents(offset, pSrcData, copy_len);
+        auto staging = AllocateStagingBuffer(copy_len, 16);
+        staging.updateContents(0, pSrcData, copy_len);
         auto hoisted = HoistedUpdate(GetResourceCommon(pDstResource));
         if (!hoisted)
           SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         UseWrappedSubresource(pDstResource, DstSubresource, true);
-        auto upload_op = [staging_buffer, offset, dst = std::move(dst), copy_offset,
+        auto upload_op = [staging_buffer = staging.buffer, offset = staging.offset, dst = std::move(dst), copy_offset,
                           copy_len](ArgumentEncodingContext &enc) {
           auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, ResourceAccess::Write);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
@@ -4248,7 +4248,7 @@ public:
 
   template <typename T> moveonly_list<T> AllocateCommandData(size_t n = 1);
 
-  std::tuple<WMT::Buffer, uint64_t> AllocateStagingBuffer(size_t size, size_t alignment);
+  StagingSlice AllocateStagingBuffer(size_t size, size_t alignment);
   void UseCopyDestination(Rc<StagingResource> &);
   void UseCopySource(Rc<StagingResource> &);
   void RecordWrappedUse(D3D11ResourceCommon *, const ResourceSubsetState &, bool write);
@@ -5810,20 +5810,20 @@ public:
     auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource);
     if (auto dst = GetTexture(cmd.pDst, cmd.Plane); dst || staging_dst) {
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
-      auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
+      auto staging = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
       if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
         for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
-          auto dst_offset = offset + depthSlice * bytes_per_depth_slice;
+          auto dst_offset = depthSlice * bytes_per_depth_slice;
           const char *src = ((const char *)pSrcData) + std::uintptr_t(depthSlice) * SrcDepthPitch;
-          staging_buffer.updateContents(dst_offset, src, bytes_per_depth_slice);
+          staging.updateContents(dst_offset, src, bytes_per_depth_slice);
         }
       } else {
         for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
           for (unsigned row = 0; row < cmd.EffectiveRows; row++) {
-            auto dst_offset = offset + row * cmd.EffectiveBytesPerRow + depthSlice * bytes_per_depth_slice;
+            auto dst_offset = row * cmd.EffectiveBytesPerRow + depthSlice * bytes_per_depth_slice;
             const char *src = ((const char *)pSrcData) + std::uintptr_t(row) * SrcRowPitch +
                               std::uintptr_t(depthSlice) * SrcDepthPitch;
-            staging_buffer.updateContents(dst_offset, src,  cmd.EffectiveBytesPerRow);
+            staging.updateContents(dst_offset, src, cmd.EffectiveBytesPerRow);
           }
         }
       }
@@ -5835,8 +5835,8 @@ public:
       if (staging_dst) {
         // a staging texture is rows of bytes in a buffer, of blocks where its format has them
         UseCopyDestination(staging_dst);
-        EmitOP([staging_buffer, offset, dst = std::move(staging_dst), cmd = std::move(cmd),
-                bytes_per_depth_slice](ArgumentEncodingContext &enc) {
+        EmitOP([staging_buffer = staging.buffer, offset = staging.offset, dst = std::move(staging_dst),
+                cmd = std::move(cmd), bytes_per_depth_slice](ArgumentEncodingContext &enc) {
           auto [buffer, buffer_offset] = enc.access(dst->buffer(), 0, dst->length, ResourceAccess::Write);
           uint32_t unit = cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
           for (unsigned slice = 0; slice < cmd.DstSize.depth; slice++)
@@ -5856,8 +5856,8 @@ public:
         return;
       }
       UseWrappedSubresource(cmd.pDst, cmd.DstSubresource, true);
-      auto upload_op = [staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd),
-            bytes_per_depth_slice](ArgumentEncodingContext &enc) {
+      auto upload_op = [staging_buffer = staging.buffer, offset = staging.offset, dst = std::move(dst),
+            cmd = std::move(cmd), bytes_per_depth_slice](ArgumentEncodingContext &enc) {
         auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
         auto upload = staging_buffer;
         uint64_t upload_offset = offset, row_pitch = cmd.EffectiveBytesPerRow, image_pitch = bytes_per_depth_slice;
@@ -7762,7 +7762,7 @@ public:
       context_flag(context_flag),
       cmdlist_pool(pPool),
       staging_allocator({pDevice->GetMTLDevice(), WMTResourceOptionCPUCacheModeWriteCombined |
-                                       WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeManaged,
+                                       WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeShared,
                                        false, pDevice->GetMullionDevice().residency()
       }),
       cpu_command_allocator({}) {};
@@ -7833,10 +7833,10 @@ public:
     return moveonly_list<T>((T *)allocate_cpu_heap(sizeof(T) * n, alignof(T)), n);
   }
 
-  std::tuple<WMT::Buffer, uint64_t>
+  StagingSlice
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(1, 0, size, alignment);
-    return {block.buffer, offset};
+    return block.slice(offset);
   }
 
   void *
