@@ -3992,6 +3992,7 @@ public:
     // If we are inside an active render pass that already has draws and binds this exact DSV with
     // other attachments (e.g. color or depth), clearing stencil-only in-pass via a fullscreen triangle
     // avoids ending and restarting the TBDR render pass (preventing full color+depth store/load traffic).
+    // The triangle reaches no further than the pass, which a smaller attachment makes smaller than the view.
     static const bool inpass_stencil_clear = env::getEnvVar("MULLION_INPASS_STENCIL_CLEAR") != "0";
     if (inpass_stencil_clear && CheckedFlags == D3D12_CLEAR_FLAG_STENCIL && !predication_region_ && active_queries_.empty() &&
         active_statistics_.empty() && allocator_->encoder_current &&
@@ -4004,6 +4005,7 @@ public:
       if (has_other_attachment && !render->rasterless && !render->use_visibility_result &&
           !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) &&
           render->stencil.attachment.ptr() == &dsv_view && render->cmd_head.next.ptr != nullptr &&
+          render->render_target_width == AttachmentDesc.Width && render->render_target_height == AttachmentDesc.Height &&
           render->render_target_array_length <= 1 && AttachmentDesc.Texture->arrayLength(AttachmentDesc.View) <= 1 &&
           render->viewports + 1 <= WMT::kPassRectangles && render->scissors + 1 <= WMT::kPassRectangles) {
         std::array<WMTPixelFormat, 8> color_formats{};
@@ -4065,6 +4067,8 @@ public:
           cmd_draw.base_instance = 0;
           cmd_draw.instance_count = 1;
 
+          pass_dsso_ = 0;
+          pass_rasterizer_set_ = false;
           dirty_state_.set(
               DirtyState::GraphicsPipelineState, DirtyState::Viewport, DirtyState::ScissorRect, DirtyState::StencilRef
           );

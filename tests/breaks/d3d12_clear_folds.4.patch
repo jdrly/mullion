@@ -1,0 +1,12 @@
+# a draw after a stencil clear in its pass keeps the clear's depth stencil state
+# family native
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -4067,7 +4067,6 @@
+           cmd_draw.base_instance = 0;
+           cmd_draw.instance_count = 1;
+ 
+-          pass_dsso_ = 0;
+           pass_rasterizer_set_ = false;
+           dirty_state_.set(
+               DirtyState::GraphicsPipelineState, DirtyState::Viewport, DirtyState::ScissorRect, DirtyState::StencilRef
