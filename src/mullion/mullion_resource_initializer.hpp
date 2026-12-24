@@ -133,7 +133,7 @@ private:
     return false;
   }
 
-  WMT::Buffer allocateGpuHeap(size_t size, size_t &offset);
+  StagingSlice allocateGpuHeap(size_t size);
 
   WMT::Buffer allocateZeroBuffer(size_t size);
 

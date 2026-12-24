@@ -107,10 +107,13 @@ static void InitializeVendorExtensionNV() {
 static void InitializeMetalCachePath() {
   if (env::getEnvVar("MULLION_USE_DEFAULT_METAL_CACHE") == "1")
     return;
-  // This is the framework cache (mainly for PSOs), not managed by Mullion
+  // This is the framework cache (mainly for PSOs), not managed by Mullion. Metal takes a folder for it only before the
+  // process makes its first device, which Wine's Mac driver does when it lists the displays, mostly before this DLL
+  // loads: the folder is then Metal's default for the process's bundle, and keeps its pipelines between runs too
   auto metal_cache_path = str::format("mullion/", env::getExeName(), "/com.apple.metal");
   if (!WMTSetMetalShaderCachePath(metal_cache_path.c_str())) {
-    Logger::info("Failed to set Metal cache path, fallback to system default");
+    Logger::info(str::format("Metal had chosen its pipeline cache folder before Mullion loaded (Wine's log names it): ",
+                             metal_cache_path, " is not used"));
   }
 }
 

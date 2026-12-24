@@ -45,10 +45,9 @@ namespace mullion {
     continue;                                                                                                          \
   }
 
-#define ALLOC_GPU(buffer, size)                                                                                        \
-  WMT::Buffer buffer;                                                                                                  \
-  size_t buffer##_offset;                                                                                              \
-  if (!(buffer = allocateGpuHeap(size, buffer##_offset))) {                                                            \
+#define ALLOC_GPU(slice, size)                                                                                         \
+  auto slice = allocateGpuHeap(size);                                                                                  \
+  if (!slice.buffer) {                                                                                                 \
     flushInternal();                                                                                                   \
     continue;                                                                                                          \
   }
@@ -69,7 +68,7 @@ namespace mullion {
 ResourceInitializer::ResourceInitializer(WMT::Device device) :
     device_(device),
     gpu_command_heap_allocator(StagingBufferBlockAllocator(
-        device, WMTResourceStorageModeManaged | WMTResourceHazardTrackingModeUntracked, false, nullptr
+        device, WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked, false, nullptr
     )) {
   upload_queue_ = device.newCommandQueue(kResourceInitializerChunks);
   upload_queue_event_ = device.newSharedEvent();
@@ -294,18 +293,18 @@ ResourceInitializer::initWithData(
         for (auto row = 0u; row < height_sub; row++) {
           auto src = ptr_add(data, depth * depth_pitch + row * row_pitch);
           CopyRGB32(rgba.data(), src, width_sub, true);
-          temp.updateContents(temp_offset + depth * bytes_per_image_needed + row * bytes_per_row_needed,
-                              rgba.data(), bytes_per_row_needed);
+          temp.updateContents(depth * bytes_per_image_needed + row * bytes_per_row_needed, rgba.data(),
+                              bytes_per_row_needed);
         }
       } else if (bytes_per_row_increment != bytes_per_row_needed) {
         for (auto row = 0u; row < (align(height_sub, block_size) / block_size); row++) {
-          auto offset = temp_offset + depth * bytes_per_image_needed + row * bytes_per_row_needed;
+          auto offset = depth * bytes_per_image_needed + row * bytes_per_row_needed;
           auto length = bytes_per_row_valid;
           auto src_data = ptr_add(data, depth * bytes_per_image_increment + row * bytes_per_row_increment);
           temp.updateContents(offset, src_data, length);
         }
       } else {
-        auto offset = temp_offset + depth * bytes_per_image_needed;
+        auto offset = depth * bytes_per_image_needed;
         auto length = bytes_per_image_valid;
         auto src_data = ptr_add(data, depth * bytes_per_image_increment);
         temp.updateContents(offset, src_data, length);
@@ -313,8 +312,8 @@ ResourceInitializer::initWithData(
     }
 
     copy->type = WMTBlitCommandCopyFromBufferToTexture;
-    copy->src = temp;
-    copy->src_offset = temp_offset;
+    copy->src = temp.buffer;
+    copy->src_offset = temp.offset;
     copy->bytes_per_row = bytes_per_row_needed;
     copy->bytes_per_image = is_3d_tex ? bytes_per_image_needed : 0;
     copy->size = {width_sub, height_sub, depth_sub};
@@ -351,8 +350,8 @@ ResourceInitializer::initDepthStencilWithData(
     ALLOC_GPU(stencil_buf, stencil_bytes_per_image);
 
     // the planes are split here, in loops the compiler vectorizes (NEON on ARM64EC), and each is written to its
-    // buffer at once: a write is a call into the Metal side, which two for each texel made seconds of a 1080p depth
-    // buffer's initial data
+    // buffer at once: on i386 a write is a call into the Metal side, which two for each texel made seconds of a 1080p
+    // depth buffer's initial data
     std::vector<float> depth_plane(width_sub * height_sub);
     std::vector<uint8_t> stencil_plane(stencil_bytes_per_image);
     for (auto row = 0u; row < height_sub; row++) {
@@ -373,12 +372,12 @@ ResourceInitializer::initDepthStencilWithData(
         }
       }
     }
-    depth_buf.updateContents(depth_buf_offset, depth_plane.data(), depth_bytes_per_image);
-    stencil_buf.updateContents(stencil_buf_offset, stencil_plane.data(), stencil_bytes_per_image);
+    depth_buf.updateContents(0, depth_plane.data(), depth_bytes_per_image);
+    stencil_buf.updateContents(0, stencil_plane.data(), stencil_bytes_per_image);
 
     depth_copy->type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
-    depth_copy->src = depth_buf;
-    depth_copy->src_offset = depth_buf_offset;
+    depth_copy->src = depth_buf.buffer;
+    depth_copy->src_offset = depth_buf.offset;
     depth_copy->bytes_per_row = depth_bytes_per_row;
     depth_copy->bytes_per_image = 0;
     depth_copy->size = {width_sub, height_sub, 1};
@@ -389,8 +388,8 @@ ResourceInitializer::initDepthStencilWithData(
     depth_copy->options = WMTBlitOptionDepthFromDepthStencil;
 
     stencil_copy->type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
-    stencil_copy->src = stencil_buf;
-    stencil_copy->src_offset = stencil_buf_offset;
+    stencil_copy->src = stencil_buf.buffer;
+    stencil_copy->src_offset = stencil_buf.offset;
     stencil_copy->bytes_per_row = stencil_bytes_per_row;
     stencil_copy->bytes_per_image = 0;
     stencil_copy->size = {width_sub, height_sub, 1};
@@ -468,13 +467,12 @@ ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
   }
 }
 
-WMT::Buffer
-ResourceInitializer::allocateGpuHeap(size_t size, size_t &offset) {
-  auto [block, offset_] = gpu_command_heap_allocator.allocate(
+StagingSlice
+ResourceInitializer::allocateGpuHeap(size_t size) {
+  auto [block, offset] = gpu_command_heap_allocator.allocate(
       current_seq_id_, cached_coherent_seq_id, size, kResourceInitializerGpuUploadHeapAlignment
   );
-  offset = offset_;
-  return block.buffer;
+  return block.slice(offset);
 }
 
 bool
