@@ -159,15 +159,13 @@ CommandQueue::CommandQueue(WMT::Device device) :
   };
   event = device.newSharedEvent();
   if (d3d11_stats::EnvSwitch("MULLION_RESIDENCY_SET")) {
-    auto &residency = gw2::DeviceResidency::Get();
-    if (residency.Attach(device, commandQueue)) {
-      residency_ = &residency;
+    if (residency_.Attach(gw2::DeviceResidency::Get(), device, commandQueue)) {
       Logger::info("Residency: the device's residency set holds what shaders name (MULLION_RESIDENCY_SET=1)");
     } else {
       WARN("Residency: Metal made no residency set, or it is another device's; every encoder names its resources");
     }
   }
-  argument_encoding_ctx.useResidencySet(residency_);
+  argument_encoding_ctx.useResidencySet(residency_.get());
   if (argument_encoding_ctx.compressesDependencies())
     Logger::info("Dependencies: fences follow checkpoints (MULLION_DEPENDENCY_COMPRESSION=1)");
   if (argument_encoding_ctx.fencesAllRenderStages())
@@ -238,9 +236,6 @@ CommandQueue::Shutdown() {
     auto &chunk = chunks[i];
     chunk.reset();
   };
-  // what the chunks were the last to hold leaves the set, and its memory is freed, though no queue may commit again
-  if (residency_)
-    residency_->Commit();
   event_listener_thread.join();
   TRACE("Destructed command queue");
 }

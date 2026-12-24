@@ -200,8 +200,9 @@ private:
   // MULLION_PRESENT_SPLIT=1: the present pass gets a command buffer of its own (SplitForPresent)
   const bool present_split_;
   WMT::Reference<WMT::CommandQueue> commandQueue;
-  // MULLION_RESIDENCY_SET=1: the device's residency set, which commandQueue has; null without it
-  gw2::DeviceResidency *residency_ = nullptr;
+  // MULLION_RESIDENCY_SET=1: the device's residency set, which commandQueue has; null without it. before the encoding
+  // context, the initializer and the counters, which hold allocations until they go
+  gw2::QueueResidency residency_;
 
   // of the encode thread: commits a command buffer of commandQueue, after what its commands added to the residency set
   void Commit(WMT::CommandBuffer cmdbuf);

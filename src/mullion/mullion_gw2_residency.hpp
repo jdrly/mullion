@@ -199,6 +199,48 @@ private:
   std::atomic<uint64_t> listed_{0}, applied_{0};
 };
 
+// a command queue's hold of the set. a member that goes after all of the queue's members that hold allocations, so what
+// they were the last to hold leaves the set as the queue goes, though no queue may commit again
+class QueueResidency {
+public:
+  QueueResidency() = default;
+  QueueResidency(const QueueResidency &) = delete;
+  QueueResidency &operator=(const QueueResidency &) = delete;
+
+  ~QueueResidency() {
+    // the process ends, and a thread it has ended may have held a lock
+    if (residency_ && !this_thread::isInModuleDetachment())
+      residency_->Commit();
+  }
+
+  // whether the queue has the set (DeviceResidency::Attach)
+  bool
+  Attach(DeviceResidency &residency, WMT::Device device, WMT::CommandQueue queue) {
+    if (residency.Attach(device, queue))
+      residency_ = &residency;
+    return residency_;
+  }
+
+  // null without the set
+  DeviceResidency *
+  get() const {
+    return residency_;
+  }
+
+  DeviceResidency *
+  operator->() const {
+    return residency_;
+  }
+
+  explicit
+  operator bool() const {
+    return residency_;
+  }
+
+private:
+  DeviceResidency *residency_ = nullptr;
+};
+
 inline ResidencyTicket::~ResidencyTicket() {
   if (auto residency = residency_.exchange(nullptr, std::memory_order_acquire))
     residency->Leave(allocation_);

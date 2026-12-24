@@ -239,6 +239,46 @@ EntersOnceAndLeavesLast() {
   Reset();
 }
 
+// the members of a command queue that matter as it goes, in CommandQueue's order: chunks first, and after the set's
+// hold what the encoding context still has bound and the counters
+void
+TeardownLeavesNothing() {
+  gw2::DeviceResidency residency;
+  std::vector<obj_handle_t> handles;
+  {
+    struct Queue {
+      Chunk chunk;
+      gw2::QueueResidency residency;
+      std::vector<Rc<Memory>> context;
+      Rc<Memory> counters;
+    } queue, other;
+    CHECK(!queue.residency && !queue.residency.get());
+    CHECK(queue.residency.Attach(residency, kDevice, WMT::CommandQueue{1}));
+    CHECK(!other.residency.Attach(residency, kOther, WMT::CommandQueue{2}) && !other.residency);
+    for (unsigned i = 0; i < 4; i++) {
+      auto memory = Rc<Memory>(new Memory);
+      handles.push_back(memory->object);
+      queue.chunk.Use(queue.residency.get(), 1, memory.ptr(), i % 3);
+      // the first only the chunk holds
+      if (i == 3)
+        queue.counters = memory;
+      else if (i)
+        queue.context.push_back(memory);
+    }
+    queue.residency->Commit();
+    // CommandQueue::Shutdown
+    queue.chunk.Complete();
+    for (auto handle : handles)
+      CHECK(metal.Resident(handle));
+  }
+  Memory::DeleteFreed();
+  for (auto handle : handles)
+    CHECK(!metal.Resident(handle) && !metal.Lives(handle));
+  auto totals = residency.Take();
+  CHECK(!totals.resident && totals.adds == 4 && totals.removes == 4 && totals.commits == 2);
+  Reset();
+}
+
 // changes that come to nothing before a commit
 void
 ChangesCancel() {
@@ -383,6 +423,7 @@ int
 main() {
   AttachesToOneDevice();
   EntersOnceAndLeavesLast();
+  TeardownLeavesNothing();
   ChangesCancel();
   Spills();
   ManyQueues();
