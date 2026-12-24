@@ -3,6 +3,7 @@
 #include "Metal.hpp"
 #include "dxgi.h"
 #include "mullion_command.hpp"
+#include "mullion_d3d11_stats.hpp"
 #include "rc/util_rc.hpp"
 #include "thread.hpp"
 #include "winemetal.h"
@@ -121,6 +122,18 @@ public:
   // was made
   HRESULT frameStatistics(DXGI_FRAME_STATISTICS *stats, double refresh_rate);
 
+  // MULLION_STATS: from here on, when each frame encoded reaches the screen; null without
+  void
+  measurePresents() {
+    present_times_ = std::make_unique<d3d11_stats::PresentTimes>();
+  }
+
+  // of the encode thread
+  d3d11_stats::PresentTimes *
+  presentTimes() {
+    return present_times_.get();
+  }
+
 private:
   void buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable);
 
@@ -157,6 +170,7 @@ private:
   WMT::Reference<WMT::PresentStatistics> statistics_ = WMT::MakePresentStatistics();
   // the frames encoded
   uint64_t frames_ = 0;
+  std::unique_ptr<d3d11_stats::PresentTimes> present_times_;
   std::deque<WindowFrame> window_frames_;
   std::chrono::steady_clock::time_point window_last_draw_;
   mullion::mutex window_mutex_;

@@ -4,11 +4,13 @@
 #include "com/com_guid.hpp"
 #include "config/config.hpp"
 #include "d3d11_private.h"
+#include "d3d11_query.hpp"
 #include "dxgi_interfaces.h"
 #include "dxgi_object.hpp"
 #include "dxgi_output.hpp"
 #include "d3d11_context.hpp"
 #include "mullion_context.hpp"
+#include "mullion_d3d11_stats.hpp"
 #include "mullion_hud_state.hpp"
 #include "mullion_statistics.hpp"
 #include "mullion_presenter.hpp"
@@ -138,6 +140,8 @@ public:
     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_,
                                  pDevice->GetMullionDevice().queue().cmd_library,
                                  scale_factor, desc_.SampleDesc.Count, hWnd));
+    if (d3d11_stats::Enabled())
+      presenter->measurePresents();
 
     frame_latency = kSwapchainLatency;
     // without this flag, there is still a DXGIDevice level of frame latency control, and no handle to wait on: the
@@ -194,7 +198,8 @@ public:
   ~MTLD3D11SwapChain() {
     if (!fullscreen_desc_.Windowed)
       static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
-    device_context_->WaitUntilGPUIdle();
+    if (!this_thread::isInModuleDetachment())
+      device_context_->WaitUntilGPUIdle();
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
     if (present_semaphore_) {
@@ -867,6 +872,9 @@ public:
   HRESULT
   PresentFrame(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) {
     auto began = diag::profile ? diag::Now() : 0;
+    const double hitch_ms = d3d11_stats::settings().hitch_ms;
+    const auto presented =
+        d3d11_stats::Enabled() || hitch_ms > 0 ? d3d11_stats::steady::now() : d3d11_stats::steady::time_point{};
     // the render targets released 2 seconds ago go back (D3D11TexturePool)
     if (device_->texture_pool)
       device_->texture_pool->age();
@@ -905,6 +913,15 @@ public:
 
     std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
 
+    if (d3d11_stats::settings().header)
+      LogSession();
+    if (hitch_ms > 0) {
+      auto &queue = device_->GetMullionDevice().queue();
+      auto line = hitches_.Begin(presented, queue.CurrentFrameStatistics(), queue.CurrentFrameSeq(), hitch_ms);
+      if (!line.empty())
+        Logger::info(line);
+    }
+
     // the frame presented last is the last buffer, which the frame shown keeps where it is not new
     if (hr == S_OK && desc_.SwapEffect >= DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && backbuffers_.size() > 1)
       for (auto [to, from] : PresentCopies(pPresentParameters, desc_.Width, desc_.Height)) {
@@ -934,6 +951,7 @@ public:
       if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE))
         rotate_backbuffers(device_->GetMullionDevice().queue().CurrentChunk());
       device_context_->Commit();
+      hitches_.Reset();
       return hr;
     }
 
@@ -948,6 +966,9 @@ public:
         screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
       occluded_wait_ms = occludedPresentIntervalMs(screen_refresh_rate_ > 0 ? screen_refresh_rate_ : init_refresh_rate_);
     }
+
+    // no refresh of the screen paces a frame that is not shown
+    const Shown shown_for{presented, SyncInterval, window_occluded || !hWnd ? 0 : vsync_duration, ScreenRefreshRate()};
 
     auto &cmd_queue = device_->GetMullionDevice().queue();
     auto chunk = cmd_queue.CurrentChunk();
@@ -965,7 +986,7 @@ public:
     );
     if constexpr (EnableMetalFX) {
       chunk->emitcc([
-        this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
+        this, vsync_duration, shown_for, backbuffer = backbuffers_[0]->texture(), eye,
         sync_state = SyncFrame(++presentation_count_),
         upscaled = upscaled_backbuffer_->texture(),
         scaler = this->metalfx_scaler, state = presenter->synchronizeLayerProperties(),
@@ -986,11 +1007,12 @@ public:
             diag::LatencyReleased(present_semaphore_);
           ReleaseSemaphore(present_semaphore_, 1, nullptr);
         }
+        this->LogStatistics(ctx.queue(), ctx.currentFrameId(), shown_for);
         this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
       });
     } else {
       chunk->emitcc([
-        this, vsync_duration, state = presenter->synchronizeLayerProperties(),
+        this, vsync_duration, shown_for, state = presenter->synchronizeLayerProperties(),
         sync_state = SyncFrame(++presentation_count_),
         backbuffer = backbuffers_[0]->texture(), eye,
         occluded = window_occluded
@@ -1003,6 +1025,7 @@ public:
             diag::LatencyReleased(present_semaphore_);
           ReleaseSemaphore(present_semaphore_, 1, nullptr);
         }
+        this->LogStatistics(ctx.queue(), ctx.currentFrameId(), shown_for);
         this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
       });
     }
@@ -1012,12 +1035,18 @@ public:
       rotate_backbuffers(chunk);
     }
     device_context_->Commit();
+    if (hitch_ms > 0)
+      hitches_.Submitted(d3d11_stats::steady::now(), cmd_queue.CurrentFrameStatistics());
 
     lock.unlock(); // since PresentBoundary() will and should only stall current thread
 
     cmd_queue.PresentBoundary();
-    if (window_occluded)
+    if (hitch_ms > 0)
+      hitches_.End(d3d11_stats::steady::now());
+    if (window_occluded) {
       waitWindowVisible(hWnd, native_view_, occluded_wait_ms);
+      hitches_.Reset();
+    }
     if (diag::profile) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
       diag::LatencyPresented(present_semaphore_);
@@ -1025,6 +1054,64 @@ public:
 
     return hr;
   };
+
+  // how a frame is presented, for its statistics
+  struct Shown {
+    d3d11_stats::steady::time_point presented;
+    UINT interval;
+    double seconds;
+    double refresh_rate;
+  };
+
+  // 0 where unknown
+  double
+  ScreenRefreshRate() const {
+    double rate = screen_refresh_rate_ > 0 ? screen_refresh_rate_ : init_refresh_rate_;
+    return rate < 1000 ? rate : 0;
+  }
+
+  // on the encode thread, as the frame's Present is encoded: the frame before is complete
+  void
+  LogStatistics(CommandQueue &queue, uint64_t frame_id, const Shown &shown) {
+    if (!d3d11_stats::Enabled())
+      return;
+    d3d11_stats::compile.FrameEnded();
+    auto times = presenter->presentTimes();
+    if (times)
+      times->Pace(shown.refresh_rate, shown.seconds);
+    if (!frame_id)
+      return;
+    frames_.Add(shown.presented, queue.statistics.at(frame_id - 1));
+    if (!frames_.Due())
+      return;
+    Logger::info(frames_.Stats(shown.interval));
+    Logger::info(frames_.Encode());
+    frames_.Restart();
+    for (auto &line : {times ? times->Line() : std::string(), d3d11_stats::gpu.Line(&queue), d3d11_stats::compile.Line()})
+      if (!line.empty())
+        Logger::info(line);
+  }
+
+  // once in the process, at its first Present
+  void
+  LogSession() {
+    static std::atomic_flag logged;
+    if (logged.test_and_set())
+      return;
+    Logger::info(d3d11_stats::SessionLine({
+        .version = GetVersionDescriptionText(device_->GetDirectXVersion(), device_->GetFeatureLevel()),
+        .settings = d3d11_stats::settings(),
+        .skip_flush = env::getEnvVar("MULLION_GETDATA_SKIP_FLUSH"),
+        .layer_alpha = env::getEnvVar("MULLION_LAYER_ALPHA"),
+        .pin_module = env::getEnvVar("MULLION_PIN_MODULE"),
+        .remote_layer = env::getEnvVar("MULLION_REMOTE_LAYER"),
+        .release_pool = env::getEnvVar("MULLION_RELEASE_POOL"),
+        .timestamps_sampled = TimestampQueriesSampled(),
+        .sample_nan_to_zero = Config::getInstance().getOption<bool>("d3d11.sampleNaNToZero", true),
+        .cpus = mullion::thread::hardware_concurrency(),
+        .refresh_rate = ScreenRefreshRate(),
+    }));
+  }
 
   void UpdateStatistics(const FrameStatisticsContainer& statistics, uint64_t frame_id) {
     hud.begin();
@@ -1258,6 +1345,10 @@ private:
   // change comes with ResizeBuffers); below 0 until then
   double screen_refresh_rate_ = -1;
   double paced_[2]{};
+  // of the thread that presents, under the device's lock but for the wait after a Present
+  d3d11_stats::HitchTimer hitches_;
+  // of the encode thread
+  d3d11_stats::FrameWindow frames_;
   int preferred_max_frame_rate = 0;
   HUDState hud;
   Rc<Presenter> presenter;

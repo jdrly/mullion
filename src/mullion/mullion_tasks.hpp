@@ -3,11 +3,35 @@
 #include "thread.hpp"
 #include "util_win32_compat.h"
 #include <atomic>
+#include <mutex>
 #include <queue>
 #include <unordered_map>
+#include "mullion_d3d11_stats.hpp"
 #include "mullion_qos.hpp"
 
 namespace mullion {
+
+// MULLION_PIN_MODULE=1 keeps the DLL this is in, and those it imports, loaded until the process ends, from before its
+// first thread: a program may unload it once its devices are gone (FreeLibrary), while a thread still runs its code
+inline void
+PinModule() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    if (!d3d11_stats::EnvSwitch("MULLION_PIN_MODULE"))
+      return;
+#ifdef _WIN32
+    static char here;
+    HMODULE module;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&here),
+            &module
+        ))
+      Logger::info("MULLION_PIN_MODULE: the module stays loaded until the process ends");
+    else
+      WARN("MULLION_PIN_MODULE: the module cannot be kept loaded: ", GetLastError());
+#endif
+  });
+}
 
 template <typename Task> struct task_trait {
   Task run_task(Task task);
@@ -47,6 +71,7 @@ private:
 };
 
 template <typename Task> task_scheduler<Task>::task_scheduler() {
+  PinModule();
   max_threads = mullion::thread::hardware_concurrency() * 2;
   workers_.reserve(max_threads);
   threads = 2;
@@ -57,6 +82,14 @@ template <typename Task> task_scheduler<Task>::task_scheduler() {
 }
 
 template <typename Task> task_scheduler<Task>::~task_scheduler() {
+  // the workers have ended with the process (CommandQueue::Shutdown), one perhaps with a lock held
+  if (this_thread::isInModuleDetachment()) {
+    for (auto &worker : workers_) {
+      if (worker.joinable())
+        worker.detach();
+    }
+    return;
+  }
   {
     std::lock_guard<mullion::mutex> lock(worker_mutex_);
     destroyed.store(true);
@@ -91,6 +124,9 @@ task_scheduler<Task>::worker_func() {
           return task_queue_.size() || task_continuation_queue_.size() || destroyed.load();
         });
       }
+      // nothing waits for the tasks still queued when the scheduler goes
+      if (destroyed.load())
+        break;
 
       if (!task_continuation_queue_.empty()) {
         task = task_continuation_queue_.front();
@@ -104,7 +140,17 @@ task_scheduler<Task>::worker_func() {
     }
     running.fetch_add(1, std::memory_order_relaxed);
     while (true) {
+      const bool counted = d3d11_stats::Enabled();
+      d3d11_stats::steady::time_point began;
+      if (counted) {
+        d3d11_stats::ThisTask() = {};
+        began = d3d11_stats::steady::now();
+      }
       Task continuation = task_trait.run_task(task);
+      if (counted)
+        d3d11_stats::compile.Ran(
+            d3d11_stats::ThisTask(), continuation == task, d3d11_stats::steady::now() - began
+        );
       if (continuation == task) {
         {
           std::unique_lock<mullion::mutex> lock(deps_mutex_);

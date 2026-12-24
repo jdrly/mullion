@@ -1,5 +1,6 @@
 #pragma once
 #include "log/log.hpp"
+#include "mullion_d3d11_stats.hpp"
 #include "util_env.hpp"
 #include "winemetal.h"
 #include <atomic>
@@ -76,13 +77,17 @@ Waited(std::chrono::steady_clock::duration took) {
 template <typename Done, typename Wait>
 inline void
 Time(Done &&done, Wait &&wait) {
-  if (!Enabled() || done()) {
+  if (!(Enabled() || d3d11_stats::Enabled()) || done()) {
     wait();
     return;
   }
   auto start = std::chrono::steady_clock::now();
   wait();
-  Waited(std::chrono::steady_clock::now() - start);
+  auto took = std::chrono::steady_clock::now() - start;
+  if (Enabled())
+    Waited(took);
+  if (d3d11_stats::Enabled())
+    d3d11_stats::compile.Waited(took);
 }
 
 } // namespace mullion::pipeline_waits

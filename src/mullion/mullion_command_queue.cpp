@@ -18,6 +18,7 @@
  */
 
 #include "mullion_command_queue.hpp"
+#include "mullion_d3d11_stats.hpp"
 #include "util_cpu_fence.hpp"
 #include "mullion_heartbeat.hpp"
 #include "Metal.hpp"
@@ -163,6 +164,8 @@ CommandQueue::~CommandQueue() {
 
 void
 CommandQueue::Drain() {
+  if (this_thread::isInModuleDetachment())
+    return;
   drain_last_seq_ = CurrentSeqId() - 1;
   draining_.store(true, std::memory_order_release);
   ready_for_encode.fetch_add(1, std::memory_order_release);
@@ -178,6 +181,27 @@ void
 CommandQueue::Shutdown() {
   if (stopped.load())
     return;
+  // the process ends (DLL_PROCESS_DETACH), and Windows has ended every other thread, wherever it was: what one was to
+  // signal never comes, and a lock it held stays held
+  if (this_thread::isInModuleDetachment()) {
+    stopped.store(true);
+    for (auto thread : {&encodeThread, &finishThread, &event_listener_thread})
+      if (thread->joinable())
+        thread->detach();
+    // what the chunks hold is left to the process, not to their destructors: those run after the allocators and pools
+    // that it lives in and returns to are gone
+    struct Abandoned {
+      CommandList<ArgumentEncodingContext> commands;
+      QueryReadbacks readback;
+      std::function<void()> completed;
+    };
+    for (auto &chunk : chunks) {
+      new Abandoned{std::move(chunk.list_enc), std::move(chunk.readback), std::move(chunk.completed)};
+      chunk.list_enc.reset();
+      chunk.completed = {};
+    }
+    return;
+  }
   // what was committed runs to its end, with its completions
   for (uint64_t ongoing; (ongoing = chunk_ongoing.load(std::memory_order_acquire));)
     chunk_ongoing.wait(ongoing, std::memory_order_acquire);
@@ -192,6 +216,8 @@ CommandQueue::Shutdown() {
   if (encodeThread.joinable())
     encodeThread.join();
   finishThread.join();
+  if (d3d11_stats::Enabled())
+    d3d11_stats::gpu.Forget(this);
   for (unsigned i = 0; i < kCommandChunkCount; i++) {
     auto &chunk = chunks[i];
     chunk.reset();
@@ -359,6 +385,11 @@ CommandQueue::WaitForFinishThread() {
       WARN("Omitted indirect mesh draw (GS) because of too many object threadgroups (", omitted,
            "); later indirect draws reserve parts for this many");
     }
+    if (d3d11_stats::Enabled())
+      d3d11_stats::gpu.Completed(
+          this, chunk.signal_frame_latency_fence_ != ~0ull, chunk.attached_cmdbuf.gpuStartTime(),
+          chunk.attached_cmdbuf.gpuEndTime()
+      );
     if (chunk.completed)
       chunk.completed();
     if (chunk.signal_frame_latency_fence_ != ~0ull)

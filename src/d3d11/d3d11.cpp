@@ -27,6 +27,7 @@
 #include "log/log.hpp"
 #include "util_string.hpp"
 #include "mullion_capture.hpp"
+#include "mullion_tasks.hpp"
 #include <exception>
 
 namespace mullion {
@@ -157,6 +158,8 @@ D3D11CoreCreateDevice(IDXGIFactory *pFactory, IDXGIAdapter *pAdapter,
   try {
     Logger::info(str::format("Using feature level ", devFeatureLevel));
 
+    // the device's command queue starts threads
+    PinModule();
     auto device = CreateD3D11Device(
         CreateMullionDevice({.device = dxgi_adapter->GetMTLDevice()}),
         dxgi_adapter.ptr(), devFeatureLevel, Flags);
@@ -336,6 +339,7 @@ extern "C" HRESULT __stdcall D3D11On12CreateDevice(
   try {
     Logger::info(str::format("D3D11On12: using feature level ", devFeatureLevel));
     Com<ID3D11Device> device;
+    PinModule();
     if (HRESULT hr = CreateD3D11On12Device(source.ptr(), d3d12.ptr(), queue.ptr(), devFeatureLevel, Flags, &device);
         FAILED(hr))
       return hr;
