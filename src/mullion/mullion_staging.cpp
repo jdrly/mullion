@@ -4,13 +4,14 @@
 namespace mullion {
 
 StagingResource::StagingResource(
-  WMT::Device device, uint64_t length, uint32_t bytes_per_row, uint32_t bytes_per_image
+  WMT::Device device, uint64_t length, uint32_t bytes_per_row, uint32_t bytes_per_image,
+  std::shared_ptr<DeviceResidency> residency
 ) :
     bytesPerRow(bytes_per_row),
     bytesPerImage(bytes_per_image),
     length(length),
     device_(device) {
-  buffer_ = new Buffer(length, device);
+  buffer_ = new Buffer(length, device, std::move(residency));
   immediate_name_ = allocate(0);
   buffer_->rename(allocation(0));
 }

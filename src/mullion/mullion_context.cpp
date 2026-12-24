@@ -24,7 +24,6 @@
 #include "mullion_query.hpp"
 #include "mullion_tessellation_templates.hpp"
 #include "mullion_presenter.hpp"
-#include "wsi_platform.hpp"
 #include <bit>
 #include <cstdint>
 #include <cfloat>
@@ -32,8 +31,12 @@
 
 namespace mullion {
 
-ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Device device, InternalCommandLibrary &lib) :
+ArgumentEncodingContext::ArgumentEncodingContext(
+    CommandQueue &queue, WMT::Device device, const std::shared_ptr<DeviceResidency> &residency,
+    InternalCommandLibrary &lib
+) :
     device_(device),
+    residency_(residency),
     queue_(queue),
     lib(lib),
     emulated_cmd(device, lib, *this),
@@ -62,35 +65,23 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   dummy_sampler_info_.lod_average = false;
   dummy_sampler_info_.reduction_mode = WMTSamplerReductionModeWeightedAverage;
   dummy_sampler_ = device.newSamplerState(dummy_sampler_info_);
-  dummy_cbuffer_host_ = wsi::aligned_malloc(65536, MULLION_PAGE_SIZE);
-  dummy_cbuffer_info_.length = 65536;
-  dummy_cbuffer_info_.memory.set(dummy_cbuffer_host_);
-  dummy_cbuffer_info_.options = WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceStorageModeShared |
-                                WMTResourceHazardTrackingModeUntracked;
-  dummy_cbuffer_ = device.newBuffer(dummy_cbuffer_info_);
-  std::memset(dummy_cbuffer_info_.memory.get(), 0, 65536);
-  so_statistics_ = new Buffer(sizeof(uint64_t) * 2 * kStreamOutputSlots, device);
+  dummy_cbuffer_ = Buffer(65536, device, residency_)
+                       .allocate({BufferAllocationFlag::CpuWriteCombined, BufferAllocationFlag::CpuPlaced});
+  std::memset(dummy_cbuffer_->mappedMemory(0), 0, 65536);
+  so_statistics_ = new Buffer(sizeof(uint64_t) * 2 * kStreamOutputSlots, device, residency_);
   so_statistics_->rename(so_statistics_->allocate({}));
   // the scratch area is made at the first indirect draw with stream output, this size until a draw needs more
   so_scratch_budget_ = kStagingBlockSize;
-  so_scratch_overflow_host_ = (uint64_t *)wsi::aligned_malloc(MULLION_PAGE_SIZE, MULLION_PAGE_SIZE);
+  so_scratch_overflow_ = Buffer(MULLION_PAGE_SIZE, device, residency_).allocate(BufferAllocationFlag::CpuPlaced);
+  so_scratch_overflow_host_ = static_cast<uint64_t *>(so_scratch_overflow_->mappedMemory(0));
   *so_scratch_overflow_host_ = 0;
-  WMTBufferInfo overflow_info{};
-  overflow_info.length = MULLION_PAGE_SIZE;
-  overflow_info.memory.set(so_scratch_overflow_host_);
-  overflow_info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
-  so_scratch_overflow_ = device.newBuffer(overflow_info);
-  so_scratch_overflow_va_ = overflow_info.gpu_address;
   cpu_buffer_chunks_.emplace_back();
   for (unsigned i = 0; i < kParityLane; i++) {
     fence_pool_[i] = device.newFence();
   }
 };
 
-ArgumentEncodingContext::~ArgumentEncodingContext() {
-  wsi::aligned_free(dummy_cbuffer_host_);
-  wsi::aligned_free(so_scratch_overflow_host_);
-};
+ArgumentEncodingContext::~ArgumentEncodingContext() = default;
 
 template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Ordinary>(uint32_t slot_mask, uint64_t argument_buffer_offset);
 template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Tessellation>(uint32_t slot_mask, uint64_t argument_buffer_offset);
@@ -125,8 +116,6 @@ ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset
     entries[index].buffer_handle = buffer_alloc->gpuAddress() + buffer_offset + state.offset;
     entries[index].stride = state.stride;
     entries[index++].length = valid_length;
-    // FIXME: did we intended to use the whole buffer?
-    makeResident<PipelineStage::Vertex, kind>(buffer.ptr());
   };
   {
     auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
@@ -153,24 +142,20 @@ void
 ArgumentEncodingContext::encodeTessellationTemplates() {
   if (!tessellation_templates_) {
     auto &words = TessellationTemplates();
-    WMTBufferInfo info{words.size() * sizeof(uint32_t), WMTResourceStorageModeShared};
-    if (!(tessellation_templates_ = device_.newBuffer(info)))
+    auto templates = Buffer(words.size() * sizeof(uint32_t), device_, residency_).allocate({});
+    if (!templates->buffer())
       return;
-    memcpy(info.memory.get(), words.data(), info.length);
+    templates->updateContents(0, words.data(), words.size() * sizeof(uint32_t));
+    tessellation_templates_ = std::move(templates);
   }
   auto encoder = currentEncoder();
   if (tessellation_templates_encoder_ == encoder->id)
     return;
   tessellation_templates_encoder_ = encoder->id;
-  auto &use = encodeRenderCommand<wmtcmd_render_useresource>();
-  use.type = WMTRenderCommandUseResource;
-  use.resource = tessellation_templates_;
-  use.usage = WMTResourceUsageRead;
-  use.stages = WMTRenderStages(WMTRenderStageObject | WMTRenderStageMesh);
   for (auto type : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer}) {
     auto &cmd = encodeRenderCommand<wmtcmd_render_setbuffer>();
     cmd.type = type;
-    cmd.buffer = tessellation_templates_;
+    cmd.buffer = tessellation_templates_->buffer();
     cmd.offset = 0;
     cmd.index = SM50_BINDING_INDEX_TESSELLATION_TEMPLATES;
   }
@@ -194,7 +179,7 @@ ArgumentEncodingContext::encodeStreamOutputTargets(
   auto encoder = currentRenderEncoder();
   // an indirect draw's scratch is in the context's area, which the encoder's first such draw grows by what an earlier
   // one lacked. the encoder writes it all, so encoders using it run one after another
-  if (!warps && !encoder->so_scratch) {
+  if (!warps && !encoder->so_scratch_va) {
     if (uint64_t lacked = *so_scratch_overflow_host_) {
       *so_scratch_overflow_host_ = 0;
       if (lacked > so_scratch_budget_) {
@@ -206,14 +191,11 @@ ArgumentEncodingContext::encodeStreamOutputTargets(
       }
     }
     if (!so_scratch_) {
-      so_scratch_ = new Buffer(so_scratch_budget_, device_);
+      so_scratch_ = new Buffer(so_scratch_budget_, device_, residency_);
       so_scratch_->rename(so_scratch_->allocate(BufferAllocationFlag::GpuPrivate));
     }
     auto [area, area_offset] = access<PipelineStage::Vertex>(so_scratch_, 0, so_scratch_->length(), ResourceAccess::ReadWrite);
     access<PipelineStage::Geometry>(so_scratch_, 0, so_scratch_->length(), ResourceAccess::ReadWrite);
-    makeResident<PipelineStage::Vertex, PipelineKind::Geometry>(so_scratch_.ptr(), true, true);
-    makeResident<PipelineStage::Geometry, PipelineKind::Geometry>(so_scratch_.ptr(), true, true);
-    encoder->so_scratch = area->buffer();
     encoder->so_scratch_va = area->gpuAddress() + area_offset;
     encoder->so_scratch_size = so_scratch_->length();
   }
@@ -229,18 +211,12 @@ ArgumentEncodingContext::encodeStreamOutputTargets(
     targets->size[slot] = target->length();
     auto [counter, counter_offset] = access<PipelineStage::Geometry>(filled, target);
     targets->filled[slot] = counter->gpuAddress() + counter_offset;
-    makeResident<PipelineStage::Vertex, PipelineKind::Geometry>(target.ptr(), true, true);
-    makeResident<PipelineStage::Geometry, PipelineKind::Geometry>(target.ptr(), true, true);
-    makeResident<PipelineStage::Vertex, PipelineKind::Geometry>(filled.ptr());
-    makeResident<PipelineStage::Geometry, PipelineKind::Geometry>(filled.ptr());
   }
   auto [statistics, statistics_offset] =
       access<PipelineStage::Vertex>(so_statistics_, 0, so_statistics_->length(), ResourceAccess::Write);
   access<PipelineStage::Geometry>(so_statistics_, 0, so_statistics_->length(), ResourceAccess::Write);
   for (unsigned stream = 0; stream < kStreamOutputSlots; stream++)
     targets->statistics[stream] = statistics->gpuAddress() + statistics_offset + sizeof(uint64_t) * 2 * stream;
-  makeResident<PipelineStage::Vertex, PipelineKind::Geometry>(so_statistics_.ptr(), true, true);
-  makeResident<PipelineStage::Geometry, PipelineKind::Geometry>(so_statistics_.ptr(), true, true);
   encoder->so_targets = buffer;
   return {offset, address};
 }
@@ -304,9 +280,8 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
       // the shader reads rows below the size beside the pointer, and 0 past it (D3D11.3 7.5): a slot without a
       // buffer has none, and a buffer has those of its bound constants that lie in it (5.3.4.3)
       if (!cbuf.buffer.ptr()) {
-        encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
+        encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_->gpuAddress();
         encoded_buffer[arg.StructurePtrOffset + 1] = 0;
-        makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
         continue;
       }
       auto argbuf = cbuf.buffer;
@@ -314,7 +289,6 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
       auto [argbuf_alloc, argbuf_offset] = access<stage>(argbuf, cbuf.offset, valid_length, ResourceAccess::Read);
       encoded_buffer[arg.StructurePtrOffset] = argbuf_alloc->gpuAddress() + argbuf_offset + cbuf.offset;
       encoded_buffer[arg.StructurePtrOffset + 1] = std::min<uint64_t>(cbuf.length, valid_length);
-      makeResident<stage, kind>(argbuf.ptr());
       break;
     }
     default:
@@ -409,9 +383,9 @@ ArgumentEncodingContext::encodeShaderResources(
         WMTTextureType((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_TEXTURE_TYPE_SHIFT) & 0xf),
         SM50_SAMPLE_TYPE((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_SAMPLE_TYPE_SHIFT) & 0x3), write
     );
-    makeResident<stage, kind>(stand_in.texture, GetResidencyMask<kind>(stage, true, write));
-    if (stand_in.backing)
-      makeResident<stage, kind>(stand_in.backing, GetResidencyMask<kind>(stage, true, write));
+    // the library keeps it for the device's life
+    if (stand_in.fresh)
+      residency_->Add(stand_in.backing ? WMT::Allocation(stand_in.backing) : WMT::Allocation(stand_in.texture));
     encoded_buffer[arg.StructurePtrOffset] = stand_in.id;
     encoded_buffer[arg.StructurePtrOffset + 1] = SM50_TEXTURE_METADATA_UNBOUND;
   };
@@ -446,12 +420,10 @@ ArgumentEncodingContext::encodeShaderResources(
           auto [srv_alloc, offset] = access<stage>(srv.buffer, srv.slice.byteOffset, srv.slice.byteLength, ResourceAccess::Read);
           encoded_buffer[arg.StructurePtrOffset] = srv_alloc->gpuAddress() + offset + srv.slice.byteOffset;
           encoded_buffer[arg.StructurePtrOffset + 1] = srv.slice.byteLength;
-          makeResident<stage, kind>(srv.buffer.ptr());
         } else {
           // a load from a slot without a buffer reads the zeros of a slot without a constant buffer, and drops them
-          encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
+          encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_->gpuAddress();
           encoded_buffer[arg.StructurePtrOffset + 1] = 0;
-          makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
         }
       } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
         if (srv.buffer.ptr()) {
@@ -459,7 +431,6 @@ ArgumentEncodingContext::encodeShaderResources(
           auto [view, first] = accessView<stage>(srv.buffer, srv.viewId, ResourceAccess::Read, srv.slice.firstElement);
           encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
           encoded_buffer[arg.StructurePtrOffset + 1] = ((uint64_t)srv.slice.elementCount << 32) | first;
-          makeResident<stage, kind>(view);
         } else if (srv.texture.ptr()) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
           auto viewIdChecked = srv.texture->checkViewUseArray(srv.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
@@ -480,7 +451,6 @@ ArgumentEncodingContext::encodeShaderResources(
                   (srv.texture->sampleCount() == 1 ? SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE : 0) |
                   (srv.texture->centered ? SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED : 0) |
                   (srv.texture->paired ? SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED : 0);
-            makeResident<stage, kind>(srv.texture.ptr(), viewIdChecked);
           }
         } else {
           unbound(arg, false);
@@ -493,9 +463,6 @@ ArgumentEncodingContext::encodeShaderResources(
     }
     case SM50BindingType::UAV: {
       auto &uav = UAVBindingSet[arg.SM50BindingSlot];
-      bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
-      // a counter-only UAV still has a read-only buffer pointer in the argument table.
-      read |= !write;
       int access_flags =  ((arg.Flags >> 10) & 3) | ResourceAccess::UAV;
       if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER)
         access_flags |= ResourceAccess::ReadWrite;
@@ -505,12 +472,10 @@ ArgumentEncodingContext::encodeShaderResources(
           auto [uav_alloc, offset] = access<stage>(uav.buffer, uav.slice.byteOffset, uav.slice.byteLength, access_flags);
           encoded_buffer[arg.StructurePtrOffset] = uav_alloc->gpuAddress() + offset + uav.slice.byteOffset;
           encoded_buffer[arg.StructurePtrOffset + 1] = uav.slice.byteLength;
-          makeResident<stage, kind>(uav.buffer.ptr(), read, write);
         } else {
           // its size of 0 drops every store and atomic, so the zeros stay
-          encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
+          encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_->gpuAddress();
           encoded_buffer[arg.StructurePtrOffset + 1] = 0;
-          makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
         }
       } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
         if (uav.buffer.ptr()) {
@@ -518,14 +483,12 @@ ArgumentEncodingContext::encodeShaderResources(
           auto [view, first] = accessView<stage>(uav.buffer, uav.viewId, access_flags, uav.slice.firstElement);
           encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
           encoded_buffer[arg.StructurePtrOffset + 1] = ((uint64_t)uav.slice.elementCount << 32) | first;
-          makeResident<stage, kind>(view, read, write);
         } else if (uav.texture.ptr()) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
           auto viewIdChecked = uav.texture->checkViewUseArray(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
           encoded_buffer[arg.StructurePtrOffset] = access<stage>(uav.texture, viewIdChecked, access_flags).gpuResourceID;
           encoded_buffer[arg.StructurePtrOffset + 1] =
               uav.w_range ? uav.w_range : TextureMetadata(uav.texture->arrayLength(viewIdChecked), 0);
-          makeResident<stage, kind>(uav.texture.ptr(), viewIdChecked, read, write);
         } else {
           unbound(arg, true);
         }
@@ -534,7 +497,6 @@ ArgumentEncodingContext::encodeShaderResources(
         if (uav.counter) {
           auto [counter_alloc, offset] = access<stage>(uav.counter);
           encoded_buffer[arg.StructurePtrOffset + 2] = counter_alloc->gpuAddress() + offset;
-          makeResident<stage, kind>(uav.counter.ptr());
         } else {
           /*
            * potentially cause gpu pagefault, even providing a dummy buffer doesn't improve since the returned
@@ -1022,7 +984,7 @@ void ArgumentEncodingContext::countPipelineStatistics(PipelineStatisticsDraw dra
   if (pipeline_queries_.empty())
     return;
   if (!statistics_page_ || statistics_offset_ + sizeof(PipelineStatisticsResult) > statistics_page_->length()) {
-    statistics_page_ = new Buffer(MULLION_PAGE_SIZE, device_);
+    statistics_page_ = new Buffer(MULLION_PAGE_SIZE, device_, residency_);
     Flags<BufferAllocationFlag> flags;
 #ifdef __i386__
     flags.set(BufferAllocationFlag::CpuPlaced);
@@ -1037,7 +999,6 @@ void ArgumentEncodingContext::countPipelineStatistics(PipelineStatisticsDraw dra
     query->statistics.emplace_back(statistics_page_, statistics_offset_);
   if (draw.first && draw.index_stride && ibuf_) {
     auto [indices, offset] = access<PipelineStage::Vertex>(ibuf_, 0, ibuf_->length(), ResourceAccess::Read);
-    makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(ibuf_.ptr());
     draw.start -= offset / draw.index_stride;
     draw.indices = indices->gpuAddress() + offset;
     draw.index_bytes = ibuf_->length();
@@ -1236,7 +1197,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           // Metal does not sample an empty blit encoder
           wmtcmd_blit_fillbuffer fill{};
           fill.type = WMTBlitCommandFillBuffer;
-          fill.buffer = dummy_cbuffer_;
+          fill.buffer = dummy_cbuffer_->buffer();
           fill.length = sizeof(uint32_t);
           encoder.encodeCommands(reinterpret_cast<const wmtcmd_blit_nop *>(&fill));
           return encoder;
@@ -1368,9 +1329,6 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           auto &task = data->draw_auto_marshal_tasks[i];
           tasks_data[i] = {task.filled_va, task.draw_arguments_va, task.warps_va, task.offset, task.stride,
                            task.vertex_count_per_warp, i + 1 == task_count};
-          encoder.useResource(task.filled_buffer, WMTResourceUsageRead, WMTRenderStageVertex);
-          encoder.useResource(task.draw_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
-          encoder.useResource(task.warps_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
         }
         emulated_cmd.MarshalDrawAutoArguments(encoder, task_data_buffer, task_data_buffer_offset);
         // the other marshals read these draw arguments
@@ -1404,12 +1362,6 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
             queue_.AllocateAddressedArgumentBuffer(seq_id_, sizeof(uint64_t));
         *static_cast<uint64_t *>(omitted) = 0;
         readbacks.omitted.push_back(static_cast<const uint64_t *>(omitted));
-        encoder.useResource(omitted_buffer, WMTResourceUsageRead | WMTResourceUsageWrite, WMTRenderStageVertex);
-        // indirect draws with stream output share the encoder's scratch area (encodeStreamOutputTargets)
-        if (data->so_scratch) {
-          encoder.useResource(data->so_scratch, WMTResourceUsageRead | WMTResourceUsageWrite, WMTRenderStageVertex);
-          encoder.useResource(so_scratch_overflow_, WMTResourceUsageRead | WMTResourceUsageWrite, WMTRenderStageVertex);
-        }
         for (unsigned i = 0; i<task_count; i++) {
           auto & task = data->gs_arg_marshal_tasks[i];
           tasks_data[i].draw_args = task.draw_arguments_va;
@@ -1418,10 +1370,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           tasks_data[i].vertex_count_per_warp = task.vertex_count_per_warp;
           tasks_data[i].end_of_command = 0;
           tasks_data[i].so_targets = task.so_targets_va;
+          // indirect draws with stream output share the encoder's scratch area (encodeStreamOutputTargets)
           tasks_data[i].so_scratch_area = data->so_scratch_va;
           tasks_data[i].so_scratch = data->so_scratch_va;
           tasks_data[i].so_scratch_size = data->so_scratch_size;
-          tasks_data[i].so_overflow = so_scratch_overflow_va_;
+          tasks_data[i].so_overflow = so_scratch_overflow_->gpuAddress();
           tasks_data[i].so_invocations = task.so_invocations;
           tasks_data[i].omitted = omitted_address;
           tasks_data[i].origins = task.origins_va;
@@ -1429,10 +1382,6 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           tasks_data[i].control_points = task.control_points;
           tasks_data[i].patch_per_group = task.patch_per_group;
           tasks_data[i].so_workloads = task.so_workloads;
-          encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
-          encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
-          if (task.so_targets_va)
-            encoder.useResource(task.so_targets_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
         }
         tasks_data[task_count - 1].end_of_command = 1;
         emulated_cmd.MarshalGSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
@@ -1460,8 +1409,6 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           tasks_data[i].patch_per_group = task.patch_per_group;
           tasks_data[i].parts = task.parts;
           tasks_data[i].end_of_command = 0;
-          encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
-          encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
         }
         tasks_data[task_count - 1].end_of_command = 1;
         emulated_cmd.MarshalTSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
@@ -1689,7 +1636,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     auto encoder = cmdbuf.blitCommandEncoder();
     wmtcmd_blit_fillbuffer fill{};
     fill.type = WMTBlitCommandFillBuffer;
-    fill.buffer = dummy_cbuffer_;
+    fill.buffer = dummy_cbuffer_->buffer();
     fill.length = sizeof(uint32_t);
     encoder.encodeCommands(reinterpret_cast<const wmtcmd_blit_nop *>(&fill));
     encoder.endEncoding();
@@ -2365,7 +2312,7 @@ ArgumentEncodingContext::countComputePipelineStatistics(
   if (pipeline_queries_.empty())
     return;
   if (!statistics_page_ || statistics_offset_ + sizeof(PipelineStatisticsDispatch) > statistics_page_->length()) {
-    statistics_page_ = new Buffer(MULLION_PAGE_SIZE, device_);
+    statistics_page_ = new Buffer(MULLION_PAGE_SIZE, device_, residency_);
     Flags<BufferAllocationFlag> flags;
 #ifdef __i386__
     flags.set(BufferAllocationFlag::CpuPlaced);

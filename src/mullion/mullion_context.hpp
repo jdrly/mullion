@@ -136,10 +136,8 @@ struct EncoderData {
 };
 
 struct GSDispatchArgumentsMarshal {
-  WMT::Reference<WMT::Buffer> draw_arguments;
   uint64_t draw_arguments_va;
   uint64_t max_object_threadgroups;
-  WMT::Buffer dispatch_arguments_buffer;
   uint64_t dispatch_arguments_va;
   uint32_t vertex_count_per_warp;
   // the Metal draws the draw is encoded as, and where each one's first object threadgroup and instance go, in the
@@ -148,7 +146,6 @@ struct GSDispatchArgumentsMarshal {
   uint64_t origins_va;
   // an indirect draw's stream output: its targets, whose scratch the marshal gives it, and its invocations per object
   // threadgroup (see MullionGSDispatchMarshal)
-  WMT::Buffer so_targets_buffer;
   uint64_t so_targets_va;
   uint32_t so_invocations;
   // a tessellated draw's instead (control_points not 0): its patches' control points and patch groups, its grid's
@@ -158,11 +155,8 @@ struct GSDispatchArgumentsMarshal {
 
 // see MullionDrawAutoMarshal
 struct DrawAutoArgumentsMarshal {
-  WMT::Buffer filled_buffer;
   uint64_t filled_va;
-  WMT::Buffer draw_arguments_buffer;
   uint64_t draw_arguments_va;
-  WMT::Buffer warps_buffer;
   uint64_t warps_va;
   uint32_t offset;
   uint32_t stride;
@@ -170,10 +164,8 @@ struct DrawAutoArgumentsMarshal {
 };
 
 struct TSDispatchArgumentsMarshal {
-  WMT::Reference<WMT::Buffer> draw_arguments;
   uint64_t draw_arguments_va;
   uint64_t max_object_threadgroups;
-  WMT::Buffer dispatch_arguments_buffer;
   uint64_t dispatch_arguments_va;
   uint32_t control_point_count;
   uint32_t patch_per_group;
@@ -258,8 +250,7 @@ struct RenderEncoderData : EncoderData {
   // and the geometry shader invocations each of them runs (MeshInvocations)
   uint32_t geometry_mesh_invocations = 1;
   WMT::Buffer so_targets = {};
-  // the scratch area the encoder's indirect draws with stream output share: its buffer, GPU address and size
-  WMT::Buffer so_scratch = {};
+  // the scratch area the encoder's indirect draws with stream output share: its GPU address and size
   uint64_t so_scratch_va = 0;
   uint64_t so_scratch_size = 0;
 };
@@ -337,39 +328,6 @@ struct TemporalUpscaleData : EncoderData {
   WMTFXTemporalScalerProps props;
 };
 
-template <PipelineKind kind>
-constexpr MULLION_RESOURCE_RESIDENCY
-GetResidencyMask(PipelineStage type, bool read, bool write) {
-  switch (type) {
-  case PipelineStage::Vertex:
-    if constexpr (kind == PipelineKind::Tessellation)
-      return (read ? MULLION_RESOURCE_RESIDENCY_OBJECT_READ : MULLION_RESOURCE_RESIDENCY_NULL) |
-             (write ? MULLION_RESOURCE_RESIDENCY_OBJECT_WRITE : MULLION_RESOURCE_RESIDENCY_NULL);
-    else if constexpr (kind == PipelineKind::Geometry)
-      return (read ? MULLION_RESOURCE_RESIDENCY_OBJECT_GS_READ : MULLION_RESOURCE_RESIDENCY_NULL) |
-             (write ? MULLION_RESOURCE_RESIDENCY_OBJECT_GS_WRITE : MULLION_RESOURCE_RESIDENCY_NULL);
-    else
-      return (read ? MULLION_RESOURCE_RESIDENCY_VERTEX_READ : MULLION_RESOURCE_RESIDENCY_NULL) |
-             (write ? MULLION_RESOURCE_RESIDENCY_VERTEX_WRITE : MULLION_RESOURCE_RESIDENCY_NULL);
-  case PipelineStage::Pixel:
-    return (read ? MULLION_RESOURCE_RESIDENCY_FRAGMENT_READ : MULLION_RESOURCE_RESIDENCY_NULL) |
-           (write ? MULLION_RESOURCE_RESIDENCY_FRAGMENT_WRITE : MULLION_RESOURCE_RESIDENCY_NULL);
-  case PipelineStage::Hull:
-    return (read ? MULLION_RESOURCE_RESIDENCY_OBJECT_READ : MULLION_RESOURCE_RESIDENCY_NULL) |
-           (write ? MULLION_RESOURCE_RESIDENCY_OBJECT_WRITE : MULLION_RESOURCE_RESIDENCY_NULL);
-  case PipelineStage::Geometry:
-    return (read ? MULLION_RESOURCE_RESIDENCY_MESH_GS_READ : MULLION_RESOURCE_RESIDENCY_NULL) |
-           (write ? MULLION_RESOURCE_RESIDENCY_MESH_GS_WRITE : MULLION_RESOURCE_RESIDENCY_NULL);
-  case PipelineStage::Domain:
-    return (read ? MULLION_RESOURCE_RESIDENCY_MESH_READ : MULLION_RESOURCE_RESIDENCY_NULL) |
-           (write ? MULLION_RESOURCE_RESIDENCY_MESH_WRITE : MULLION_RESOURCE_RESIDENCY_NULL);
-  case PipelineStage::Compute:
-    return (read ? MULLION_RESOURCE_RESIDENCY_READ : MULLION_RESOURCE_RESIDENCY_NULL) |
-           (write ? MULLION_RESOURCE_RESIDENCY_WRITE : MULLION_RESOURCE_RESIDENCY_NULL);
-  }
-  MULLION_UNREACHABLE;
-}
-
 enum MULLION_ENCODER_LIST_OP {
   MULLION_ENCODER_LIST_OP_SWAP = 0,
   MULLION_ENCODER_LIST_OP_SYNCHRONIZE = 1,
@@ -388,6 +346,7 @@ class ArgumentEncodingContext {
 private:
   // before the commands below, which make their pipelines from it as they are constructed
   WMT::Device device_;
+  std::shared_ptr<DeviceResidency> residency_;
   CommandQueue &queue_;
   template <PipelineStage stage> void track(GenericAccessTracker &tracker, int flags);
 
@@ -626,7 +585,7 @@ public:
   // the tessellation templates (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES) a tessellated draw's object and mesh
   // stages read, made with the first and bound once a render pass
   void encodeTessellationTemplates();
-  WMT::Reference<WMT::Buffer> tessellation_templates_;
+  Rc<BufferAllocation> tessellation_templates_;
   uint64_t tessellation_templates_encoder_ = ~0ull;
 
   // per stream, the primitives stream output has written and those it would have with room (D3D11_QUERY_DATA_SO_STATISTICS),
@@ -637,71 +596,6 @@ public:
   }
 
   void retainAllocation(Allocation* allocation);
-
-  template <PipelineStage stage, PipelineKind kind>
-  void
-  makeResident(WMT::Resource resource, MULLION_RESOURCE_RESIDENCY requested) {
-    if constexpr (stage == PipelineStage::Compute) {
-      auto &cmd = encodeComputeCommand<wmtcmd_compute_useresource>();
-      cmd.type = WMTComputeCommandUseResource;
-      cmd.resource = resource;
-      cmd.usage = GetUsageFromResidencyMask(requested);
-    } else {
-      auto &cmd = encodeRenderCommand<wmtcmd_render_useresource>();
-      cmd.type = WMTRenderCommandUseResource;
-      cmd.resource = resource;
-      cmd.usage = GetUsageFromResidencyMask(requested);
-      cmd.stages = GetStagesFromResidencyMask(requested);
-    }
-  }
-  template <PipelineStage stage, PipelineKind kind>
-  void
-  makeResident(Counter *counter) {
-    auto allocation = getCounterAllocation(counter)->buffer();
-    uint64_t encoder_id = currentEncoder()->id;
-    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, true, true);
-    if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
-      makeResident<stage, kind>(allocation->buffer(), requested);
-    };
-  }
-  template <PipelineStage stage, PipelineKind kind>
-  void
-  makeResident(Buffer *buffer, bool read = true, bool write = false) {
-    auto allocation = buffer->current();
-    uint64_t encoder_id = currentEncoder()->id;
-    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
-      makeResident<stage, kind>(allocation->buffer(), requested);
-    };
-  }
-  template <PipelineStage stage, PipelineKind kind>
-  void
-  makeResident(Buffer *buffer, uint64_t viewId, bool read = true, bool write = false) {
-    auto allocation = buffer->current();
-    uint64_t encoder_id = currentEncoder()->id;
-    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    if (CheckResourceResidency(buffer->residency(viewId, allocation), encoder_id, requested)) {
-      makeResident<stage, kind>(buffer->view(viewId, allocation), requested);
-    };
-  }
-  template <PipelineStage stage, PipelineKind kind>
-  void
-  makeResident(BufferView &view, bool read = true, bool write = false) {
-    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    if (CheckResourceResidency(view.residency, currentEncoder()->id, requested))
-      makeResident<stage, kind>(view.texture, requested);
-  }
-  template <PipelineStage stage, PipelineKind kind>
-  void
-  makeResident(Texture *texture, uint64_t viewId, bool read = true, bool write = false) {
-    auto allocation = texture->current();
-    uint64_t encoder_id = currentEncoder()->id;
-    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    auto &view = texture->view(viewId, allocation);
-    if (CheckResourceResidency(view.residency, encoder_id, requested)) {
-      makeResident<stage, kind>(view.texture, requested);
-    };
-  }
 
   template <typename cmd_struct>
   cmd_struct &
@@ -720,18 +614,17 @@ public:
 
   void
   encodeGSDispatchArgumentsMarshal(
-      WMT::Buffer draw_args, uint64_t draw_args_resource_id, uint32_t draw_args_offset, uint32_t vertex_count_per_warp,
-      WMT::Buffer dispatch_args, uint64_t dispatch_args_resource_id, uint32_t write_offset, uint64_t max_object_threadgroups,
+      uint64_t draw_args_resource_id, uint32_t draw_args_offset, uint32_t vertex_count_per_warp,
+      uint64_t dispatch_args_resource_id, uint32_t write_offset, uint64_t max_object_threadgroups,
       uint32_t parts, uint64_t origins_va, uint64_t so_targets_va = 0, uint32_t so_invocations = 0,
       uint32_t control_points = 0, uint32_t patch_per_group = 0, uint32_t so_workloads = 0
   ) {
     assert(encoder_current->type == EncoderType::Render);
     auto data = static_cast<RenderEncoderData *>(encoder_current);
     data->gs_arg_marshal_tasks.push_back(
-        {draw_args, draw_args_resource_id + draw_args_offset, max_object_threadgroups, dispatch_args,
-         dispatch_args_resource_id + write_offset, vertex_count_per_warp, parts, origins_va,
-         so_targets_va ? data->so_targets : WMT::Buffer{}, so_targets_va, so_invocations, control_points,
-         patch_per_group, so_workloads}
+        {draw_args_resource_id + draw_args_offset, max_object_threadgroups, dispatch_args_resource_id + write_offset,
+         vertex_count_per_warp, parts, origins_va, so_targets_va, so_invocations, control_points, patch_per_group,
+         so_workloads}
     );
   }
 
@@ -743,15 +636,15 @@ public:
 
   void
   encodeTSDispatchArgumentsMarshal(
-      WMT::Buffer draw_args, uint64_t draw_args_resource_id, uint32_t draw_args_offset, uint32_t control_point_count,
-      uint32_t patch_per_group, uint32_t parts, WMT::Buffer dispatch_args, uint64_t dispatch_args_resource_id,
-      uint32_t write_offset, uint64_t max_object_threadgroups
+      uint64_t draw_args_resource_id, uint32_t draw_args_offset, uint32_t control_point_count,
+      uint32_t patch_per_group, uint32_t parts, uint64_t dispatch_args_resource_id, uint32_t write_offset,
+      uint64_t max_object_threadgroups
   ) {
     assert(encoder_current->type == EncoderType::Render);
     auto data = static_cast<RenderEncoderData *>(encoder_current);
     data->ts_arg_marshal_tasks.push_back(
-        {draw_args, draw_args_resource_id + draw_args_offset, max_object_threadgroups, dispatch_args,
-         dispatch_args_resource_id + write_offset, control_point_count, patch_per_group, parts}
+        {draw_args_resource_id + draw_args_offset, max_object_threadgroups, dispatch_args_resource_id + write_offset,
+         control_point_count, patch_per_group, parts}
     );
   }
 
@@ -966,7 +859,10 @@ public:
     intrapass_barrier_control_bits_ = control_bits;
   }
 
-  ArgumentEncodingContext(CommandQueue &queue, WMT::Device device, InternalCommandLibrary &lib);
+  ArgumentEncodingContext(
+      CommandQueue &queue, WMT::Device device, const std::shared_ptr<DeviceResidency> &residency,
+      InternalCommandLibrary &lib
+  );
   ~ArgumentEncodingContext();
 
   uint32_t tess_num_output_control_point_element;
@@ -1016,15 +912,12 @@ private:
   // one needed that it did not have, which the GS dispatch marshal leaves for a later encoder to grow it by
   Rc<Buffer> so_scratch_;
   uint64_t so_scratch_budget_;
-  WMT::Reference<WMT::Buffer> so_scratch_overflow_;
-  uint64_t so_scratch_overflow_va_;
+  Rc<BufferAllocation> so_scratch_overflow_;
   uint64_t *so_scratch_overflow_host_;
 
   WMT::Reference<WMT::SamplerState> dummy_sampler_;
   WMTSamplerInfo dummy_sampler_info_;
-  WMT::Reference<WMT::Buffer> dummy_cbuffer_;
-  void *dummy_cbuffer_host_;
-  WMTBufferInfo dummy_cbuffer_info_;
+  Rc<BufferAllocation> dummy_cbuffer_;
 
   EncoderData encoder_head = {EncoderType::Null, nullptr, ~0ull};
   EncoderData *encoder_last = &encoder_head;

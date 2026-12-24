@@ -67,6 +67,8 @@ public:
     heap_props_ = *pHeapProps;
     heap_flags_ = HeapFlags;
     heap_ = pHeap;
+    if (pHeap)
+      placement_heap = pHeap->heap;
 
     if (desc_.Alignment) {
       if (desc_.Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
@@ -104,7 +106,7 @@ public:
       if (!memory)
         return FAIL(E_OUTOFMEMORY);
     }
-    buffer = new Buffer(length, device_->GetMTLDevice());
+    buffer = new Buffer(length, device_->GetMTLDevice(), nullptr);
 
     Flags<BufferAllocationFlag> flags;
     if (Reserved)

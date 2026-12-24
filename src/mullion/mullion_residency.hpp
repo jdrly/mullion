@@ -1,80 +1,63 @@
 #pragma once
-#include "winemetal.h"
-#include <cstdint>
-#include "ftl.hpp"
+#include "Metal.hpp"
+#include "thread.hpp"
+#include <memory>
+#include <unordered_map>
+#include <vector>
 
 namespace mullion {
 
-enum MULLION_RESOURCE_RESIDENCY : uint32_t {
-  MULLION_RESOURCE_RESIDENCY_NULL = 0,
-  MULLION_RESOURCE_RESIDENCY_VERTEX_READ = 1 << 0,
-  MULLION_RESOURCE_RESIDENCY_VERTEX_WRITE = 1 << 1,
-  MULLION_RESOURCE_RESIDENCY_FRAGMENT_READ = 1 << 2,
-  MULLION_RESOURCE_RESIDENCY_FRAGMENT_WRITE = 1 << 3,
-  MULLION_RESOURCE_RESIDENCY_OBJECT_READ = 1 << 4,
-  MULLION_RESOURCE_RESIDENCY_OBJECT_WRITE = 1 << 5,
-  MULLION_RESOURCE_RESIDENCY_MESH_READ = 1 << 6,
-  MULLION_RESOURCE_RESIDENCY_MESH_WRITE = 1 << 7,
-  MULLION_RESOURCE_RESIDENCY_MESH_GS_READ = 1 << 8,
-  MULLION_RESOURCE_RESIDENCY_MESH_GS_WRITE = 1 << 9,
-  MULLION_RESOURCE_RESIDENCY_OBJECT_GS_READ = 1 << 10,
-  MULLION_RESOURCE_RESIDENCY_OBJECT_GS_WRITE = 1 << 11,
-  MULLION_RESOURCE_RESIDENCY_READ = MULLION_RESOURCE_RESIDENCY_VERTEX_READ | MULLION_RESOURCE_RESIDENCY_FRAGMENT_READ |
-                                 MULLION_RESOURCE_RESIDENCY_OBJECT_READ | MULLION_RESOURCE_RESIDENCY_MESH_READ |
-                                 MULLION_RESOURCE_RESIDENCY_MESH_GS_READ | MULLION_RESOURCE_RESIDENCY_OBJECT_GS_READ,
-  MULLION_RESOURCE_RESIDENCY_WRITE = MULLION_RESOURCE_RESIDENCY_VERTEX_WRITE | MULLION_RESOURCE_RESIDENCY_FRAGMENT_WRITE |
-                                  MULLION_RESOURCE_RESIDENCY_OBJECT_WRITE | MULLION_RESOURCE_RESIDENCY_MESH_WRITE |
-                                  MULLION_RESOURCE_RESIDENCY_MESH_GS_WRITE | MULLION_RESOURCE_RESIDENCY_OBJECT_GS_WRITE,
-};
+// a device's MTLResidencySet, which its queues have attached: what the GPU reaches by address or resource ID is
+// resident while it is in the set, and no encoder names it. a view is resident with its parent, and a resource placed
+// on a heap with the heap.
+//
+// an allocation leaves the set only once no command buffer in flight can use it: a D3D11 allocation's last reference
+// goes with the last chunk that used it, after the GPU completed that chunk, and D3D12 ends its own after the work in
+// flight. the Metal object, and the host memory it wraps, live on until the commit that takes the allocation out.
+//
+// making or releasing a resource only lists the change, under a lock never held across the set's commit (a kernel
+// call that makes new memory resident, about 1 ms for 64 MiB), so a thread streaming textures in waits for no queue
+class DeviceResidency {
+public:
+  // null, with the reason logged, where Metal makes no set
+  static std::shared_ptr<DeviceResidency> Create(WMT::Device device);
+  ~DeviceResidency();
 
-struct MULLION_RESOURCE_RESIDENCY_STATE {
-  uint64_t last_encoder_id = 0;
-  MULLION_RESOURCE_RESIDENCY last_residency_mask = MULLION_RESOURCE_RESIDENCY_NULL;
-};
+  DeviceResidency(const DeviceResidency &) = delete;
+  DeviceResidency &operator=(const DeviceResidency &) = delete;
 
-constexpr bool
-CheckResourceResidency(MULLION_RESOURCE_RESIDENCY_STATE &state, uint64_t encoder_id, MULLION_RESOURCE_RESIDENCY &requested) {
-  if (encoder_id > state.last_encoder_id) {
-    state.last_residency_mask = requested;
-    state.last_encoder_id = encoder_id;
-    requested = state.last_residency_mask;
-    return true;
+  WMT::ResidencySet
+  set() const {
+    return set_;
   }
-  if (encoder_id == state.last_encoder_id) {
-    if ((state.last_residency_mask & requested) == requested) {
-      // it's already resident
-      return false;
-    }
-    state.last_residency_mask = requested | state.last_residency_mask;
-    requested = state.last_residency_mask;
-    return true;
-  }
-  // invalid
-  return false;
+
+  // an allocation stays until each Add of it has had its Remove: resources D3D11On12 wraps may share a heap
+  void Add(WMT::Allocation allocation);
+  // `memory`: the host memory the allocation wraps, kept until Metal has given the allocation up
+  void Remove(WMT::Allocation allocation, std::shared_ptr<void> memory = {});
+
+  // makes the changes since the last commit take effect: right before a command buffer that may rely on them commits
+  void Commit();
+  // the same from the heartbeat, and asks macOS to keep an idle GPU's memory wired (mullion_heartbeat.hpp)
+  void CommitIdle(bool keep_resident);
+
+private:
+  struct Removal {
+    std::shared_ptr<void> memory; // before the allocation, so it is freed after
+    WMT::Reference<WMT::Allocation> allocation;
+  };
+
+  DeviceResidency(WMT::Reference<WMT::ResidencySet> &&set) : set_(std::move(set)) {}
+  // the listed changes, committed under set_lock_; what they removed is the caller's to free without the lock
+  std::vector<Removal> CommitChanges();
+
+  WMT::Reference<WMT::ResidencySet> set_;
+  mullion::mutex set_lock_;
+  // taken after set_lock_ where both are
+  mullion::mutex changes_lock_;
+  std::unordered_map<obj_handle_t, uint32_t> holders_;
+  std::unordered_map<obj_handle_t, WMT::Reference<WMT::Allocation>> additions_;
+  std::vector<Removal> removals_;
 };
-
-constexpr WMTResourceUsage
-GetUsageFromResidencyMask(MULLION_RESOURCE_RESIDENCY mask) {
-  return ((mask & MULLION_RESOURCE_RESIDENCY_READ) ? WMTResourceUsageRead : WMTResourceUsage(0)) |
-         ((mask & MULLION_RESOURCE_RESIDENCY_WRITE) ? WMTResourceUsageWrite : WMTResourceUsage(0));
-}
-
-constexpr WMTRenderStages
-GetStagesFromResidencyMask(MULLION_RESOURCE_RESIDENCY mask) {
-  return ((mask & (MULLION_RESOURCE_RESIDENCY_FRAGMENT_READ | MULLION_RESOURCE_RESIDENCY_FRAGMENT_WRITE))
-              ? WMTRenderStageFragment
-              : WMTRenderStages(0)) |
-         ((mask & (MULLION_RESOURCE_RESIDENCY_VERTEX_READ | MULLION_RESOURCE_RESIDENCY_VERTEX_WRITE))
-              ? WMTRenderStageVertex
-              : WMTRenderStages(0)) |
-         ((mask & (MULLION_RESOURCE_RESIDENCY_OBJECT_READ | MULLION_RESOURCE_RESIDENCY_OBJECT_WRITE |
-                   MULLION_RESOURCE_RESIDENCY_OBJECT_GS_READ | MULLION_RESOURCE_RESIDENCY_OBJECT_GS_WRITE))
-              ? WMTRenderStageObject
-              : WMTRenderStages(0)) |
-         ((mask & (MULLION_RESOURCE_RESIDENCY_MESH_READ | MULLION_RESOURCE_RESIDENCY_MESH_WRITE |
-                   MULLION_RESOURCE_RESIDENCY_MESH_GS_READ | MULLION_RESOURCE_RESIDENCY_MESH_GS_WRITE))
-              ? WMTRenderStageMesh
-              : WMTRenderStages(0));
-}
 
 } // namespace mullion

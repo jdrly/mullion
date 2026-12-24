@@ -126,28 +126,31 @@ CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
   return attachment;
 }
 
-CommandQueue::CommandQueue(WMT::Device device) :
+CommandQueue::CommandQueue(WMT::Device device, std::shared_ptr<DeviceResidency> residency) :
     encodeThread([this]() { this->EncodingThread(); }),
     finishThread([this]() { this->WaitForFinishThread(); }),
     device(device),
+    residency_(std::move(residency)),
     commandQueue(device.newCommandQueue(kCommandChunkCount)),
     shared_event_listener(SharedEventListener_create()),
     event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
     staging_allocator({
         device, WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceHazardTrackingModeUntracked |
-                    WMTResourceStorageModeManaged, false
+                    WMTResourceStorageModeManaged, false, nullptr
     }),
-    copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate}),
+    copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate, residency_}),
     argbuf_allocator({
         device,
-        WMTResourceHazardTrackingModeUntracked | WMTResourceCPUCacheModeWriteCombined | WMTResourceStorageModeShared
+        WMTResourceHazardTrackingModeUntracked | WMTResourceCPUCacheModeWriteCombined | WMTResourceStorageModeShared,
+        true, residency_
     }),
     cpu_command_allocator({}),
     reftracker_storage_allocator({}),
     cmd_library(device),
-    argument_encoding_ctx(*this, device, cmd_library),
+    argument_encoding_ctx(*this, device, residency_, cmd_library),
     initializer(device),
-    counter_pool(device) {
+    counter_pool(device, residency_) {
+  commandQueue.addResidencySet(residency_->set());
   for (unsigned i = 0; i < kCommandChunkCount; i++) {
     auto &chunk = chunks[i];
     chunk.queue = this;
@@ -259,6 +262,8 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     buffer.timestamps = chunk.readback.timestamp ? chunk.readback.timestamp->count() : 0;
   }
   FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle);
+  // after the encoding, which makes allocations too
+  residency_->Commit();
   cmdbuf.commit();
   heartbeat::Submitted();
 

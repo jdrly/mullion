@@ -45,7 +45,9 @@ TDynamicLinearTexture(
       TResourceBase<tag_texture>(*pDesc, device),
       bytes_per_image_(bytes_per_image),
       bytes_per_row_(bytes_per_row) {
-    this->texture_ = new Texture(bytes_per_image, bytes_per_row, descriptor, device->GetMTLDevice());
+    this->texture_ = new Texture(
+        bytes_per_image, bytes_per_row, descriptor, device->GetMTLDevice(), device->GetMullionDevice().residency()
+    );
     Flags<TextureAllocationFlag> flags;
     flags.set(TextureAllocationFlag::ShaderReadonly);
     if (!this->m_parent->IsTraced() && pDesc->Usage == D3D11_USAGE_DYNAMIC)

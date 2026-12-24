@@ -225,6 +225,8 @@ public:
   virtual void ReleasePrivate() = 0;
   Rc<Texture> texture;
   Rc<Buffer> buffer;
+  // the Metal heap a placed resource is on
+  WMT::Heap placement_heap;
   // which of a reserved texture's tiles are mapped, as D3D12 numbers them (MTLD3D12CommandQueue::Settle)
   std::vector<bool> mapped_tiles;
   // a reserved texture whose Metal texture is not sparse, as Metal would keep nothing in some mips of the sparse one's

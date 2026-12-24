@@ -102,8 +102,10 @@ placement sparse support, which sets the tiled resources tier. A buffer register
 when it is created and removes them when it is destroyed ([`d3d12_buffer.cpp`](../src/d3d12/d3d12_buffer.cpp)).
 Whether it can be mapped depends on its heap's CPU access, not on the Mac's shared memory.
 
-Residency changes collect at the device and are committed before each command buffer is submitted, held ones
-included. Sparse mappings run on a separate Metal 4 queue, ordered explicitly against the work around them.
+Both APIs keep a device's memory resident in one residency set attached to its queues
+([`mullion_residency.hpp`](../src/mullion/mullion_residency.hpp)). Residency changes collect at the device and are
+committed before each command buffer is submitted, held ones included. Sparse mappings run on a separate Metal 4
+queue, ordered explicitly against the work around them.
 
 ## 4. Descriptors and root arguments
 

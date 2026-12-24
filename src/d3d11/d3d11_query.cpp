@@ -158,7 +158,10 @@ class StreamOutputQuery : public MTLD3DQueryBase<MTLD3D11StreamOutputQuery> {
 
 public:
   StreamOutputQuery(MTLD3D11Device *pDevice, const D3D11_QUERY_DESC1 *pDesc) : MTLD3DQueryBase(pDevice, pDesc) {
-    snapshots_ = new Buffer(2 * kStreams * sizeof(D3D11_QUERY_DATA_SO_STATISTICS), pDevice->GetMTLDevice());
+    snapshots_ = new Buffer(
+        2 * kStreams * sizeof(D3D11_QUERY_DATA_SO_STATISTICS), pDevice->GetMTLDevice(),
+        pDevice->GetMullionDevice().residency()
+    );
     // the CPU reads them: memory a 32-bit process can address
     Flags<BufferAllocationFlag> flags;
 #ifdef __i386__

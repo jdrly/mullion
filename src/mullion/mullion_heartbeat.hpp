@@ -15,22 +15,12 @@ namespace mullion::heartbeat {
 
 // keep_resident commits its residency set and, if `resident`, requests its residency, under the lock its owner
 // changes it with; it runs on the heartbeat's thread. `resident` is false while macOS is short of memory
-// (memory::Governing): the set's changes are committed, and its memory is left for macOS to take. The id is for Forget
+// (memory::Governing) and once the three minutes are over: the set's changes are committed, so what was released is
+// freed, and its memory is left for macOS to take. The id is for Forget
 uint64_t Watch(std::function<void(bool resident)> keep_resident);
 
 // no more calls of the set's keep_resident after this returns
 void Forget(uint64_t id);
-
-// D3D11 keeps no residency set (its encoders name the resources each pass uses), so for it the heartbeat keeps one of
-// its own: from the first call of KeepAllocations, buffers and textures of a MiB or more (Keep) go in a set that is
-// committed about once a second and asked to stay resident while the GPU idles. Allocations placed in a heap are
-// left out, as D3D12's own set holds those
-void KeepAllocations(WMT::Device device);
-
-// whether an allocation of this many bytes is worth keeping, and keeping it; false if the heartbeat is off or no
-// device asked for KeepAllocations. Release takes it out again before it is freed
-bool Keep(WMT::Allocation allocation, uint64_t bytes);
-void Release(WMT::Allocation allocation);
 
 // a queue submitted work: the GPU is busy, and the heartbeat waits for the next idle second
 void Submitted();

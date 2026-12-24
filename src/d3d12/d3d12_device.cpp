@@ -22,6 +22,7 @@
 #include "mullion_diag.hpp"
 #include "airconv_ray.h"
 #include "d3d12_device.hpp"
+#include "mullion_residency.hpp"
 #include "mullion_tessellation_templates.hpp"
 #include "d3d12_device_child.hpp"
 #include "d3d12_pipeline.hpp"
@@ -183,6 +184,7 @@ public:
       pInfo->texture_info = resource->texture->info();
       pInfo->texture_info.gpu_resource_id = allocation->gpuResourceID;
       pInfo->flags = allocation->flags().raw();
+      pInfo->heap = resource->placement_heap;
       NSObject_retain(pInfo->texture);
       return S_OK;
     }
@@ -191,6 +193,7 @@ public:
       pInfo->buffer = allocation->buffer().handle;
       pInfo->buffer_info = allocation->info();
       pInfo->flags = allocation->flags().raw();
+      pInfo->heap = resource->placement_heap;
       NSObject_retain(pInfo->buffer);
       return S_OK;
     }
@@ -278,7 +281,6 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // MULLION_D3D12_TBR=0 (read once): no tile-based renderer, for A/B runs as above
   const bool tile_based_ = env::getEnvVar("MULLION_D3D12_TBR") != "0";
 
-  mullion::mutex residency_lock_;
   std::atomic<HRESULT> removed_ = S_OK;
   mullion::mutex pass_names_lock_;
   std::unordered_map<const EncoderData *, std::string> pass_names_;
@@ -293,61 +295,16 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // ray tracing shaders' table slots: the ones freed, and the next new one
   std::vector<uint32_t> free_ray_functions_;
   uint32_t next_ray_function_ = SM50_RAY_FUNCTION_FIRST_SHADER;
-  WMT::Reference<WMT::ResidencySet> residency_set_;
+  std::shared_ptr<DeviceResidency> residency_;
   // the set kept wired while the GPU idles (mullion_heartbeat.hpp)
   uint64_t heartbeat_ = 0;
+  mullion::mutex spare_tile_lock_;
   WMT::Reference<WMT::Heap> spare_tile_;
   // SparseTailHolds' answers, by texture type, pixel format, size, mips and page size
   mullion::mutex sparse_tails_lock_;
   std::map<std::array<uint64_t, 7>, std::pair<bool, std::pair<uint64_t, uint64_t>>> sparse_tails_;
-  // allocations were added or removed since the set was last committed (CommitResidency)
-  bool residency_dirty_ = false;
-  // the allocations added to the set since it was last committed, each kept until then: making a resource takes only
-  // this lock, never residency_lock_, which a queue holds across the set's commit (a kernel call that makes the new
-  // memory resident, about 1 ms for 64 MiB), so that a thread streaming textures in waits for no queue. a removal
-  // takes back an addition still listed, or leaves the set at once: nothing released is kept for a later commit
-  mullion::mutex residency_changes_lock_;
-  std::vector<WMT::Reference<WMT::Allocation>> residency_additions_;
-
-  void
-  AddResidency(WMT::Allocation allocation) {
-    std::unique_lock<mullion::mutex> lock(residency_changes_lock_);
-    residency_additions_.emplace_back(allocation);
-  }
-
-  void
-  RemoveResidency(WMT::Allocation allocation) {
-    {
-      std::unique_lock<mullion::mutex> lock(residency_changes_lock_);
-      auto listed = std::find_if(residency_additions_.begin(), residency_additions_.end(),
-                                 [&](auto &added) { return added.handle == allocation.handle; });
-      if (listed != residency_additions_.end()) {
-        residency_additions_.erase(listed);
-        return;
-      }
-    }
-    std::unique_lock<mullion::mutex> lock(residency_lock_);
-    residency_set_.removeAllocations(&allocation, 1);
-    residency_dirty_ = true;
-  }
-
-  // the additions listed since, under residency_lock_
-  void
-  ApplyResidencyChanges() {
-    std::vector<WMT::Reference<WMT::Allocation>> additions;
-    {
-      std::unique_lock<mullion::mutex> lock(residency_changes_lock_);
-      additions.swap(residency_additions_);
-    }
-    if (additions.empty())
-      return;
-    std::vector<WMT::Allocation> run(additions.begin(), additions.end());
-    residency_set_.addAllocations(run.data(), run.size());
-    residency_dirty_ = true;
-  }
   // the buffers by GPU address and the sparse ones' mapped tiles, under a lock of their own: every index buffer, root
-  // view and immediate write looks an address up, and none of them should wait on residency_lock_, which a queue holds
-  // across the residency set's commit (a kernel call)
+  // view and immediate write looks an address up
   mullion::shared_mutex va_lock_;
   std::map<uint64_t, BufferAllocation *> interval_map_;
   std::map<uint64_t, std::vector<uint64_t>> sparse_buffer_mappings_;
@@ -445,20 +402,13 @@ public:
   HRESULT
   Initialize() {
     WMT::Reference<WMT::Error> err;
-    residency_set_ = adapter_->GetMTLDevice().newResidencySet(0, err);
-    if (!residency_set_) {
-      ERR("Failed to create MTLResidencySet: ", err.description().getUTF8String());
+    residency_ = DeviceResidency::Create(GetMTLDevice());
+    if (!residency_)
       return E_FAIL;
-    }
     heartbeat_ = heartbeat::Watch([this](bool resident) {
       // an idle GPU: the pooled textures no target is made from go back
       AgeTexturePool();
-      std::unique_lock<mullion::mutex> lock(residency_lock_);
-      ApplyResidencyChanges();
-      if (std::exchange(residency_dirty_, false))
-        residency_set_.commit();
-      if (resident)
-        residency_set_.requestResidency();
+      residency_->CommitIdle(resident);
     });
     format_inspector_.Inspect(GetMTLDevice());
     MaximizeConcurrentCompilation(GetMTLDevice());
@@ -2868,15 +2818,12 @@ public:
   void
   CommitResidency() final {
     heartbeat::Submitted();
-    std::unique_lock<mullion::mutex> lock(residency_lock_);
-    ApplyResidencyChanges();
-    if (std::exchange(residency_dirty_, false))
-      residency_set_.commit();
+    residency_->Commit();
   }
 
   WMT::ResidencySet
   GetGlobalResidencySet() {
-    return residency_set_;
+    return residency_->set();
   };
 
   bool
@@ -2954,13 +2901,13 @@ public:
 
   HRESULT
   RegisterResidency(WMT::Allocation allocation) {
-    AddResidency(allocation);
+    residency_->Add(allocation);
     return S_OK;
   }
 
   HRESULT
   UnregisterResidency(WMT::Allocation allocation) {
-    RemoveResidency(allocation);
+    residency_->Remove(allocation);
     return S_OK;
   }
 
@@ -2978,7 +2925,7 @@ public:
     }
     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
       return S_OK;
-    AddResidency(allocation->buffer());
+    residency_->Add(allocation->buffer());
     return S_OK;
   }
 
@@ -3199,14 +3146,14 @@ public:
 
   WMT::Heap
   SpareTile() final {
-    std::unique_lock<mullion::mutex> lock(residency_lock_);
+    std::unique_lock<mullion::mutex> lock(spare_tile_lock_);
     if (!spare_tile_) {
       WMTHeapInfo info{};
       info.sparse_page_size = sparse_page_size_;
       info.size = GetMTLDevice().sparseTileSizeInBytes(info.sparse_page_size);
       info.type = WMTHeapTypePlacement;
       spare_tile_ = GetMTLDevice().newHeap(info);
-      AddResidency(spare_tile_);
+      residency_->Add(spare_tile_);
     }
     return spare_tile_;
   }

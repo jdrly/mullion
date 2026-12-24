@@ -44,11 +44,6 @@ template <typename Emit>
 void EncodePipelineStatisticsDraw(Emit emit, WMT::RenderPipelineState count, WMT::RenderPipelineState restore,
                                   WMT::Buffer arguments, uint64_t offset, WMT::Buffer result, uint64_t result_offset,
                                   WMT::RenderPipelineState scan = {}, uint32_t scanners = 0) {
-  auto &resource = emit.template operator()<wmtcmd_render_useresource>();
-  resource.type = WMTRenderCommandUseResource;
-  resource.resource = result;
-  resource.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
-  resource.stages = WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageFragment;
   auto &pipeline = emit.template operator()<wmtcmd_render_setpso>();
   pipeline.type = WMTRenderCommandSetPSO;
   pipeline.pso = count;

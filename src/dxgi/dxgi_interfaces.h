@@ -39,6 +39,8 @@ DEFINE_COM_INTERFACE("6c030003-460a-4b19-909b-38f97d203e45",
 // what the other module needs to make its own around them
 struct MullionMetalResource {
   obj_handle_t texture, buffer;
+  // the heap it is placed on, whose residency is its own, or null: the resource keeps it
+  WMT::Heap heap;
   // how it was made, and its allocation's flags (TextureAllocationFlag or BufferAllocationFlag)
   WMTTextureInfo texture_info;
   WMTBufferInfo buffer_info;

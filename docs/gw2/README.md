@@ -13,6 +13,7 @@ My decisions are in [`adr/`](adr/README.md).
 - A swap chain on another process's window, as Steam's web helper makes one, gets no Metal view and presents through
   GDI. `winemac.drv` returns no data for such a window, and upstream reads through that `NULL`.
 - A Direct3D 11 timestamp query reads its command buffer's GPU time, below.
+- A Direct3D 11 device keeps its memory resident in one `MTLResidencySet`, below.
 - Only `MULLION_*` variables and `mullion.conf` configure it. Upstream also reads the `DXMT_*` names and `dxmt.conf`.
 
 There are no switches of my own ([ADR 0002](adr/0002-no-gw2-switches.md)).
@@ -34,6 +35,22 @@ of its own. Here neither ends a pass, commits or adds a barrier:
 So two timestamps in one chunk measure the whole command buffer or read the same value. A game's own GPU timers
 see whole command buffers, not single passes; `MULLION_DIAG=profile` still times every pass. I deleted upstream's
 option `d3d11.timestampQueries`: with it off, a query that ended never became ready.
+
+## Direct3D 11 residency
+
+Upstream names every buffer and texture a pass reaches through an argument buffer with `useResource`, once per encoder.
+Here a device has one `MTLResidencySet`, attached to its queue, and no encoder names anything. It is the class
+Direct3D 12 uses too (`src/mullion/mullion_residency.hpp`).
+
+- A buffer or texture is in the set from its creation until its last reference goes, which the last chunk using it
+  holds until the GPU has completed it. The Metal object lives on until the set's commit that takes it out.
+- Changes are committed right before a command buffer is, and only when there are any.
+- Fences and barriers between passes are what they were. Residency never ordered anything.
+- Without a residency set, creating the device fails, as it does in Direct3D 12. Every macOS this build runs on has
+  them.
+
+Everything a device has made counts as in use, not only what a frame touches, so a game that fills the Mac's memory
+relies on macOS to page.
 
 ## The build
 

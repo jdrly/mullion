@@ -17,7 +17,6 @@
  */
 
 #include "mullion_buffer.hpp"
-#include "mullion_heartbeat.hpp"
 #include "mullion_diag.hpp"
 #include "mullion_format.hpp"
 #include "thread.hpp"
@@ -48,15 +47,14 @@ BufferAllocation::BufferAllocation(
   }
   fenceTrackers.resize(suballocation_count_);
   if (flags_.test(BufferAllocationFlag::CpuPlaced)) {
-    placed_buffer = wsi::aligned_malloc(info_.length, MULLION_PAGE_SIZE);
-    info_.memory.set(placed_buffer);
+    memory_ = std::shared_ptr<void>(wsi::aligned_malloc(info_.length, MULLION_PAGE_SIZE), wsi::aligned_free);
+    info_.memory.set(memory_.get());
   }
   obj_ = device.newBuffer(info_);
   if (diag::profile && obj_)
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   gpuAddress_ = info_.gpu_address;
   mappedMemory_ = info_.memory.get_accessible_or_null();
-  kept_ = heartbeat::Keep(obj_, info_.length);
 };
 
 BufferAllocation::BufferAllocation(
@@ -113,13 +111,19 @@ BufferAllocation::BufferAllocation(
 
 void
 BufferAllocation::free() {
-  if (kept_)
-    heartbeat::Release(obj_);
-  if (placed_buffer) {
-    wsi::aligned_free(placed_buffer);
-    placed_buffer = nullptr;
-  }
+  if (residency_)
+    residency_->Remove(resident_, memory_);
   delete this;
+}
+
+Rc<BufferAllocation>
+BufferAllocation::enter(const std::shared_ptr<DeviceResidency> &residency, WMT::Allocation allocation) {
+  if (residency && allocation) {
+    residency_ = residency;
+    resident_ = allocation;
+    residency_->Add(allocation);
+  }
+  return this;
 }
 
 WMT::Texture
@@ -147,16 +151,6 @@ Buffer::view_(BufferViewKey key, BufferAllocation *allocation, uint64_t texel) {
   auto &view = cachedView(key, allocation);
   auto window = std::min<uint64_t>(texel / kTextureBufferStep, view.windows.size());
   return {window ? *view.windows[window - 1] : view, texel - window * kTextureBufferStep};
-}
-
-MULLION_RESOURCE_RESIDENCY_STATE &
-Buffer::residency(BufferViewKey key) {
-  return residency(key, current_.ptr());
-}
-
-MULLION_RESOURCE_RESIDENCY_STATE &
-Buffer::residency(BufferViewKey key, BufferAllocation *allocation) {
-  return cachedView(key, allocation).residency;
 }
 
 // views are made on any thread while others read them (Texture::view): the list is read under the lock too, as adding
@@ -251,7 +245,8 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, uint32_t names, std::shared_
   info.memory.set(memory.get());
   info.length = length_;
   info.options = options;
-  return new BufferAllocation(device_, info, flags, names, std::move(memory));
+  auto allocation = new BufferAllocation(device_, info, flags, names, std::move(memory));
+  return allocation->enter(residency_, allocation->obj_);
 };
 
 Rc<BufferAllocation>
@@ -271,7 +266,7 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t hea
   info.length = length_;
   info.options = options;
   flags.set(BufferAllocationFlag::AllocatedOnHeap);
-  return new BufferAllocation(device_, info, flags, heap, heap_offset);
+  return (new BufferAllocation(device_, info, flags, heap, heap_offset))->enter(residency_, heap);
 };
 
 Rc<BufferAllocation>
@@ -281,12 +276,18 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size)
   info.length = length_;
   info.options = WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate;
   flags.set(BufferAllocationFlag::CpuInvisible);
-  return new BufferAllocation(device_, info, flags, page_size);
+  auto allocation = new BufferAllocation(device_, info, flags, page_size);
+  return allocation->enter(residency_, allocation->obj_);
 };
 
 Rc<BufferAllocation>
-Buffer::wrap(WMT::Reference<WMT::Buffer> &&buffer, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) {
-  return buffer ? new BufferAllocation(std::move(buffer), info, flags) : nullptr;
+Buffer::wrap(
+    WMT::Reference<WMT::Buffer> &&buffer, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMT::Heap heap
+) {
+  if (!buffer)
+    return nullptr;
+  auto allocation = new BufferAllocation(std::move(buffer), info, flags);
+  return allocation->enter(residency_, heap ? WMT::Allocation(heap) : WMT::Allocation(allocation->obj_));
 }
 
 Rc<BufferAllocation>

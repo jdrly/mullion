@@ -18,9 +18,7 @@
 
 #include "mullion_texture.hpp"
 #include "mullion_format.hpp"
-#include "mullion_heartbeat.hpp"
 #include "mullion_memory.hpp"
-#include "mullion_residency.hpp"
 #include "wsi_platform.hpp"
 #include <atomic>
 #include <cassert>
@@ -65,17 +63,17 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
     awaitsMove(true) {}
 
 TextureAllocation::TextureAllocation(
-    Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
-    unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+    Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, std::shared_ptr<void> memory,
+    const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
 ) :
     descriptor(descriptor),
     mappedMemory(mapped_buffer),
     formatView(info.usage & WMTTextureUsagePixelFormatView),
+    memory_(std::move(memory)),
     buffer_(std::move(buffer)),
     flags_(flags) {
   auto info_copy = info;
   obj_ = buffer_.newTexture(info_copy, 0, bytes_per_row);
-  kept_ = heartbeat::Keep(buffer_, uint64_t(bytes_per_row) * info.height * info.depth * info.array_length);
 
   gpuResourceID = info_copy.gpu_resource_id;
   machPort = 0;
@@ -95,11 +93,6 @@ TextureAllocation::TextureAllocation(
   mappedMemory = nullptr;
   gpuResourceID = textureDescriptor.gpu_resource_id;
   machPort = textureDescriptor.mach_port;
-  // a MiB or more by an estimate of four bytes a texel, for the heartbeat
-  if (!flags.test(TextureAllocationFlag::AllocatedOnHeap) && !textureDescriptor.placement_sparse_page_size)
-    kept_ = heartbeat::Keep(obj_, uint64_t(textureDescriptor.width) * textureDescriptor.height *
-                                      textureDescriptor.depth * textureDescriptor.array_length *
-                                      std::max(1u, uint32_t(textureDescriptor.sample_count)) * 4);
   fenceTrackers.resize(
       flags.test(TextureAllocationFlag::ShaderReadonly) ? 1 : descriptor->arrayLength() * descriptor->miplevelCount()
   );
@@ -109,13 +102,20 @@ void
 TextureAllocation::free(){
   if (recycler && recycler->recycle(this))
     return;
-  if (kept_)
-    heartbeat::Release(buffer_ ? WMT::Allocation(buffer_) : WMT::Allocation(obj_));
-#ifdef __i386__
-  wsi::aligned_free(mappedMemory);
-#endif
+  if (residency_)
+    residency_->Remove(resident_, memory_);
   delete this;
 };
+
+Rc<TextureAllocation>
+TextureAllocation::enter(const std::shared_ptr<DeviceResidency> &residency, WMT::Allocation allocation) {
+  if (residency && allocation) {
+    residency_ = residency;
+    resident_ = allocation;
+    residency_->Add(allocation);
+  }
+  return this;
+}
 
 // D3D12 makes views on any thread ("All methods for creating descriptors are free-threaded", Creating descriptors)
 // while others record with the texture: an allocation's views are added under the texture's lock, its version checked
@@ -187,9 +187,10 @@ Texture::createView(TextureViewDescriptor const &descriptor) {
   return TextureViewKey(descriptor, view->second, info_.mipmap_level_count);
 }
 
-Texture::Texture(const WMTTextureInfo &descriptor, WMT::Device device) :
+Texture::Texture(const WMTTextureInfo &descriptor, WMT::Device device, std::shared_ptr<DeviceResidency> residency) :
     info_(descriptor),
-    device_(device) {
+    device_(device),
+    residency_(std::move(residency)) {
 
   viewDescriptors_.push_back({
       .format = ORIGINAL_FORMAT(info_.pixel_format),
@@ -205,12 +206,14 @@ Texture::Texture(const WMTTextureInfo &descriptor, WMT::Device device) :
 }
 
 Texture::Texture(
-    unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &descriptor, WMT::Device device
+    unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &descriptor, WMT::Device device,
+    std::shared_ptr<DeviceResidency> residency
 ) :
     info_(descriptor),
     bytes_per_image_(bytes_per_image),
     bytes_per_row_(bytes_per_row),
-    device_(device) {
+    device_(device),
+    residency_(std::move(residency)) {
 
   assert(info_.type == WMTTextureType2D);
   assert(info_.mipmap_level_count == 1);
@@ -251,15 +254,20 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) {
     WMTBufferInfo buffer_info;
     buffer_info.length = bytes_per_image_;
     buffer_info.options = options;
-    buffer_info.memory.set(nullptr);
+    std::shared_ptr<void> memory;
 #ifdef __i386__
-    buffer_info.memory.set(wsi::aligned_malloc(bytes_per_image_, MULLION_PAGE_SIZE));
+    memory = std::shared_ptr<void>(wsi::aligned_malloc(bytes_per_image_, MULLION_PAGE_SIZE), wsi::aligned_free);
 #endif
+    buffer_info.memory.set(memory.get());
     auto buffer = device_.newBuffer(buffer_info);
-    return new TextureAllocation(this, std::move(buffer), buffer_info.memory.get(), info, bytes_per_row_, flags);
+    auto allocation = new TextureAllocation(
+        this, std::move(buffer), buffer_info.memory.get(), std::move(memory), info, bytes_per_row_, flags
+    );
+    return allocation->enter(residency_, allocation->buffer_);
   }
   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
-  return new TextureAllocation(this, std::move(texture), info, flags);
+  auto allocation = new TextureAllocation(this, std::move(texture), info, flags);
+  return allocation->enter(residency_, allocation->obj_);
 }
 
 Rc<TextureAllocation>
@@ -280,7 +288,7 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t h
   if (!bytes_per_image_ && !flags.test(TextureAllocationFlag::Shared) && memory::Lossy(device_, info))
     info.usage = WMTTextureUsage(info.usage | WMTTextureUsageLossyCompression);
   flags.set(TextureAllocationFlag::AllocatedOnHeap);
-  return new TextureAllocation(this, heap.newTexture(info, heap_offset), info, flags);
+  return (new TextureAllocation(this, heap.newTexture(info, heap_offset), info, flags))->enter(residency_, heap);
 }
 
 Rc<TextureAllocation>
@@ -300,19 +308,23 @@ Texture::import(mach_port_t mach_port) {
     if (info.options & WMTResourceHazardTrackingModeUntracked)
       flags.set(TextureAllocationFlag::NoTracking);
     flags.set(TextureAllocationFlag::Shared);
-    return wrap(std::move(texture), info, flags);
+    return wrap(std::move(texture), info, flags, {});
   }
   assert(texture && "failed to import shared texture");
   return nullptr;
 }
 
 Rc<TextureAllocation>
-Texture::wrap(WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &info, Flags<TextureAllocationFlag> flags) {
+Texture::wrap(
+    WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &info, Flags<TextureAllocationFlag> flags,
+    WMT::Heap heap
+) {
   if (!texture)
     return nullptr;
   if (!(info.usage & (WMTTextureUsageShaderWrite | WMTTextureUsageRenderTarget)))
     flags.set(TextureAllocationFlag::ShaderReadonly);
-  return new TextureAllocation(this, std::move(texture), info, flags);
+  auto allocation = new TextureAllocation(this, std::move(texture), info, flags);
+  return allocation->enter(residency_, heap ? WMT::Allocation(heap) : WMT::Allocation(allocation->obj_));
 }
 
 TextureView &

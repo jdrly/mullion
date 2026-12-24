@@ -22,6 +22,7 @@
 #include "mullion_deptrack.hpp"
 #include "mullion_residency.hpp"
 #include "mullion_allocation.hpp"
+#include "ftl.hpp"
 #include "rc/util_rc_ptr.hpp"
 #include "thread.hpp"
 #include "util_flags.hpp"
@@ -85,7 +86,6 @@ struct BufferView {
   WMT::Reference<WMT::Texture> texture;
   uint64_t gpu_resource_id;
   uint64_t suballocation_texel;
-  MULLION_RESOURCE_RESIDENCY_STATE residency{};
   // the windows after this one, of an allocation wider than kTextureBufferWidth texels
   std::vector<std::unique_ptr<BufferView>> windows;
 
@@ -161,7 +161,6 @@ public:
     obj_.updateContents(suballocation * suballocation_size_ + offset, data, length);
   }
 
-  MULLION_RESOURCE_RESIDENCY_STATE residencyState;
   uint64_t sparse_tile_bytes = 0;
   uint64_t sparse_tile_count = 0;
   small_vector<GenericAccessTracker, 1> fenceTrackers;
@@ -182,10 +181,13 @@ private:
       WMT::Reference<WMT::Buffer> &&buffer, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags
   );
   void free();
+  // resident with `allocation`, the buffer or the heap it is on, until the buffer is freed
+  Rc<BufferAllocation> enter(const std::shared_ptr<DeviceResidency> &residency, WMT::Allocation allocation);
 
   BufferAllocation(const BufferAllocation &) = delete;
   BufferAllocation(BufferAllocation &&) = delete;
 
+  // host memory the buffer wraps: the application's, or its own (CpuPlaced)
   std::shared_ptr<void> memory_;
   WMT::Reference<WMT::Buffer> obj_;
   WMTBufferInfo info_;
@@ -198,8 +200,8 @@ private:
   uint64_t suballocation_size_;
   uint32_t suballocation_count_ = 1;
 
-  void * placed_buffer = nullptr;
-  bool kept_ = false; // in the residency heartbeat's set
+  std::shared_ptr<DeviceResidency> residency_;
+  WMT::Reference<WMT::Allocation> resident_;
 };
 
 class Buffer {
@@ -221,13 +223,18 @@ public:
   // a placement sparse buffer, whose tiles are mapped to heaps later
   Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size);
   // an allocation of a Metal buffer another API made, at its GPU address and with its CPU mapping or none
-  // (D3D11On12's wrapped resources)
+  // (D3D11On12's wrapped resources). heap: the one the buffer is on, if any
   Rc<BufferAllocation>
-  wrap(WMT::Reference<WMT::Buffer> &&buffer, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags);
+  wrap(WMT::Reference<WMT::Buffer> &&buffer, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags,
+       WMT::Heap heap);
 
   Rc<BufferAllocation> rename(Rc<BufferAllocation> &&newAllocation);
 
-  Buffer(uint64_t length, WMT::Device device) : length_(length), device_(device) {}
+  // residency: the set its allocations are in while they exist, or null where the caller registers them (Direct3D 12)
+  Buffer(uint64_t length, WMT::Device device, std::shared_ptr<DeviceResidency> residency) :
+      length_(length),
+      device_(device),
+      residency_(std::move(residency)) {}
 
   WMT::Texture view(BufferViewKey key);
   WMT::Texture view(BufferViewKey key, BufferAllocation *allocation);
@@ -236,9 +243,6 @@ public:
   BufferView const &view_(BufferViewKey key, BufferAllocation *allocation);
   // the window that holds a view whose first texel is `texel`, and that texel's index in it
   std::pair<BufferView &, uint64_t> view_(BufferViewKey key, BufferAllocation *allocation, uint64_t texel);
-
-  MULLION_RESOURCE_RESIDENCY_STATE &residency(BufferViewKey key);
-  MULLION_RESOURCE_RESIDENCY_STATE &residency(BufferViewKey key, BufferAllocation *allocation);
 
   constexpr uint64_t
   length() {
@@ -264,6 +268,7 @@ private:
   small_vector<BufferViewDescriptor, 1> viewDescriptors_;
   mullion::shared_mutex mutex_;
   WMT::Device device_;
+  std::shared_ptr<DeviceResidency> residency_;
 };
 
 struct BufferSlice {

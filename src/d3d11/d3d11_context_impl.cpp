@@ -1982,7 +1982,6 @@ public:
         auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
         if (enc.pipelineStatisticsActive()) {
           // the count's vertex function reads the arguments by address
-          enc.makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(ArgBuffer.ptr());
           enc.countPipelineStatistics(0, 0, get_primitive_vertex_count(Primitive),
                                       IndexType == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t),
                                       IndexBufferOffset + index_sub_offset, 0,
@@ -2032,7 +2031,6 @@ public:
             ArgBuffer, AlignedByteOffsetForArgs, sizeof(MULLION_DRAW_ARGUMENTS), ResourceAccess::Read
         );
         if (enc.pipelineStatisticsActive()) {
-          enc.makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(ArgBuffer.ptr());
           enc.countPipelineStatistics(0, 0, get_primitive_vertex_count(Primitive), 0, 0, 0,
                                      buffer->gpuAddress() + buffer_offset + AlignedByteOffsetForArgs);
         }
@@ -2101,9 +2099,9 @@ public:
         else
           draw();
         enc.encodeGSDispatchArgumentsMarshal(
-          buffer->buffer(), buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, vertex_increment_per_wrap,
-          dispatch_arg.gpu_buffer, dispatch_arg.gpu_address, grids, max_part, parts,
-          dispatch_arg.gpu_address + dispatch_arg.offset, targets, invocations
+          buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, vertex_increment_per_wrap,
+          dispatch_arg.gpu_address, grids, max_part, parts, dispatch_arg.gpu_address + dispatch_arg.offset, targets,
+          invocations
         );
       });
     }
@@ -2168,9 +2166,9 @@ public:
         else
           draw();
         enc.encodeGSDispatchArgumentsMarshal(
-          buffer->buffer(), buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, vertex_increment_per_wrap,
-          dispatch_arg.gpu_buffer, dispatch_arg.gpu_address, grids, max_part, parts,
-          dispatch_arg.gpu_address + dispatch_arg.offset, targets, invocations
+          buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, vertex_increment_per_wrap,
+          dispatch_arg.gpu_address, grids, max_part, parts, dispatch_arg.gpu_address + dispatch_arg.offset, targets,
+          invocations
         );
       });
     }
@@ -2210,7 +2208,7 @@ public:
           cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
         };
         TessellationDispatchMarshal(
-            enc, buffer->buffer(), buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, NumControlPoint,
+            enc, buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, NumControlPoint,
             dispatch_arg, max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, draw)
         );
       });
@@ -2257,7 +2255,7 @@ public:
           cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
         };
         TessellationDispatchMarshal(
-            enc, buffer->buffer(), buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, NumControlPoint,
+            enc, buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, NumControlPoint,
             dispatch_arg, max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, draw)
         );
       });
@@ -2268,21 +2266,20 @@ public:
   // with stream output at `targets`, the one that also gives the targets their scratch
   static void
   TessellationDispatchMarshal(
-      ArgumentEncodingContext &enc, WMT::Buffer args, uint64_t args_va, uint32_t args_offset, uint32_t control_points,
+      ArgumentEncodingContext &enc, uint64_t args_va, uint32_t args_offset, uint32_t control_points,
       const auto &dispatch, uint64_t max_object_threadgroups, uint64_t targets
   ) {
     auto patch_per_group = 32 / enc.tess_threads_per_patch;
     auto encoder = enc.currentRenderEncoder();
     if (targets)
       enc.encodeGSDispatchArgumentsMarshal(
-          args, args_va, args_offset, 1, dispatch.gpu_buffer, dispatch.gpu_address, dispatch.offset,
-          max_object_threadgroups, enc.tess_parts, 0, targets, encoder->so_workload_invocations, control_points,
-          patch_per_group, encoder->so_workloads
+          args_va, args_offset, 1, dispatch.gpu_address, dispatch.offset, max_object_threadgroups, enc.tess_parts, 0,
+          targets, encoder->so_workload_invocations, control_points, patch_per_group, encoder->so_workloads
       );
     else
       enc.encodeTSDispatchArgumentsMarshal(
-          args, args_va, args_offset, control_points, patch_per_group, enc.tess_parts, dispatch.gpu_buffer,
-          dispatch.gpu_address, dispatch.offset, max_object_threadgroups
+          args_va, args_offset, control_points, patch_per_group, enc.tess_parts, dispatch.gpu_address, dispatch.offset,
+          max_object_threadgroups
       );
   }
 
@@ -2329,11 +2326,8 @@ public:
       auto unused = enc.allocateTempBuffer1(sizeof(uint32_t), 4);
       DrawAutoArgumentsMarshal task{};
       auto [counter, counter_offset] = enc.access<PipelineStage::Vertex>(filled, vertices);
-      task.filled_buffer = counter->buffer();
       task.filled_va = counter->gpuAddress() + counter_offset;
-      task.draw_arguments_buffer = arguments.gpu_buffer;
       task.draw_arguments_va = arguments.gpu_address + arguments.offset;
-      task.warps_buffer = unused.gpu_buffer;
       task.warps_va = unused.gpu_address + unused.offset;
       task.offset = offset;
       task.stride = stride;
@@ -2361,8 +2355,8 @@ public:
         auto grids = dispatch.offset + parts * 8;
         task.vertex_count_per_warp = vertex_increment_per_warp;
         enc.encodeGSDispatchArgumentsMarshal(
-            arguments.gpu_buffer, arguments.gpu_address, arguments.offset, vertex_increment_per_warp,
-            dispatch.gpu_buffer, dispatch.gpu_address, grids, max_part, parts, dispatch.gpu_address + dispatch.offset
+            arguments.gpu_address, arguments.offset, vertex_increment_per_warp, dispatch.gpu_address, grids, max_part,
+            parts, dispatch.gpu_address + dispatch.offset
         );
         auto draw = [&] {
           auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_geometry_draw_indirect>();
@@ -2381,7 +2375,6 @@ public:
           auto targets = enc.encodeStreamOutputDraw(
               std::max(max_warps, 1u), 1, vertex_per_warp * encoder->so_geometry_instances, draw
           );
-          task.warps_buffer = encoder->so_targets;
           task.warps_va = targets + offsetof(SM50_STREAM_OUTPUT_TARGETS, warps);
         } else {
           draw();
@@ -2401,8 +2394,8 @@ public:
           cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
         };
         TessellationDispatchMarshal(
-            enc, arguments.gpu_buffer, arguments.gpu_address, arguments.offset, ControlPointCount, dispatch,
-            max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, draw)
+            enc, arguments.gpu_address, arguments.offset, ControlPointCount, dispatch, max_object_threadgroups,
+            TessellationStreamOutput(enc, 0, 0, draw)
         );
       } else {
         ordinary(enc);
@@ -7338,7 +7331,9 @@ public:
         tex_info.type = WMTTextureType2D;
         tex_info.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
         tex_info.options = WMTResourceStorageModePrivate;
-        scaler_entry.mv_downscaled = new Texture(tex_info, this->ctx_->device->GetMTLDevice());
+        scaler_entry.mv_downscaled = new Texture(
+            tex_info, this->ctx_->device->GetMTLDevice(), this->ctx_->device->GetMullionDevice().residency()
+        );
         mv_downscaled = scaler_entry.mv_downscaled;
         Flags<TextureAllocationFlag> flags;
         flags.set(TextureAllocationFlag::GpuPrivate);
@@ -7478,7 +7473,8 @@ public:
       context_flag(context_flag),
       cmdlist_pool(pPool),
       staging_allocator({pDevice->GetMTLDevice(), WMTResourceOptionCPUCacheModeWriteCombined |
-                                       WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeManaged, false
+                                       WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeManaged,
+                                       false, nullptr
       }),
       cpu_command_allocator({}) {};
 

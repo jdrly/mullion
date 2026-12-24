@@ -493,17 +493,6 @@ public:
   }
 
   void
-  useResource(Resource resource, WMTResourceUsage usage, WMTRenderStages stages) {
-    struct wmtcmd_render_useresource cmd;
-    cmd.type = WMTRenderCommandUseResource;
-    cmd.next.set(nullptr);
-    cmd.resource = resource;
-    cmd.usage = usage;
-    cmd.stages = stages;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  };
-
-  void
   setRenderPipelineState(RenderPipelineState pso) {
     struct wmtcmd_render_setpso cmd;
     cmd.type = WMTRenderCommandSetPSO;

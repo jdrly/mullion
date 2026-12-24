@@ -299,7 +299,7 @@ public:
       const std::array<T, 4> &color, Buffer *buffer, BufferViewKey view, const BufferSlice &slice,
       UINT RectCount, const D3D12_RECT *pRects
   ) {
-    auto texel = Rc(new Buffer(sizeof(color), device_->GetMTLDevice()));
+    auto texel = Rc(new Buffer(sizeof(color), device_->GetMTLDevice(), nullptr));
     texel->rename(texel->allocate({}));
     SimpleCommandContext<MTLD3D12CommandAllocatorImpl> ctx{*this};
     if (!sparse_clear_pso_)

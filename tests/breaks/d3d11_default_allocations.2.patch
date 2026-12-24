@@ -1,8 +1,8 @@
 # resource buffer creations are absent from the profile
 --- a/src/mullion/mullion_buffer.cpp
 +++ b/src/mullion/mullion_buffer.cpp
-@@ -48,7 +48,7 @@
-     info_.memory.set(placed_buffer);
+@@ -51,7 +51,7 @@
+     info_.memory.set(memory_.get());
    }
    obj_ = device.newBuffer(info_);
 -  if (diag::profile && obj_)
