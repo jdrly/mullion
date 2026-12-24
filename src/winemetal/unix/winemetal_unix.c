@@ -6163,8 +6163,11 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   // buffers, drawables' textures and uploaded bytes that passes use beside them. `recent` is the allocations last
   // asked about, by address: a pass binds the same few for each of its draws
   id<MTLResidencySet> residency;
+  // the queue has the application's set attached, so the buffer's own does without what passes name of it
+  // (metal4_application)
+  bool queue_resident;
   NSMutableSet *allocations;
-  id recent[512];
+  uintptr_t recent[512];
   NSMutableSet *objects;
   id<MTLBuffer> bytes;
   uint64_t bytes_used;
@@ -6374,19 +6377,38 @@ API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAll
   if (!resource)
     return;
   uintptr_t h = (uintptr_t)resource;
-  id *recent = &state->recent[((h >> 4) ^ (h >> 13)) & 511];
-  if (*recent == resource)
+  uintptr_t *recent = &state->recent[((h >> 4) ^ (h >> 13)) & 511];
+  if (*recent == h)
     return;
-  *recent = resource;
+  *recent = h;
   if (![state->allocations containsObject:resource]) {
     [state->allocations addObject:resource];
     [state->residency addAllocation:resource];
   }
 }
 
+// a buffer or texture of the application's, or one Mullion keeps in the application's set. where the queue has that
+// set, the resource is only kept alive, and `recent` has it with its low bit set: a later metal4_resident of it still
+// adds it
+static void
+API_AVAILABLE(macos(26.0)) metal4_application(MullionMetal4Buffer *state, id<MTLAllocation> resource) {
+  if (!state->queue_resident) {
+    metal4_resident(state, resource);
+    return;
+  }
+  if (!resource)
+    return;
+  uintptr_t h = (uintptr_t)resource;
+  uintptr_t *recent = &state->recent[((h >> 4) ^ (h >> 13)) & 511];
+  if ((*recent & ~(uintptr_t)1) == h)
+    return;
+  *recent = h | 1;
+  [state->objects addObject:resource];
+}
+
 static MTLGPUAddress
 API_AVAILABLE(macos(26.0)) metal4_address(MullionMetal4Buffer *state, obj_handle_t buffer) {
-  metal4_resident(state, (id<MTLBuffer>)buffer);
+  metal4_application(state, (id<MTLBuffer>)buffer);
   return [(id<MTLBuffer>)buffer gpuAddress];
 }
 
@@ -6477,6 +6499,7 @@ API_AVAILABLE(macos(26.0)) metal4_bytes(
       return;
     }
     [owner->objects addObject:buffer];
+    metal4_resident(owner, buffer);
     [buffer release];
     owner->bytes = buffer;
     at = 0;
@@ -6490,7 +6513,7 @@ static void
 API_AVAILABLE(macos(26.0)) metal4_texture(
     MullionMetal4Encoder *state, unsigned stage, obj_handle_t texture, unsigned index
 ) {
-  metal4_resident(state->owner, (id<MTLTexture>)texture);
+  metal4_application(state->owner, (id<MTLTexture>)texture);
   [metal4_table(state, stage) setTexture:[(id<MTLTexture>)texture gpuResourceID] atIndex:index];
   state->owner->textures_set[stage] = MAX(state->owner->textures_set[stage], index + 1);
 }
@@ -6547,7 +6570,9 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       return STATUS_SUCCESS;
     }
     [state->buffer beginCommandBufferWithAllocator:state->allocator];
-    [state->buffer useResidencySet:(id<MTLResidencySet>)p->residency];
+    state->queue_resident = !p->residency;
+    if (p->residency)
+      [state->buffer useResidencySet:(id<MTLResidencySet>)p->residency];
     [state->buffer useResidencySet:state->residency];
     p->ret = (obj_handle_t)state;
   }
@@ -6745,11 +6770,11 @@ _MTL4CommandBuffer_encoder(void *obj) {
       }
 
       for (unsigned i = 0; i < sizeof(info->colors) / sizeof(info->colors[0]); i++) {
-        metal4_resident(owner, (id<MTLTexture>)info->colors[i].texture);
-        metal4_resident(owner, (id<MTLTexture>)info->colors[i].resolve_texture);
+        metal4_application(owner, (id<MTLTexture>)info->colors[i].texture);
+        metal4_application(owner, (id<MTLTexture>)info->colors[i].resolve_texture);
       }
-      metal4_resident(owner, (id<MTLTexture>)info->depth.texture);
-      metal4_resident(owner, (id<MTLTexture>)info->stencil.texture);
+      metal4_application(owner, (id<MTLTexture>)info->depth.texture);
+      metal4_application(owner, (id<MTLTexture>)info->stencil.texture);
       metal4_resident(owner, (id<MTLBuffer>)info->visibility_buffer);
       state->encoder = [[owner->buffer renderCommandEncoderWithDescriptor:descriptor] retain];
       [descriptor release];
@@ -6803,7 +6828,8 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
     MullionMetal4Encoder *state = (MullionMetal4Encoder *)p->handle;
     if (!state)
       return STATUS_SUCCESS;
-    if (state->samples.sample_buffer) {
+    // a pass sampled only at its start, as the one before a scaler is (flushCommands), has no end to sample
+    if (state->samples.sample_buffer && state->samples.end_of_encoder_sample_index != MTLCounterDontSample) {
       if (state->render) {
         if (SamplesVertexStage(&state->samples))
           [(id<MTL4RenderCommandEncoder>)state->encoder
@@ -6825,8 +6851,8 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
         state->owner->stamp_heap = state->samples.sample_buffer;
         state->owner->stamp_index = state->samples.end_of_encoder_sample_index;
       }
-      state->samples.sample_buffer = 0;
     }
+    state->samples.sample_buffer = 0;
     if (state->render) {
       MullionMetal4Buffer *owner = state->owner;
       for (unsigned stage = 0; stage < Metal4ComputeBinding; stage++) {
@@ -7314,6 +7340,16 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
       metal4_bytes(state, Metal4FragmentBinding, body->bytes.ptr, body->length, body->index);
       break;
     }
+    case WMTRenderCommandSetVertexBytes: {
+      struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
+      metal4_bytes(state, Metal4VertexBinding, body->bytes.ptr, body->length, body->index);
+      break;
+    }
+    case WMTRenderCommandSetMeshBytes: {
+      struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
+      metal4_bytes(state, Metal4MeshBinding, body->bytes.ptr, body->length, body->index);
+      break;
+    }
     case WMTRenderCommandSetFragmentTexture: {
       struct wmtcmd_render_settexture *body = (struct wmtcmd_render_settexture *)next;
       metal4_texture(state, Metal4FragmentBinding, body->texture, body->index);
@@ -7426,7 +7462,7 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     }
     case WMTRenderCommandDrawIndexedIndirect: {
       struct wmtcmd_render_draw_indexed_indirect *body = (struct wmtcmd_render_draw_indexed_indirect *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->index_buffer);
+      metal4_application(state->owner, (id<MTLAllocation>)body->index_buffer);
       [encoder
           drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
                       indexType:(MTLIndexType)body->index_type
@@ -7503,7 +7539,7 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     case WMTRenderCommandMullionGeometryDrawIndirect: {
       struct wmtcmd_render_mullion_geometry_draw_indirect *body =
           (struct wmtcmd_render_mullion_geometry_draw_indirect *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dispatch_args_buffer);
+      metal4_application(state->owner, (id<MTLAllocation>)body->dispatch_args_buffer);
       metal4_buffer(
           state, Metal4ObjectBinding, body->indirect_args_buffer, body->indirect_args_offset,
           SM50_BINDING_INDEX_INDIRECT_ARGUMENTS
@@ -7716,6 +7752,8 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
     }
     case WMTComputeCommandSetBuffer: {
       struct wmtcmd_compute_setbuffer *body = (struct wmtcmd_compute_setbuffer *)next;
+      // it may be a staging block, as a copy's source may (metal4_blit)
+      metal4_resident(state->owner, (id<MTLBuffer>)body->buffer);
       metal4_buffer(state, Metal4ComputeBinding, body->buffer, body->offset, body->index);
       break;
     }
@@ -7793,6 +7831,7 @@ static void
 API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
   id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
   state->blits |= next != NULL;
+  // a copy's source buffer may be a staging block, which no set of the queue's has: it is made resident here
   while (next && !state->owner->feedback.error) {
     switch ((enum WMTBlitCommandType)next->type) {
     default:
@@ -7800,7 +7839,7 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
       break;
     case WMTBlitCommandCopyFromBufferToBuffer: {
       struct wmtcmd_blit_copy_from_buffer_to_buffer *body = (struct wmtcmd_blit_copy_from_buffer_to_buffer *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
+      metal4_application(state->owner, (id<MTLAllocation>)body->dst);
       metal4_resident(state->owner, (id<MTLAllocation>)body->src);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
@@ -7811,7 +7850,7 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandCopyFromBufferToTexture: {
       struct wmtcmd_blit_copy_from_buffer_to_texture *body = (struct wmtcmd_blit_copy_from_buffer_to_texture *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
+      metal4_application(state->owner, (id<MTLAllocation>)body->dst);
       metal4_resident(state->owner, (id<MTLAllocation>)body->src);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
@@ -7827,7 +7866,7 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     case WMTBlitCommandCopyFromBufferToTextureWithBlitOption: {
       struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *body =
           (struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
+      metal4_application(state->owner, (id<MTLAllocation>)body->dst);
       metal4_resident(state->owner, (id<MTLAllocation>)body->src);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
@@ -7843,8 +7882,8 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandCopyFromTextureToBuffer: {
       struct wmtcmd_blit_copy_from_texture_to_buffer *body = (struct wmtcmd_blit_copy_from_texture_to_buffer *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      metal4_application(state->owner, (id<MTLAllocation>)body->dst);
+      metal4_application(state->owner, (id<MTLAllocation>)body->src);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                        sourceSlice:body->slice
                        sourceLevel:body->level
@@ -7859,8 +7898,8 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     case WMTBlitCommandCopyFromTextureToBufferWithBlitOption: {
       struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *body =
           (struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      metal4_application(state->owner, (id<MTLAllocation>)body->dst);
+      metal4_application(state->owner, (id<MTLAllocation>)body->src);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                        sourceSlice:body->slice
                        sourceLevel:body->level
@@ -7875,8 +7914,8 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandCopyFromTextureToTexture: {
       struct wmtcmd_blit_copy_from_texture_to_texture *body = (struct wmtcmd_blit_copy_from_texture_to_texture *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      metal4_application(state->owner, (id<MTLAllocation>)body->dst);
+      metal4_application(state->owner, (id<MTLAllocation>)body->src);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                    sourceSlice:body->src_slice
                    sourceLevel:body->src_level
@@ -7890,7 +7929,7 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandGenerateMipmaps: {
       struct wmtcmd_blit_generate_mipmaps *body = (struct wmtcmd_blit_generate_mipmaps *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->texture);
+      metal4_application(state->owner, (id<MTLAllocation>)body->texture);
       [encoder generateMipmapsForTexture:(id<MTLTexture>)body->texture];
       break;
     }
@@ -7906,7 +7945,7 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandFillBuffer: {
       struct wmtcmd_blit_fillbuffer *body = (struct wmtcmd_blit_fillbuffer *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->buffer);
+      metal4_application(state->owner, (id<MTLAllocation>)body->buffer);
       [encoder fillBuffer:(id<MTLBuffer>)body->buffer range:NSMakeRange(body->offset, body->length) value:body->value];
       break;
     }
@@ -7919,8 +7958,8 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandCopyTexture: {
       struct wmtcmd_blit_copy_texture *body = (struct wmtcmd_blit_copy_texture *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      metal4_application(state->owner, (id<MTLAllocation>)body->dst);
+      metal4_application(state->owner, (id<MTLAllocation>)body->src);
       [encoder copyFromTexture:(id<MTLTexture>)body->src toTexture:(id<MTLTexture>)body->dst];
       break;
     }

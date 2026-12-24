@@ -230,7 +230,7 @@ struct DebugGroups {
   // closes the groups the path is not in, and opens its events that are not open; "" closes all
   template <typename CommandBuffer>
   void
-  Enter(CommandBuffer cmdbuf, std::string_view path) {
+  Enter(CommandBuffer &&cmdbuf, std::string_view path) {
     size_t kept = 0;
     for (size_t end; (end = open.find(kEventEnd, kept)) != open.npos; kept = end + 1)
       if (path.compare(kept, end + 1 - kept, open, kept, end + 1 - kept))

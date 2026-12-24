@@ -1147,6 +1147,12 @@ public:
   waitForEvent(Event event, uint64_t value) {
     MTL4CommandQueue_event(handle, event.handle, value, true);
   }
+
+  // MTL4CommandQueue has the method under MTLCommandQueue's name
+  void
+  addResidencySet(ResidencySet residency_set) {
+    MTLCommandQueue_addResidencySet(handle, residency_set.handle);
+  }
 };
 
 class CommandQueue : public Object {

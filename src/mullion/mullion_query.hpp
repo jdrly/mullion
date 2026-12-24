@@ -3,6 +3,7 @@
 #include "Metal.hpp"
 #include "mullion_diag.hpp"
 #include "mullion_buffer.hpp"
+#include "mullion_metal4.hpp"
 #include "rc/util_rc_ptr.hpp"
 #include "wsi_platform.hpp"
 #include <algorithm>
@@ -250,7 +251,7 @@ private:
 };
 
 // the timestamp queries a chunk ended, in order. a query ends no pass to sample the GPU's clock: one that ended before
-// the chunk's first encoder reads when the GPU started the command buffer, a later one when it finished it
+// the chunk's first encoder reads when the GPU started the chunk's command buffers, a later one when it finished them
 struct TimestampMarks {
   std::vector<Rc<TimestampQuery>> queries;
   size_t before_encoders = 0;
@@ -258,20 +259,20 @@ struct TimestampMarks {
 
 class TimestampReadback {
 public:
-  TimestampReadback(WMT::CommandBuffer cmdbuf, TimestampMarks &&marks, uint64_t &latest) :
-      cmdbuf_(cmdbuf),
-      marks_(std::move(marks)),
-      latest_(latest) {}
+  TimestampReadback(TimestampMarks &&marks, uint64_t &latest) : marks_(std::move(marks)), latest_(latest) {}
 
   ~TimestampReadback() {
-    const HRESULT status = cmdbuf_.status() == WMTCommandBufferStatusCompleted ? S_OK : E_FAIL;
-    const uint64_t start = cmdbuf_.gpuStartTime(), end = cmdbuf_.gpuEndTime();
     for (size_t i = 0; i < marks_.queries.size(); i++) {
       // the GPU may start a command buffer before it finishes the one before it
-      if (status == S_OK)
-        latest_ = std::max(latest_, i < marks_.before_encoders ? start : end);
-      marks_.queries[i]->issue(status, latest_);
+      latest_ = std::max(latest_, i < marks_.before_encoders ? gpu_.start : gpu_.end);
+      marks_.queries[i]->issue(gpu_.start ? S_OK : E_FAIL, latest_);
     }
+  }
+
+  // the chunk's work has completed. without this, or with no time, the queries fail
+  void
+  Completed(const GpuSpan &gpu) {
+    gpu_ = gpu;
   }
 
   TimestampReadback(const TimestampReadback &) = delete;
@@ -283,7 +284,7 @@ public:
   }
 
 private:
-  WMT::CommandBuffer cmdbuf_;
+  GpuSpan gpu_;
   TimestampMarks marks_;
   uint64_t &latest_;
 };

@@ -10,4 +10,4 @@
 -  discard_last_ = nullptr;
    encoder_count_ = 0;
  
-   cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
+   if constexpr (Metal4)
