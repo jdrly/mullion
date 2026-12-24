@@ -73,6 +73,9 @@ Direct3D 12 uses too (`src/mullion/mullion_residency.hpp`).
 
 - A buffer or texture is in the set from its creation until its last reference goes, which the last chunk using it
   holds until the GPU has completed it. The Metal object lives on until the set's commit that takes it out.
+- A freed buffer of up to 4 MiB with memory of its own stays in the set and serves the next buffer of its options and
+  size, rounded up to a power of two, so frames that make the same buffers again change nothing in the set. A device
+  keeps up to 64 MiB of them, and past that the one kept longest leaves (`src/mullion/mullion_buffer_pool.hpp`).
 - Changes are committed right before a command buffer is, and only when there are any.
 - Residency never ordered anything: fences and barriers between passes still do.
 - A Metal 4 command buffer has a small set of its own for what isn't in the device's: pipelines, visibility buffers,
