@@ -1060,8 +1060,8 @@ into `swtor-on-mac`, so two of them can each pass and still break each other. Th
   - *Where they run.* The breaks of a portable test run on Linux, each in one of four copies of the checkout, and all
     others on macOS in the build's own checkout, through meson: 80 and 46 today. `breaks.py check` prints the count.
     Before either job runs a break, it requires every break file to belong to one of the two, so a patch for a test
-    nobody knows fails both jobs. Each job then names the breaks that ran and failed their test, and `Publish` starts
-    only if the two lists together hold every selected break. One test is left out by name: `host_metal4_parts` runs
+    nobody knows fails both jobs. Each job then names the breaks that ran and failed their test, and `Publish`
+    packs and uploads only if the two lists together hold every selected break. One test is left out by name: `host_metal4_parts` runs
     Metal 4 command buffers on the GPU, which the runners have none of, so its four breaks are run on the rented M1,
     with and without Metal's validation ([gate.md § 2b](gate.md#2b-what-validation-cant-see-an-argument-table-slot-nobody-bound)).
   - *Which ones.* A push runs all of them. A pull request runs those its changed files (`--no-renames`, since its
