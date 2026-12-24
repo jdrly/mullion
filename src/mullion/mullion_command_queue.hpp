@@ -200,6 +200,16 @@ private:
   // MULLION_PRESENT_SPLIT=1: the present pass gets a command buffer of its own (SplitForPresent)
   const bool present_split_;
   WMT::Reference<WMT::CommandQueue> commandQueue;
+  // MULLION_RESIDENCY_SET=1: the device's residency set, which commandQueue has; null without it
+  gw2::DeviceResidency *residency_ = nullptr;
+
+  // of the encode thread: commits a command buffer of commandQueue, after what its commands added to the residency set
+  void Commit(WMT::CommandBuffer cmdbuf);
+
+  // MULLION_STATS=1: the RESIDENCY and DEPS lines, each window, as a frame's last chunk ends one
+  void LogEncodeTotals();
+  uint64_t logged_frames_ = 0;
+  std::chrono::steady_clock::time_point logged_ = std::chrono::steady_clock::now();
 
   obj_handle_t shared_event_listener;
   mullion::thread event_listener_thread;
