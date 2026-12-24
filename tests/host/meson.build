@@ -74,6 +74,10 @@ test('host_metal4', executable('host_metal4',
 # which depth-stencil planes a D3D11 render pass attaches (mullion_pass_planes.hpp)
 test('host_pass_planes', executable('host_pass_planes', 'pass_planes.cpp', override_options : ['cpp_std=c++20'],
                                     native : true), suite : 'host')
+# which draw d3d11.metalSpatialUpscale takes for the stretch of a game's 3D scene, and the upscalers kept for it
+# (d3d11_subsample.hpp)
+test('host_subsample', executable('host_subsample', 'subsample.cpp', override_options : ['cpp_std=c++20'],
+                                  native : true), suite : 'host')
 # which clears a render pass takes and what they wait for (ArgumentEncodingContext::checkEncoderRelation), and the order of
 # an encoder's commands (flushCommands), with the bridge faked as far as these call it: what else mullion_context.cpp
 # needs goes with its unused functions

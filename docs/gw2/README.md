@@ -17,6 +17,8 @@ My decisions are in [`adr/`](adr/README.md).
 - A Direct3D 11 timestamp query reads its command buffers' GPU time, below.
 - A Direct3D 11 device keeps its memory resident in one `MTLResidencySet`, below.
 - A Direct3D 11 render pass attaches only the depth and stencil planes its draws use, below.
+- `d3d11.metalSpatialUpscale` upscales the game's 3D scene and leaves its UI alone, below. Upstream's upscales the
+  whole frame.
 - A swap chain whose window is a click-through overlay (`WS_EX_LAYERED` and `WS_EX_TRANSPARENT`, as Blish HUD's) keeps
   its Metal layer see-through. Upstream makes every layer opaque.
 - Only `MULLION_*` variables and `mullion.conf` configure it. Upstream also reads the `DXMT_*` names and `dxmt.conf`.
@@ -37,8 +39,8 @@ the commands into Metal 4 encoders as it does for Direct3D 12.
   waits right after that present.
 - **A present that fails can't block the queue.** Without a drawable its command buffer still signals. After a GPU
   error the thread that finishes chunks signals what is missing.
-- **MetalFX runs in Metal 3 command buffers too**, and the queue waits for each. My upscaled swap chains and the
-  temporal scaler are both made for Metal 3.
+- **MetalFX runs in Metal 3 command buffers too**, and the queue waits for each. The spatial and temporal scalers are
+  made for Metal 3.
 - **Render, clear and resolve passes wait before all stages and update their fences after all of them.** With the fences
   of single stages, Metal 4 hung an M2 in my DXMT fork. Vertex work can overlap the previous pass less than on Metal 3.
 - A Metal 4 command buffer can't signal or wait for an event inside, so a chunk has one more command buffer for each.
@@ -102,6 +104,28 @@ Pipelines are made for the planes of the pass they draw in, so a state drawn wit
 that needs a plane its pass left out ends that pass and starts another. That is one pass more than upstream has, and
 only where a pass begins with draws that use less than later ones. In a command list, and after one ran, the first
 pass of each depth-stencil view attaches all its planes: a clear it can't see may be waiting.
+
+## MetalFX for the 3D scene
+
+With Render Sampling: Subsample, GW2 renders its 3D scene below the window's resolution, stretches it to full size with
+one draw, and draws the UI over that. With `d3d11.metalSpatialUpscale = True` in `mullion.conf`, that draw samples
+MetalFX's spatial upscale of the scene instead of the scene itself (`src/d3d11/d3d11_subsample.hpp`). The UI is drawn
+after it at full resolution, so its text and icons stay sharp. The option is off by default, and at Render Sampling:
+Native there is nothing for it to do.
+
+- **What counts as the stretch:** a draw of one instance and up to 6 vertices or indices, without blending, over the
+  whole of a target of the swap chain's size. Its pixel shader reads one texture, one the game renders to, which is
+  smaller by the same factor on both axes, up to 4.
+- **The draw stays the game's.** Only the texture it samples is another one, for that draw. Its geometry, scissor, write
+  mask and depth state apply as before, and the state the game reads back doesn't change.
+- **A scaler and its full-size output are kept** for each size and format of the scene, at most four, and go when the
+  swap chain's size changes. At 3840x2160 an output takes about 33 MB with 8 bits per channel.
+- **Without a scaler the game's own stretch stays.** The log says so once for each size and format. When it does
+  upscale, it has the line `MetalFX: upscaling the 3D scene from <size> to <size>`.
+- Only the immediate context looks for the draw, not command lists.
+
+`MULLION_METALFX_SPATIAL_SWAPCHAIN=1`, upstream's variable, still upscales whole frames. With it set, the option does
+nothing, so no frame is upscaled twice.
 
 ## Phase 1
 

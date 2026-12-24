@@ -21,6 +21,7 @@
  */
 
 #include "Metal.hpp"
+#include <bit>
 #include <d3d12.h>
 #include <deque>
 #include <span>
@@ -28,6 +29,7 @@
 #include "mullion_geometry.hpp"
 #include "d3d11_context.hpp"
 #include "d3d11_device_child.hpp"
+#include "d3d11_subsample.hpp"
 #include "d3d11_enumerable.hpp"
 #include "d3d11_interfaces.hpp"
 #include "util_hotpatch.h"
@@ -1512,6 +1514,7 @@ public:
     uint32_t ControlPointCount;
     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
       return;
+    UpscaledScene scene(this, VertexCount, 1);
     DrawCallStatus status = PreDraw<false>();
     if (status == DrawCallStatus::Invalid)
       return;
@@ -1553,6 +1556,7 @@ public:
     uint32_t ControlPointCount;
     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
       return;
+    UpscaledScene scene(this, IndexCount, 1);
     DrawCallStatus status = PreDraw<true>();
     if (status == DrawCallStatus::Invalid)
       return;
@@ -1606,6 +1610,7 @@ public:
     uint32_t ControlPointCount;
     if (!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
       return;
+    UpscaledScene scene(this, VertexCountPerInstance, InstanceCount);
     DrawCallStatus status = PreDraw<false>();
     if (status == DrawCallStatus::Invalid)
       return;
@@ -1653,6 +1658,7 @@ public:
     uint32_t ControlPointCount;
     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
       return;
+    UpscaledScene scene(this, IndexCountPerInstance, InstanceCount);
     DrawCallStatus status = PreDraw<true>();
     if (status == DrawCallStatus::Invalid)
       return;
@@ -4060,6 +4066,178 @@ public:
       within = outer;
     }
   };
+  struct SceneUpscaler {
+    Rc<SpatialScaler> scaler; // null where MetalFX makes none
+    Rc<Texture> output;
+  };
+  SubsampleScaling<SceneUpscaler> subsample_;
+
+  // the draw that stretches a game's 3D scene over the swap chain's size (SubsampleScaling) samples MetalFX's upscale
+  // of the scene instead, bound in its place for this draw. the draw itself stays the game's, with its geometry,
+  // scissor, blend and depth-stencil state, and the state the context answers with never changes
+  struct UpscaledScene {
+    MTLD3D11DeviceContextImplBase *context;
+    int slot = -1;
+    UpscaledScene(MTLD3D11DeviceContextImplBase *context, uint32_t vertices, uint32_t instances) : context(context) {
+      if (unlikely(context->subsample_.Enabled()) && vertices <= 6 && instances == 1)
+        slot = context->BindUpscaledScene();
+    }
+    UpscaledScene(const UpscaledScene &) = delete;
+    ~UpscaledScene() {
+      if (slot >= 0)
+        context->BindSceneTexture(slot, context->state_.ShaderStages[PipelineStage::Pixel].SRVs[slot].SRV->texture(),
+                                  context->state_.ShaderStages[PipelineStage::Pixel].SRVs[slot].SRV->viewId());
+    }
+  };
+
+  void
+  BindSceneTexture(unsigned slot, Rc<Texture> &&texture, uint64_t view) {
+    EmitST([=, texture = std::move(texture)](ArgumentEncodingContext &enc) mutable {
+      enc.bindTexture<PipelineStage::Pixel>(slot, forward_rc(texture), view);
+    });
+    state_.ShaderStages[PipelineStage::Pixel].SRVs.set_dirty(slot);
+  }
+
+  // the pixel shader's texture slot the upscale is bound to, or -1 for a draw that isn't the scene's
+  int
+  BindUpscaledScene() {
+    auto topology = state_.InputAssembler.Topology;
+    if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)
+      return -1;
+    auto &om = state_.OutputMerger;
+    if (!om.NumRTVs || !om.RTVs[0] || !state_.Rasterizer.NumViewports)
+      return -1;
+    for (unsigned i = 1; i < om.NumRTVs; i++)
+      if (om.RTVs[i])
+        return -1;
+    if (!state_.ShaderStages[PipelineStage::Vertex].Shader || state_.ShaderStages[PipelineStage::Geometry].Shader ||
+        state_.ShaderStages[PipelineStage::Hull].Shader)
+      return -1;
+    auto PS = GetManagedShader<PipelineStage::Pixel>();
+    if (!PS)
+      return -1;
+    // one texture, sampled: a shader without a sampler fetches texels by index, which the upscale has others at
+    const auto &reflection = PS->reflection();
+    if (reflection.SRVSlotMaskHi || !std::has_single_bit(reflection.SRVSlotMaskLo) || !reflection.SamplerSlotMask ||
+        reflection.UAVSlotMask)
+      return -1;
+    unsigned slot = std::countr_zero(reflection.SRVSlotMaskLo);
+    auto &srvs = state_.ShaderStages[PipelineStage::Pixel].SRVs;
+    if (!srvs.test_bound(slot))
+      return -1;
+    auto srv = srvs[slot].SRV.ptr();
+    auto source = srv->texture();
+    if (!source)
+      return -1;
+
+    const auto &target = om.RTVs[0]->description();
+    const auto &viewport = state_.Rasterizer.viewports[0];
+    TextureViewKey view = srv->viewId();
+    D3D11_BLEND_DESC1 blend{};
+    if (om.BlendState)
+      om.BlendState->GetDesc1(&blend);
+    if (!subsample_.Matches({
+            .target_width = target.Width,
+            .target_height = target.Height,
+            .target_samples = target.SampleCount,
+            .viewport_x = viewport.TopLeftX,
+            .viewport_y = viewport.TopLeftY,
+            .viewport_width = viewport.Width,
+            .viewport_height = viewport.Height,
+            .blended = blend.RenderTarget[0].BlendEnable || blend.RenderTarget[0].LogicOpEnable,
+            .source_width = source->width(view),
+            .source_height = source->height(view),
+            .source_mips = source->miplevelCount(),
+            .source_samples = source->sampleCount(),
+            .source_rendered = (srv->bindFlags() & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS)) != 0,
+        }) ||
+        source->textureType(view) != WMTTextureType2D)
+      return -1;
+
+    auto format = source->pixelFormat(view);
+    auto &upscaler = subsample_.Get(
+        source->width(view), source->height(view), format,
+        [&](uint32_t width, uint32_t height) {
+          return MakeSceneUpscaler(format, source->width(view), source->height(view), width, height);
+        }
+    );
+    if (!upscaler.scaler)
+      return -1;
+
+    PrepareTextureUse({source});
+    InvalidateCurrentPass();
+    UseWrappedView(srv, false);
+    EmitOP([source, view, output = upscaler.output, scaler = upscaler.scaler](ArgumentEncodingContext &enc) mutable {
+      auto &info = enc.currentFrameStatistics().last_scaler_info;
+      info.type = ScalerType::Spatial;
+      info.input_width = source->width(view);
+      info.input_height = source->height(view);
+      info.output_width = output->width();
+      info.output_height = output->height();
+      enc.upscale(source, view, output, scaler);
+    });
+    BindSceneTexture(slot, Rc<Texture>(upscaler.output), upscaler.output->fullView);
+    return slot;
+  }
+
+  SceneUpscaler
+  MakeSceneUpscaler(WMTPixelFormat format, uint32_t width, uint32_t height, uint32_t to_width, uint32_t to_height) {
+    WMTFXSpatialScalerInfo info{};
+    switch (format) {
+    case WMTPixelFormatRGBA8Unorm:
+    case WMTPixelFormatRGBA8Unorm_sRGB:
+    case WMTPixelFormatBGRA8Unorm:
+    case WMTPixelFormatBGRA8Unorm_sRGB:
+    case WMTPixelFormatRGB10A2Unorm:
+      break;
+    case WMTPixelFormatRG11B10Float:
+    case WMTPixelFormatRGBA16Float:
+      info.hdr = true;
+      break;
+    default:
+      WARN("MetalFX: the 3D scene's format ", format, " is not upscaled");
+      return {};
+    }
+    info.color_format = format;
+    info.output_format = format;
+    info.input_width = width;
+    info.input_height = height;
+    info.output_width = to_width;
+    info.output_height = to_height;
+    Rc<SpatialScaler> scaler = new SpatialScaler(device->GetMTLDevice(), info);
+    if (!scaler->scaler()) {
+      WARN("MetalFX made no scaler from ", width, "x", height, " to ", to_width, "x", to_height,
+           ": the game's own stretch stays");
+      return {};
+    }
+
+    WMTTextureInfo texture{};
+    texture.width = to_width;
+    texture.height = to_height;
+    texture.depth = 1;
+    texture.array_length = 1;
+    texture.mipmap_level_count = 1;
+    texture.pixel_format = format;
+    texture.sample_count = 1;
+    texture.type = WMTTextureType2D;
+    texture.usage =
+        WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite | WMTTextureUsageRenderTarget);
+    texture.options = WMTResourceStorageModePrivate;
+    Rc<Texture> output = new Texture(texture, device->GetMTLDevice(), device->GetMullionDevice().residency());
+    Flags<TextureAllocationFlag> flags;
+    flags.set(TextureAllocationFlag::GpuPrivate);
+    auto allocation = output->allocate(flags);
+    if (!allocation->texture()) {
+      WARN("MetalFX: out of memory for a scene of ", to_width, "x", to_height);
+      return {};
+    }
+    output->rename(std::move(allocation));
+    Logger::info(str::format(
+        "MetalFX: upscaling the 3D scene from ", width, "x", height, " to ", to_width, "x", to_height
+    ));
+    return {std::move(scaler), std::move(output)};
+  }
+
   // the state object the context's state was last taken from (SwapDeviceContextState)
   Com<MTLD3D11DeviceContextState, false> context_state_;
   bool within_predicated_operation_ = false;
