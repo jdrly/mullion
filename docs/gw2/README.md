@@ -10,7 +10,8 @@ My decisions are in [`adr/`](adr/README.md).
 ## The build
 
 `.github/workflows/gw2.yml` builds every pull request into `gw2-on-mac` and every push to it, unless the change
-touches only `*.md` files and `docs/`. One Mac builds both trees of one commit against the Wine files of the
+touches only `*.md` files and `docs/`. The unit tests in `tests/gw2/` run on Linux for every change, and a push
+whose tests fail publishes nothing. A new `.cpp` file there is run without being listed anywhere. One Mac builds both trees of one commit against the Wine files of the
 engine's `-dev` archive (`MACH9_VERSION` and `MACH9_SHA256` in the workflow, the same pin as `jdrly/dxmt`'s
 `gw2-on-mac`):
 
@@ -42,6 +43,28 @@ The first line is `git describe`. The others start with their name:
 - `AIRCONV_VERSION:` upstream's hand-raised number for the shader converter.
 - `MULLION_CODEGEN_ID:` the converter's id, below.
 - `toolchain:` and `built:` what built it, and the run.
+
+## The switches
+
+What I add to Direct3D 11 for GW2 sits behind environment variables, and all of it is off by default. `1` turns a
+switch on and any other value leaves it off, except where the table says otherwise. I set them before the game starts:
+a change while it runs does nothing for most of them.
+
+| Switch | Values | What it does |
+|---|---|---|
+| `MULLION_REMOTE_LAYER` | `1` | Asks Mach9's `winemac.drv` for a layer when the window belongs to another process or sits inside another process's window, as Steam's web helper and CEF draw. Without Mach9's two calls for it, nothing changes. |
+| `MULLION_PIN_MODULE` | `1` | Keeps `d3d11.dll` and the `dxgi.dll` it imports loaded until the process ends, so a `FreeLibrary` can't unload code a worker thread still runs. |
+| `MULLION_RELEASE_POOL` | `1` | Gives the last release of a Metal object an autorelease pool of its own. Without one, what Apple's drivers autorelease there stays for as long as the thread lives. |
+| `MULLION_LAYER_ALPHA` | `1` | Makes the window's layer transparent where the frame's alpha is, for overlays such as Blish HUD. |
+| `MULLION_GETDATA_SKIP_FLUSH` | `1` | Answers a `D3D11_QUERY_TIMESTAMP_DISJOINT` at once, so it ends no render pass and splits no command buffer, whether the immediate context or a command list ended it. It works only with `d3d11.timestampQueries = False` in `mullion.conf`. |
+| `MULLION_STATS` | `1` | Logs `STATS`, `ENCODE`, `PRESENT`, `GPU` and `COMPILE` lines every 2 seconds. `COMPILE` counts the encode thread's waits for graphics, geometry, tessellation and compute pipelines. It also turns on the two switches below, unless I set them otherwise. |
+| `MULLION_HITCH_MS` | milliseconds, `0` for none | Logs a `HITCH` line for each frame that takes at least this long. Not set, it is `50` with `MULLION_STATS=1` and `0` without. |
+| `MULLION_SESSION_HEADER` | `1`, `0` | Logs one `SESSION` line with the version and the settings at the first Present. `1` writes it without `MULLION_STATS`, `0` leaves it out with it. |
+| `MULLION_MAP_FAST` | `1` | Updates a dynamic buffer through `UpdateSubresource` in one call on the immediate context, instead of through a map. |
+| `MULLION_DEPTH_COMPRESS` | `1` | Makes depth targets without Metal's format view, which keeps their lossless compression. One with a stencil plane moves to a texture with the format view when something first reads its stencil. |
+| `MULLION_ELIDE_UNUSED_DS` | `1` | Leaves the depth stencil target out of a render pass of the immediate context that has a color target and whose draws neither test nor write depth or stencil. The pass runs as before until its pipelines are compiled for that. It also stops storing planes such a pass doesn't use when the next command clears them. |
+| `MULLION_ELIDE_UNUSED_STENCIL` | `1` | Does the same for the stencil plane alone, in passes that use the depth and not the stencil. |
+| `MULLION_SKIP_REBIND` | `1` | Doesn't bind a pipeline again when the render pass has it bound already. |
 
 ## The shader cache
 
@@ -82,6 +105,7 @@ lines I use.
 Checks that need no Mac:
 
 ```
+tests/gw2/run-unit.sh
 python3 -I tools/codegen_id.py --self-test
 python3 -I .github/gw2/switches.py --self-test
 actionlint
