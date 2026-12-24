@@ -22,6 +22,7 @@
 #include "d3d12_pipeline.hpp"
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
 #include "d3d12_deferred_pipeline.hpp"
+#include "mullion_shader_cache.hpp"
 #include "log/log.hpp"
 #include "util_env.hpp"
 #include <array>
@@ -305,7 +306,7 @@ public:
     hash.update(data + kHeaderSize, size - kHeaderSize);
     if (hash.final() != checksum)
       return FAIL(E_INVALIDARG);
-    if (version != AIRCONV_VERSION)
+    if (version != uint32_t(ShaderCacheVersion()))
       return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
     if (adapter != device_->GetGPUModel())
       return D3D12_ERROR_ADAPTER_NOT_FOUND;
@@ -433,7 +434,8 @@ public:
       memcpy(data_ptr + offset, value, bytes);
       offset += bytes;
     };
-    uint32_t version = AIRCONV_VERSION;
+    // the hash's low half: another converter's shaders have the same keys, so its library is refused whole
+    uint32_t version = uint32_t(ShaderCacheVersion());
     uint64_t adapter = device_->GetGPUModel();
     write(kMagic, sizeof(kMagic)), write(&version, sizeof(version)), write(&adapter, sizeof(adapter));
     offset = kHeaderSize;

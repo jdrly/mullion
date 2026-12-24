@@ -13,9 +13,6 @@
 
 namespace mullion {
 
-// what D3D12's pipeline archives are named by. the shader store has ShaderCacheVersion
-constexpr int kMullionShaderCacheVersion = AIRCONV_VERSION;
-
 inline auto
 PixelShaderOutputFormats(
     const MTL_PIXEL_SHADER_REFLECTION &shader, std::span<const WMTPixelFormat> formats, bool dual
@@ -50,8 +47,8 @@ PixelShaderOutputFormats(
 // with MULLION_SHADER_CACHE=0
 std::string ShaderCacheDirectory();
 
-// the version the shader store is opened with, which names its file and its table: AIRCONV_VERSION in the top 16 bits,
-// and below it 48 bits of SHA-1 over the converter's codegen id (MULLION_CODEGEN_ID, tools/codegen_id.py) and the
+// the version the shader store is opened with, which names its file and its table, and D3D12's pipeline archives and
+// libraries: AIRCONV_VERSION in the top 16 bits, and below it 48 bits of SHA-1 over the converter's codegen id (MULLION_CODEGEN_ID, tools/codegen_id.py) and the
 // macOS version. another converter, LLVM, Metal compiler or macOS finds none of what this one stored
 uint64_t ShaderCacheVersion();
 
