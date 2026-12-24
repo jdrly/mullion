@@ -31,6 +31,8 @@ DEFINE_COM_INTERFACE("b01aaffa-b4d3-478a-91be-6195f215aaba",
                      IMTLD3D11DepthStencilState)
     : public ID3D11DepthStencilState {
   virtual WMT::DepthStencilState GetDepthStencilState(uint32_t planar_flags, uint32_t readonly_flags) = 0;
+  // the planes it tests or writes (DepthStencilPlanarFlags)
+  virtual uint32_t UsedPlanes() = 0;
   virtual bool IsEnabled() = 0;
 };
 

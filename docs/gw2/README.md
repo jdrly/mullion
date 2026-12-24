@@ -16,6 +16,9 @@ My decisions are in [`adr/`](adr/README.md).
   both.
 - A Direct3D 11 timestamp query reads its command buffers' GPU time, below.
 - A Direct3D 11 device keeps its memory resident in one `MTLResidencySet`, below.
+- A Direct3D 11 render pass attaches only the depth and stencil planes its draws use, below.
+- A swap chain whose window is a click-through overlay (`WS_EX_LAYERED` and `WS_EX_TRANSPARENT`, as Blish HUD's) keeps
+  its Metal layer see-through. Upstream makes every layer opaque.
 - Only `MULLION_*` variables and `mullion.conf` configure it. Upstream also reads the `DXMT_*` names and `dxmt.conf`.
 
 There are no switches of my own ([ADR 0002](adr/0002-no-gw2-switches.md)).
@@ -73,13 +76,42 @@ Direct3D 12 uses too (`src/mullion/mullion_residency.hpp`).
 - Changes are committed right before a command buffer is, and only when there are any.
 - Residency never ordered anything: fences and barriers between passes still do.
 - A Metal 4 command buffer has a small set of its own for what isn't in the device's: pipelines, visibility buffers,
-  the bytes passes set, and the buffers that copies read or compute passes bind directly, which can be staging memory
-  outside the device's set.
+  and the bytes passes set. Staging memory is in the device's, that of command lists too.
 - Without a residency set, creating the device fails, as it does in Direct3D 12. Every macOS this build runs on has
   them.
 
 Everything a device has made counts as in use, not only what a frame touches, so a game that fills the Mac's memory
 relies on macOS to page.
+
+## Direct3D 11 depth and stencil planes
+
+An Apple GPU loads each attachment into its tiles when a pass starts and stores it when the pass ends, whether a draw
+uses it or not. Upstream attaches both planes of whatever depth-stencil view is bound. Here a pass takes only
+(`src/mullion/mullion_pass_planes.hpp`):
+
+- the planes its first draw uses: depth that is tested or written, stencil that is enabled, and what the pixel shader
+  needs one for;
+- the planes of a clear no pass has taken yet, so the clear still folds into the pass;
+- the planes of the pass before it if both have the same targets and no copy or dispatch is between them, so the two
+  still merge.
+
+Pipelines are made for the planes of the pass they draw in, so a state drawn with and without a plane has two. A draw
+that needs a plane its pass left out ends that pass and starts another. That is one pass more than upstream has, and
+only where a pass begins with draws that use less than later ones. In a command list, and after one ran, the first
+pass of each depth-stencil view attaches all its planes: a clear it can't see may be waiting.
+
+## Phase 1
+
+All of it is Direct3D 11 work, and none of it has a switch:
+
+| Step | What a frame no longer does |
+|---|---|
+| 1.1 | end passes, wait and commit for timestamp queries |
+| 1.2 | take the general path for an `UpdateSubresource` of a whole buffer |
+| 1.3 | name every resource of every pass with `useResource` |
+| 1.4 | load and store depth and stencil planes no draw uses, or add staging memory to command buffers one by one |
+| 1.5, 1.6 | look up more than a pass number to see what a pass used, or walk unchanged views and samplers |
+| 1.7 | encode through Metal 3, except presents and MetalFX |
 
 ## The build
 

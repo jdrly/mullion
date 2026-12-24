@@ -42,6 +42,13 @@ test('host_metal4', executable('host_metal4',
      # log.hpp's, which only a Windows compiler knows
      cpp_args : ['-D__cdecl=', '-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# which depth-stencil planes a D3D11 render pass attaches (mullion_pass_planes.hpp)
+test('host_pass_planes', executable('host_pass_planes', 'pass_planes.cpp', override_options : ['cpp_std=c++20'],
+                                    native : true), suite : 'host')
+# a slot's hazard mark follows the view bound to it (mullion_binding_set.hpp)
+test('host_binding_set', executable('host_binding_set', 'binding_set.cpp',
+                                    include_directories : include_directories('../../src/util'),
+                                    override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_rc_self_move', executable('host_rc_self_move', 'rc.cpp',
                                     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_metal_reference', executable('host_metal_reference', 'metal_reference.cpp',

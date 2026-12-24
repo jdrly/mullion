@@ -1,11 +1,9 @@
 # R17: immediate execution resets instead of restoring the caller
-diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
-index 70db252..c8bcb91 100644
 --- a/src/d3d11/d3d11_context_imm.cpp
 +++ b/src/d3d11/d3d11_context_imm.cpp
-@@ -667,7 +667,7 @@ public:
-     promote_flush = false;
+@@ -754,7 +754,7 @@
      Execute(pCommandList);
+     pass_planes_.Restart(true);
  
 -    if (RestoreContextState)
 +    if (!RestoreContextState)

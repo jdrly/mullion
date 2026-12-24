@@ -166,6 +166,7 @@ public:
     Com<ID3D11CommandList> list;
     device->CreateCommandList(&list);
     ctx_state.current_cmdlist = static_cast<MTLD3D11CommandList *>(list.ptr());
+    pass_planes_.Restart(true);
   }
 
   ULONG STDMETHODCALLTYPE
@@ -491,6 +492,7 @@ public:
     auto &regions = ctx_state.current_cmdlist->regions;
     regions.emplace_back().nested = pCommandList;
     regions.emplace_back();
+    pass_planes_.Restart(true);
     if (RestoreContextState)
       RestoreEncodingContextState();
     else

@@ -752,6 +752,7 @@ public:
     ResetEncodingContextState();
     promote_flush = false;
     Execute(pCommandList);
+    pass_planes_.Restart(true);
 
     if (RestoreContextState)
       RestoreEncodingContextState();
@@ -787,6 +788,7 @@ public:
     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
     ctx_state.cmd_queue.CommitCurrentChunk();
     ctx_state.has_dirty_op_since_last_event = false;
+    pass_planes_.Restart(false);
   };
 
   HRESULT STDMETHODCALLTYPE Signal(ID3D11Fence *pFence, UINT64 Value) override {

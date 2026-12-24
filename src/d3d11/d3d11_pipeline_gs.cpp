@@ -32,7 +32,7 @@ public:
   MTLCompiledGeometryPipelineImpl(MTLD3D11Device *pDevice,
                               const MTL_GRAPHICS_PIPELINE_DESC *pDesc)
       : num_rtvs(pDesc->NumColorAttachments),
-        depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
+        depth_format(pDesc->DepthFormat), stencil_format(pDesc->StencilFormat), device_(pDevice),
         pBlendState(pDesc->BlendState),
         RasterizationEnabled(pDesc->RasterizationEnabled),
         SampleCount(pDesc->SampleCount) {
@@ -100,7 +100,7 @@ public:
           ShaderVariantPixel{
               .sample_mask = pDesc->SampleMask,
               .dual_source_blending = pDesc->BlendState->IsDualSourceBlending(),
-              .disable_depth_output = depth_stencil_format == WMTPixelFormatInvalid,
+              .disable_depth_output = depth_format == WMTPixelFormatInvalid,
               .unorm_output_reg_mask = unorm_output_reg_mask,
               .pipeline_statistics = pDesc->PipelineStatistics,
               .alpha_to_coverage = pDesc->BlendState->IsAlphaToCoverage(),
@@ -188,12 +188,8 @@ public:
       info.colors[i].pixel_format = rtv_formats[i];
     }
 
-    if (depth_stencil_format != WMTPixelFormatInvalid) {
-      info.depth_pixel_format = depth_stencil_format;
-    }
-    if (DepthStencilPlanarFlags(depth_stencil_format) & 2) {
-      info.stencil_pixel_format = depth_stencil_format;
-    }
+    info.depth_pixel_format = depth_format;
+    info.stencil_pixel_format = stencil_format;
 
     if (pBlendState) {
       pBlendState->SetupMetalPipelineDescriptor((WMTRenderPipelineBlendInfo *)&info, num_rtvs, ps_valid_render_targets);
@@ -234,7 +230,8 @@ private:
   UINT num_rtvs;
   UINT ps_valid_render_targets;
   WMTPixelFormat rtv_formats[8];
-  WMTPixelFormat depth_stencil_format;
+  WMTPixelFormat depth_format;
+  WMTPixelFormat stencil_format;
   MTLD3D11Device *device_;
   std::atomic_bool ready_;
   IMTLD3D11BlendState *pBlendState;

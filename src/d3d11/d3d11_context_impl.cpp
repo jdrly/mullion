@@ -40,6 +40,7 @@
 #include "mullion_context.hpp"
 #include "mullion_format.hpp"
 #include "mullion_info.hpp"
+#include "mullion_pass_planes.hpp"
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_staging.hpp"
 #include "d3d11_resource.hpp"
@@ -4788,8 +4789,6 @@ public:
         continue;
       if (pView && ValidateSRVHazard<Stage>(pView)) {
         bool replaced = false;
-        // BindingSet::bind takes whether the view can overlap an output only for an empty slot
-        ShaderStage.SRVs.unbind(slot);
         auto &entry = ShaderStage.SRVs.bind(slot, {pView}, replaced, !pView->hazardsFree());
         entry.SRV = pView;
         if (auto buffer = entry.SRV->buffer()) {
@@ -5824,6 +5823,37 @@ public:
   uint64_t visibility_result_segments_ = 0;
   // what the pass has of WMT::kPassRectangles
   uint32_t pass_scissors_ = 0, pass_viewports_ = 0;
+  // the planes of the bound depth-stencil view that the open pass attaches, and those it doesn't: a draw that uses one
+  // starts another pass
+  uint32_t attached_planes_ = 0, omitted_planes_ = 0;
+  PassPlanes pass_planes_;
+
+  // the mips and slices of a view, which with its texture say what a clear and a pass share (PassPlanes)
+  static uint64_t
+  Subresource(D3D11DepthStencilView *view) {
+    TextureViewKey key(view->viewId());
+    key.index = 0;
+    key.mip_count = 0;
+    return key;
+  }
+
+  // the depth-stencil planes a draw with the current state needs attached
+  uint32_t
+  UsedPlanes() {
+    auto state =
+        state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state;
+    uint32_t planes = state->UsedPlanes();
+    if (auto PS = GetManagedShader<PipelineStage::Pixel>()) {
+      auto rs = state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
+      // Metal biases the z a pixel shader reads only with a depth attachment (BiasedTriangles)
+      if (PS->reflection().PixelShader.PositionDepth && rs->Biased())
+        planes |= 1;
+      // and makes no pipeline of a shader that outputs a stencil reference without a stencil format
+      if (PS->reflection().PixelShader.StencilOutput)
+        planes |= 2;
+    }
+    return planes;
+  }
 
   void
   VisibilityQueryBoundary(bool counting) {
@@ -5875,6 +5905,7 @@ public:
       allocated_encoder_argbuf_size_ = nullptr;
       visibility_result_segments_ = 0;
       pass_scissors_ = pass_viewports_ = 0;
+      omitted_planes_ = 0;
       unrasterized_pass_samples_ = 0;
       ClearFragmentAccess();
       pass_prelude_ = nullptr;
@@ -5959,6 +5990,10 @@ public:
     if (ClearFlags == 0)
       return;
     InvalidateCurrentPass();
+    pass_planes_.Clear(
+        pDepthStencilView->texture_, Subresource(pDepthStencilView), ClearFlags,
+        DepthStencilPlanarFlags(pDepthStencilView->pixelFormat())
+    );
     UseWrappedView(pDepthStencilView, true);
     auto &props = pDepthStencilView->description();
 
@@ -6051,6 +6086,7 @@ public:
         uint64_t viewId{};
         WMTPixelFormat PixelFormat = WMTPixelFormatInvalid;
         unsigned ReadOnlyFlags{};
+        uint32_t Planes{};
       };
       // auto &dsv = state_.OutputMerger.DSV;
       DEPTH_STENCIL_STATE dsv_info;
@@ -6094,6 +6130,17 @@ public:
         uav_only = true;
       }
 
+      PassPlanes::Targets targets{.color_count = state_.OutputMerger.NumRTVs};
+      for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++)
+        targets.colors[i] = state_.OutputMerger.RTVs[i].ptr();
+      if (auto dsv = state_.OutputMerger.DSV.ptr()) {
+        targets.depth_stencil = dsv->texture_;
+        targets.subresource = Subresource(dsv);
+      }
+      uint32_t available = DepthStencilPlanarFlags(dsv_info.PixelFormat);
+      dsv_info.Planes = attached_planes_ = pass_planes_.Begin(targets, UsedPlanes(), available);
+      omitted_planes_ = available & ~attached_planes_;
+
       render_pass_width_ = render_target_width;
       render_pass_height_ = render_target_height;
 
@@ -6122,11 +6169,12 @@ public:
             hoisted(ctx);
           ctx.endPass();
         }
-        uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
         for (auto &rtv : rtvs.span())
           if (rtv.Texture && rtv.Texture->render_buffer)
             ctx.copyBufferRenderTarget(rtv.Texture, true);
-        auto& info = *ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.get());
+        auto &info = *ctx.startRenderPass(
+            dsv.Planes, dsv.ReadOnlyFlags & dsv.Planes, rtvs.size(), *encoder_argbuf_size.get()
+        );
 
         for (auto &rtv : rtvs.span()) {
           if (rtv.PixelFormat == WMTPixelFormatInvalid) {
@@ -6147,14 +6195,14 @@ public:
             info.center_samples = dsv.Texture->sampleCount();
           auto access_flag = ResourceAccess::Read;
           // TODO: ...should know more about store behavior (e.g. DiscardView)
-          if (dsv_planar_flags & 1) {
+          if (dsv.Planes & 1) {
             auto &depth = info.depth;
             depth.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
             depth.load_action = ctx.discarded(depth.attachment->allocation) ? WMTLoadActionDontCare : WMTLoadActionLoad;
             depth.store_action = WMTStoreActionStore;
           }
 
-          if (dsv_planar_flags & 2) {
+          if (dsv.Planes & 2) {
             auto &stencil = info.stencil;
             stencil.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
             stencil.load_action = ctx.discarded(stencil.attachment->allocation) ? WMTLoadActionDontCare : WMTLoadActionLoad;
@@ -6191,6 +6239,8 @@ public:
     Don't flush if it's a readback/upload blit pass
      */
     InvalidateCurrentPass(BlitKind != CommandBufferState::BlitEncoderActive);
+    if (BlitKind == CommandBufferState::BlitEncoderActive)
+      pass_planes_.Separate();
 
     EmitST([](ArgumentEncodingContext &enc) { enc.startBlitPass(); });
 
@@ -6207,6 +6257,7 @@ public:
     if (cmdbuf_state == CommandBufferState::ComputeEncoderActive)
       return;
     InvalidateCurrentPass();
+    pass_planes_.Separate();
 
     // set dirty state
     state_.ShaderStages[PipelineStage::Compute].ConstantBuffers.set_dirty();
@@ -6434,8 +6485,8 @@ public:
       }
     }
     Desc.BlendState = state_.OutputMerger.BlendState ? state_.OutputMerger.BlendState : default_blend_state;
-    Desc.DepthStencilFormat =
-        state_.OutputMerger.DSV ? state_.OutputMerger.DSV->pixelFormat() : WMTPixelFormatInvalid;
+    Desc.DepthFormat = attached_planes_ & 1 ? state_.OutputMerger.DSV->pixelFormat() : WMTPixelFormatInvalid;
+    Desc.StencilFormat = attached_planes_ & 2 ? state_.OutputMerger.DSV->pixelFormat() : WMTPixelFormatInvalid;
     Desc.DepthUnorm24 = false;
     if (PS && PS->reflection().PixelShader.DepthOutput && state_.OutputMerger.DSV) {
       D3D11_DEPTH_STENCIL_VIEW_DESC dsv;
@@ -6452,7 +6503,7 @@ public:
     if (!Desc.RasterizationEnabled)
       Desc.PixelShader = nullptr; // Even rasterization is disabled, Metal still checks if VS-PS signatures match.
     // the sample mask selects output samples, which rendering with UAVs alone has none of (D3D11.3 3.5.6.4)
-    bool attached = Desc.DepthStencilFormat != WMTPixelFormatInvalid ||
+    bool attached = attached_planes_ ||
                     std::any_of(Desc.ColorAttachmentFormats, Desc.ColorAttachmentFormats + Desc.NumColorAttachments,
                                 [](auto format) { return format != WMTPixelFormatInvalid; });
     Desc.SampleMask = attached ? state_.OutputMerger.SampleMask : ~0u;
@@ -6772,6 +6823,8 @@ public:
       if (std::exchange(depth_bias_, bias).offset != bias.offset)
         dirty_state.set(DirtyState::Viewport);
     }
+    if (omitted_planes_ && (omitted_planes_ & UsedPlanes()))
+      InvalidateCurrentPass(true);
     if (PreRasterAfterFragment<IndexedDraw>(pArgs))
       InvalidateCurrentPass(true);
     RecordFragmentAccess();
@@ -7532,7 +7585,7 @@ public:
       cmdlist_pool(pPool),
       staging_allocator({pDevice->GetMTLDevice(), WMTResourceOptionCPUCacheModeWriteCombined |
                                        WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeManaged,
-                                       false, nullptr
+                                       false, pDevice->GetMullionDevice().residency()
       }),
       cpu_command_allocator({}) {};
 
