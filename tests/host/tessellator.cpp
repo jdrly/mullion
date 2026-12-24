@@ -24,6 +24,7 @@
 // each triangle advances one edge segment: a complete frame has the sum of its edges' segments in triangles.
 #include "../tessellator.hpp"
 #include "tessellation_limits.hpp"
+#include <cstdlib>
 #include <set>
 // last: it names Metal's address spaces away
 #include "metal/metal_stdlib"
@@ -148,6 +149,8 @@ main() {
   using namespace mullion::dxbc;
   unsigned failures = 0, patches_checked = 0;
   size_t primitives = 0, frames_checked = 0, zip_slots = 0, lanes_checked = 0, compute_checked = 0;
+  // set, a run on a break ends at its first failure
+  const bool fail_fast = std::getenv("MULLION_FAIL_FAST");
   // the largest factors a hull shader may declare: the tessellator's, and lower ones whole and not, odd and even
   for (float declared : {64.0f, 17.5f, 8.0f, 3.0f, 1.0f})
   for (Domain domain : {reference::isoline, reference::triangle, reference::quad})
@@ -166,6 +169,8 @@ main() {
               "%s, %s, at most %g, factors %g %g %g %g, inside %g %g: %s: %zu, want %zu\n", domain_names[domain],
               partitioning_names[partitioning], declared, f[0], f[1], f[2], f[3], f[4], f[5], what, got, want
           );
+        if (fail_fast)
+          std::exit(1);
       };
       // the patches the GPU tests draw alone, then draws of mixed ones
       std::vector<Factors> all(std::begin(alone), std::end(alone));

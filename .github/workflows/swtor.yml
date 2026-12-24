@@ -5,7 +5,7 @@
 # gw2.yml.
 #
 # runner time: GitHub has blocked two of my forks for wasted compute, so: one run at a time for each
-# branch, queued and never cancelled in progress; no schedule; nothing but this one build; caches
+# branch, a pull request's cancelled by a newer push to it; no schedule; nothing but this one build; caches
 # saved only on a miss; a push run builds and uploads but doesn't repeat the tests, the control or
 # the warnings check that the pull request's run of the same tree passed.
 name: SWTOR
@@ -20,14 +20,14 @@ on:
 permissions:
   contents: read
 
-# one group for each branch: a pull request's, and swtor-on-mac's for the push runs. A run in progress is
-# never cancelled; GitHub keeps one run waiting behind it and cancels an older waiting run when a newer one of
-# the same group arrives, before it gets a runner. So a new push to a pull request replaces only that pull
-# request's waiting run, never another's or a push run. One group for the whole repository dropped the push
-# runs of a40ddb4 and 88d5a9f that way, and their builds were never published
+# one group for each branch: a pull request's, and swtor-on-mac's for the push runs. A new push to a pull request
+# cancels that pull request's older run, never another's or a push run. A push run in progress is never cancelled;
+# GitHub keeps one run waiting behind it and cancels an older waiting run when a newer one of the same group
+# arrives, before it gets a runner. One group for the whole repository dropped the push runs of a40ddb4 and 88d5a9f
+# that way, and their builds were never published
 concurrency:
   group: swtor-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # the PR's own commit, not GitHub's merge commit, so the artifact and VERSION name it
@@ -128,7 +128,7 @@ jobs:
     needs: [lint]
     # Lint runs for pull requests only; !cancelled() lets this job run when Lint is skipped on push
     if: ${{ !cancelled() && (github.event_name == 'push' || (needs.lint.result == 'success' && needs.lint.outputs.build == 'true')) }}
-    runs-on: xcode-27
+    runs-on: ${{ github.event_name == 'push' && 'xcode-27' || 'macos-26' }}
     timeout-minutes: 120
     outputs:
       date: ${{ steps.stage.outputs.date }}
@@ -142,9 +142,13 @@ jobs:
           persist-credentials: false
       - name: Select Xcode
         run: |
-          sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
-          # airconv's and the command library's .metal sources need it; Xcode 26 and later ship without it
-          xcrun -f metal >/dev/null 2>&1 || { echo "Downloading the Metal toolchain"; xcodebuild -downloadComponent MetalToolchain; }
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
+            # airconv's and the command library's .metal sources need it; Xcode 26 and later ship without it
+            xcrun -f metal >/dev/null 2>&1 || { echo "Downloading the Metal toolchain"; xcodebuild -downloadComponent MetalToolchain; }
+          else
+            .github/select-xcode.sh
+          fi
       - name: Install meson
         run: pip3 install --break-system-packages "meson==$MESON_VERSION" "ninja==$NINJA_VERSION"
       - name: Script syntax
@@ -225,6 +229,7 @@ jobs:
         id: ccache
         run: PATH="$PATH:$PWD/toolchains/llvm-mingw/bin" .github/swtor/ccache.zsh setup x86_64 build-win64.txt
       - name: Restore the compiler cache
+        id: restore-ccache
         if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -245,8 +250,11 @@ jobs:
         run: |
           { echo '### Compiler cache'; echo '```'; .github/swtor/ccache.zsh stats; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # a different Xcode cannot use the push's cache. seed that pull request once per toolchain
       - name: Save the compiler cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/swtor-on-mac'
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/swtor-on-mac') ||
+          (github.event_name == 'pull_request' && !steps.restore-ccache.outputs.cache-matched-key)
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ steps.ccache.outputs.key }}
@@ -302,8 +310,7 @@ jobs:
           { echo '### The build'; echo '```'; cat "$RUNNER_TEMP/check.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
           exit "$status"
 
-      # tests/host/meson.build: thirty-two tests, each with meson's 30 s timeout but host_tessellator's
-      # 300 s; none builds the tree or waits on a GPU
+      # tests/host/meson.build gives host_tessellator and host_texel_forms 300 s each under Rosetta
       - name: Host tests
         id: host
         if: github.event_name == 'pull_request'
@@ -322,9 +329,11 @@ jobs:
           # host_layer_apply about 18 s, and host_layer_apply holds its main thread for 2 s twice: it runs
           # when the pull request changes what it compiles or how, or one of its breaks, or when that can't be
           # told; its breaks run with it (next step). all of src/airconv, so that a header it comes to include
-          # there can't slip past
+          # there can't slip past. of tests/host only its own files and meson.build, which says how it's compiled:
+          # a file there it comes to include has to be added here
           if git fetch -q origin "$BASE" && git diff --quiet "$BASE" HEAD -- \
-            src/airconv libs/DXBCParser tests/tessellator.hpp tests/reference tests/host tests/meson.build \
+            src/airconv libs/DXBCParser tests/tessellator.hpp tests/reference tests/host/tessellator.cpp \
+            tests/host/metal tests/host/meson.build tests/meson.build \
             'tests/breaks/host_tessellator*' meson.build meson.options build-win64.txt .github/workflows/swtor.yml; then
             skip+=(--exclude host_tessellator)
             echo "tessellator=left-out" >>"$GITHUB_OUTPUT"
@@ -333,8 +342,7 @@ jobs:
           # builds only what the host tests need, not the Windows test programs
           meson test -C build 'host_*' "${skip[@]}" --print-errorlogs
 
-      # each host break rebuilds and runs only its own test; host_tessellator's three take about 200 s each, and run
-      # only when host_tessellator ran
+      # each host break rebuilds and runs only its own test; host_tessellator's three run only when host_tessellator ran
       - name: The checks fail on a broken copy
         if: github.event_name == 'pull_request'
         timeout-minutes: 30
@@ -436,7 +444,8 @@ jobs:
               missed+=("$p: doesn't apply")
               continue
             fi
-            meson test -C build "$test" --print-errorlogs >"$RUNNER_TEMP/$name.txt" 2>&1 || true
+            # MULLION_FAIL_FAST ends host_tessellator at its first failure, not after every patch it has
+            MULLION_FAIL_FAST=1 meson test -C build "$test" --print-errorlogs >"$RUNNER_TEMP/$name.txt" 2>&1 || true
             git apply -R "$p"
             cat "$RUNNER_TEMP/$name.txt"
             ran=$((ran + 1))
@@ -532,6 +541,11 @@ jobs:
               host_converter_fixes) lines=('FAILED: an unhandled dcl_input_ps_siv converts and adds no argument') ;;
               host_converter_fixes.2) lines=('FAILED: an unhandled dcl_input_ps_sgv converts and adds no argument') ;;
               host_converter_fixes.3) lines=('FAILED: a DXIL typed SRV of doubles is refused as unsupported') ;;
+              # a group of the tessellator's workloads with more primitives than the mesh has, or as many workloads as
+              # a SIMD group has lanes; and a zip's triangles turned otherwise than the reference's
+              host_tessellator) lines=(': primitives in a group: ') ;;
+              host_tessellator.2) lines=(': workloads in a group: 32, want 31') ;;
+              host_tessellator.3) lines=(': primitives of a group: ') ;;
               *) lines=() ;;
             esac
             if ! grep -qE '^Fail: +1 *$' "$RUNNER_TEMP/$name.txt"; then

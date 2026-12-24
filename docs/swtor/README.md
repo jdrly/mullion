@@ -985,8 +985,10 @@ changed.
   `|| { echo ::error::…; exit 1; }`. Finally, it diffs the pull request against its merge-base with the base commit
   (`git diff --name-only -z --no-renames`) and sets `build=false` when every changed path matches `*.md` or `docs/*`
   (falling back to `build=true` if the diff cannot be computed).
-- **Build x86_64 (macOS)** (`build-macos`, `xcode-27`, Xcode 27.2): runs on every non-ignored push, and on a pull
-  request only after `Lint` succeeds with `build=true`. The release build the app installs, `meson setup --cross-file
+- **Build x86_64 (macOS)** (`build-macos`). I keep every non-ignored push on `xcode-27` with Xcode 27.2 for
+  publication. To avoid waiting for that runner on pull requests, I use `macos-26` after `Lint` succeeds with
+  `build=true`. On that runner `.github/select-xcode.sh` selects the newest Xcode, requires macOS SDK 26.4 or
+  later and installs the Metal toolchain if missing. Both jobs use the same release settings, `meson setup --cross-file
   build-win64.txt -Denable_d3d12=true -Denable_nvapi=false -Denable_nvngx=false --buildtype release --strip`, with
   llvm-mingw for the DLLs, 3Shain's Wine `v8.16-3shain` for Wine's files and LLVM 15.0.7 built without assertions. It
   checks out the whole history, so `git describe` finds upstream's last `v` tag. Stage signs `winemetal.so` ad hoc and
@@ -1008,10 +1010,10 @@ changed.
 
   `host_tessellator` takes about 200 s on the runner, which is arm64 and runs the x86_64 host tests under Rosetta; the
   others take about 18 s together. It runs only when the pull request changes what it compiles or how (`src/airconv`,
-  `libs/DXBCParser`, `tests/tessellator.hpp`, `tests/reference`, `tests/host`, `tests/meson.build`, `meson.build`,
-  `meson.options`, `build-win64.txt`), one of its breaks or the workflow, or when the step can't tell; its three breaks
-  run only when it does, about 200 s each. `host_dxbc_hash` skips itself there:
-  it needs directories of real shaders (`MULLION_HASHED`). `host_mutate` never runs there: it tests upstream's mutation
+  `libs/DXBCParser`, `tests/tessellator.hpp`, `tests/reference`, `tests/host/tessellator.cpp`, `tests/host/metal`,
+  `tests/host/meson.build`, `tests/meson.build`, `meson.build`, `meson.options`, `build-win64.txt`), one of its breaks
+  or the workflow, or when the step can't tell; its three breaks run only when it does. `host_dxbc_hash` skips itself
+  there: it needs directories of real shaders (`MULLION_HASHED`). `host_mutate` never runs there: it tests upstream's mutation
   and test-runner tools, not the driver, and its `test_runner_schedule` needs two short processes to overlap under
   `tests/run.py`'s admission, which reads the machine's real memory pressure; on the runner they once ran one after the
   other.
@@ -1032,7 +1034,9 @@ changed.
 
   The build checks also compute the converter's codegen id again from the checkout (`tools/codegen_id.py`,
   [caches.md](caches.md)) and require it in `d3d11.dll` and `d3d12core.dll`, which key the shader cache on it, and in
-  `VERSION`. The fifth break is a converter change the build's id doesn't follow: the id of the checkout with one
+  `VERSION`. I include the Metal compiler version in the id, so a pull request can have a different id from
+  the published build of the same tree. For example, I published `4e3ece09bd25` for `376c6dae` with Xcode 27.2
+  (run 51449387220). The fifth break is a converter change the build's id doesn't follow: the id of the checkout with one
   comment more in `src/airconv/dxbc_converter.cpp`, against this build. Both DLLs and `VERSION` have to fail.
 
   The host breaks. Every `tests/breaks/host_<test>[.<n>].patch` is a break of the host test `host_<test>`, and the
@@ -1044,7 +1048,9 @@ changed.
   `host_guard_static_ranges` too, named in the step. One test is left out: `host_metal4_parts` runs Metal 4 command
   buffers on the GPU, which the runner has none of, so it skips there and the step leaves its breaks out with a line;
   they are run on the rented M1, with and without Metal's validation ([gate.md § 2b](gate.md#2b-what-validation-cant-see-an-argument-table-slot-nobody-bound)).
-  The breaks below also have to fail at a line the step names.
+  The breaks below, and `host_tessellator`'s, also have to fail at a line the step names. The step sets
+  `MULLION_FAIL_FAST=1` for the breaks only, which ends `host_tessellator` at its first failure; without it, as in the
+  step that runs the host tests, that test checks every patch and counts what is wrong.
 
   `host_layer_apply` runs the bridge's layer setters (`src/winemetal/unix/layer.c`) on a `CAMetalLayer` without a
   device while the test's main thread is held for 2 s without its run loop. Its four breaks put `dispatch_sync` back
@@ -1178,11 +1184,11 @@ changed.
   skipped; succeeds on a docs-only pull request when `Lint` passes and `Build x86_64 (macOS)` and `Publish` were
   skipped, and otherwise requires `Lint`, `Build x86_64 (macOS)` and `Publish` to succeed.
 
-**Runner time.** One run at a time for each branch (`swtor-<ref>`): a run in progress is never cancelled, and GitHub
-keeps one more of that branch waiting, which a newer push to the same branch replaces. Another pull request's push
-never drops a run, and nothing drops a push run of `swtor-on-mac` but a later push to it. With three pull requests
-open that is up to four runs at once, about 8 minutes each with warm caches, measured before the step ran every host
-break; `host_tessellator`'s three breaks add about 10 minutes when they run. A push run's Publish waits in
+**Runner time.** One run at a time for each branch (`swtor-<ref>`): a new push to a pull request cancels that pull
+request's older run, in progress or waiting. A push run of `swtor-on-mac` in progress is never cancelled; GitHub keeps
+one more waiting, which only a later push to `swtor-on-mac` replaces. Another pull request's push never drops a run.
+With three pull requests open that is up to four runs at once, about 8 minutes each with warm caches, measured before the step ran every host
+break; `host_tessellator` adds about 4 minutes when it runs. A push run's Publish waits in
 `swtor-publish`, one for the whole repository, so two uploads never overlap. No schedule, no manual trigger. Toolchain caches are saved only on a miss. On a miss LLVM takes about 25
 minutes to build; push nothing else while that runs. GitHub lets a pull request's run read only its own caches and
 `swtor-on-mac`'s, so after a toolchain change LLVM builds twice: once in that pull request, once in the first push to
@@ -1190,8 +1196,10 @@ minutes to build; push nothing else while that runs. GitHub lets a pull request'
 old cache isn't used.
 
 **Compiler cache and shared host cache.** `build-macos` compiles through pinned `ccache` (`.github/swtor/ccache.zsh setup x86_64 build-win64.txt`):
-a pull request restores the newest cache of its toolchain (`ccache-x86_64-<id>-`), while a push to `swtor-on-mac`
-always compiles through an empty cache and saves it under its commit so published builds are compiled fresh. Locally,
+I start each push to `swtor-on-mac` with an empty compiler cache and save it under the commit. On pull requests
+I restore only a matching toolchain (`ccache-x86_64-<id>-`). The id includes the Xcode version and build and
+Apple clang's version. If neither the pull request nor the base has a matching cache, I save one for later
+runs of that pull request. Locally,
 `.github/swtor/ccache.zsh local` shares `${MULLION_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/mullion}/ccache` across
 worktrees (`CCACHE_MAXSIZE=10G`, `CCACHE_BASEDIR=$PWD`, `CCACHE_NOHASHDIR=true`, `CCACHE_SLOPPINESS=time_macros`,
 bypassed when `CCACHE_DISABLE` is set or `MULLION_NO_CCACHE=1`; `meson.build` defines no precompiled headers),
