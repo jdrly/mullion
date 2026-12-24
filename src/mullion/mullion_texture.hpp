@@ -26,6 +26,11 @@
 #include "thread.hpp"
 #include "util_flags.hpp"
 #include "util_svector.hpp"
+#include <array>
+#include <functional>
+#include <list>
+#include <map>
+#include <memory>
 #include <unordered_map>
 
 namespace mullion {
@@ -86,16 +91,7 @@ struct TextureViewKey {
 
 class Texture;
 class TextureAllocation;
-
-// takes an allocation whose last reference went, which no work in flight names any more (its commands retain what
-// they use: ArgumentEncodingContext::retainAllocation), to give it to a texture of the same description later:
-// Direct3D 11's pool of released render targets (D3D11TexturePool)
-class TextureRecycler {
-public:
-  virtual ~TextureRecycler() = default;
-  // true where the recycler keeps it, holding a reference again
-  virtual bool recycle(TextureAllocation *allocation) = 0;
-};
+class D3D11TexturePool;
 
 class TextureView {
 public:
@@ -206,11 +202,13 @@ private:
   void publishViews();
 
 public:
-  // where the allocation goes when its last reference does, instead of being freed, with the description a texture
-  // taking it again has and the memory it counts for
-  std::shared_ptr<TextureRecycler> recycler;
+  // the pool that keeps the allocation when its last reference goes, with the description Metal made it from and the
+  // memory it counts for
+  std::shared_ptr<D3D11TexturePool> recycler;
   WMTTextureInfo recycle_info{};
   uint64_t recycle_size = 0;
+  // the last ResourceInitializer upload that writes it, which drops its reference before the GPU has run it
+  uint64_t recycle_upload = 0;
 };
 
 class Texture {
@@ -357,6 +355,8 @@ public:
   // placed on a heap or reserved: can participate in D3D12 aliasing barriers
   bool aliasable = false;
 
+  // what allocate gives Metal
+  WMTTextureInfo allocationInfo(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) const;
   // `usage`: more than the texture's own
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage = WMTTextureUsageUnknown);
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset = 0);
@@ -418,6 +418,61 @@ private:
   mullion::shared_mutex mutex_;
   WMT::Device device_;
   std::shared_ptr<DeviceResidency> residency_;
+};
+
+// Direct3D 11's private textures released lately, still in the device's residency set: a texture of the same Metal
+// description and flags made next takes one, without a new Metal texture or a change of the set, instead of new memory,
+// which the kernel wires and zeroes at the first submission naming it (5.1 ms a frame for four 4096x4096 RGBA8 targets
+// on an M6, d3d11_perf_probe big_targets). such a texture has its last contents: its maker writes all of it, as it does
+// a new one's (ResourceInitializer). the pool holds at most a sixteenth of the working set, and no more than 512 MiB,
+// for 2 seconds, left out of QueryVideoMemoryInfo's usage
+class D3D11TexturePool final : public std::enable_shared_from_this<D3D11TexturePool> {
+public:
+  // uploads: the event ResourceInitializer signals, which outlives the device's last allocate. pooled: told of each
+  // change of the bytes held
+  D3D11TexturePool(WMT::Device device, WMT::Event uploads, std::function<void(int64_t)> &&pooled);
+
+  // the latest released allocation of the description of `texture`, which has had none, or null. it takes no new memory
+  Rc<TextureAllocation> reuse(Texture &texture, Flags<TextureAllocationFlag> flags);
+  // a new one, which comes here when it is released
+  Rc<TextureAllocation> allocate(Texture &texture, Flags<TextureAllocationFlag> flags);
+  // of an allocation whose last reference went, which no command in flight but an upload names any more (commands
+  // retain what they use: ArgumentEncodingContext::retainAllocation). true where the pool holds a reference again
+  bool recycle(TextureAllocation *allocation);
+  // gives back what was pooled before `age` milliseconds ago, everything with 0, and says how many bytes that is. Metal
+  // has them back at the residency set's next commit
+  uint64_t age(uint64_t age);
+  void age();
+  // the device goes: nothing more is pooled
+  void close();
+  static constexpr uint64_t kAge = 2000;
+
+private:
+  struct Parked {
+    Rc<TextureAllocation> allocation;
+    uint64_t at;
+  };
+  // every field of the description Metal reads, and the flags
+  using Key = std::array<uint32_t, 11>;
+  static Key KeyOf(const WMTTextureInfo &info, Flags<TextureAllocationFlag> flags);
+
+  Rc<TextureAllocation> take(const Key &key);
+  // under mutex_: out of the pool, into `out`
+  void remove(std::multimap<Key, std::list<Parked>::iterator>::iterator entry, std::list<Parked> &out);
+  // under mutex_: the longest parked goes, to be freed after the lock
+  void evict(std::list<Parked> &freed);
+
+  WMT::Device device_;
+  WMT::SharedEvent uploads_;
+  std::function<void(int64_t)> pooled_;
+  const uint64_t limit_;
+  mullion::mutex mutex_;
+  std::list<Parked> parked_;                                  // the longest parked first
+  std::multimap<Key, std::list<Parked>::iterator> matching_; // of each key, in parked_'s order
+  uint64_t bytes_ = 0;
+  uint64_t uploaded_ = 0; // the last of uploads_ seen done
+  bool closed_ = false;
+  std::atomic<uint64_t> oldest_ = 0;
 };
 
 class RenamableTexturePool {
