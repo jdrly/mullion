@@ -3,12 +3,35 @@
 #include "thread.hpp"
 #include "util_win32_compat.h"
 #include <atomic>
+#include <mutex>
 #include <queue>
 #include <unordered_map>
 #include "mullion_d3d11_stats.hpp"
 #include "mullion_qos.hpp"
 
 namespace mullion {
+
+// MULLION_PIN_MODULE=1 keeps the DLL this is in, and those it imports, loaded until the process ends, from before its
+// first thread: a program may unload it once its devices are gone (FreeLibrary), while a thread still runs its code
+inline void
+PinModule() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    if (!d3d11_stats::EnvSwitch("MULLION_PIN_MODULE"))
+      return;
+#ifdef _WIN32
+    static char here;
+    HMODULE module;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&here),
+            &module
+        ))
+      Logger::info("MULLION_PIN_MODULE: the module stays loaded until the process ends");
+    else
+      WARN("MULLION_PIN_MODULE: the module cannot be kept loaded: ", GetLastError());
+#endif
+  });
+}
 
 template <typename Task> struct task_trait {
   Task run_task(Task task);
@@ -48,6 +71,7 @@ private:
 };
 
 template <typename Task> task_scheduler<Task>::task_scheduler() {
+  PinModule();
   max_threads = mullion::thread::hardware_concurrency() * 2;
   workers_.reserve(max_threads);
   threads = 2;
