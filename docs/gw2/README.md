@@ -73,7 +73,8 @@ Direct3D 12 uses too (`src/mullion/mullion_residency.hpp`).
 - Changes are committed right before a command buffer is, and only when there are any.
 - Residency never ordered anything: fences and barriers between passes still do.
 - A Metal 4 command buffer has a small set of its own for what isn't in the device's: pipelines, visibility buffers,
-  the bytes passes set, and the source buffers of copies, which a command list allocates outside the device's set.
+  the bytes passes set, and the buffers that copies read or compute passes bind directly, which can be staging memory
+  outside the device's set.
 - Without a residency set, creating the device fails, as it does in Direct3D 12. Every macOS this build runs on has
   them.
 

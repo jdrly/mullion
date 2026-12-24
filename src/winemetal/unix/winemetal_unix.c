@@ -6167,7 +6167,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   // (metal4_application)
   bool queue_resident;
   NSMutableSet *allocations;
-  id recent[512];
+  uintptr_t recent[512];
   NSMutableSet *objects;
   id<MTLBuffer> bytes;
   uint64_t bytes_used;
@@ -6373,30 +6373,37 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
 @end
 
 static void
-API_AVAILABLE(macos(26.0)) metal4_keep(MullionMetal4Buffer *state, id<MTLAllocation> resource, bool resident) {
+API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAllocation> resource) {
   if (!resource)
     return;
   uintptr_t h = (uintptr_t)resource;
-  id *recent = &state->recent[((h >> 4) ^ (h >> 13)) & 511];
-  if (*recent == resource)
+  uintptr_t *recent = &state->recent[((h >> 4) ^ (h >> 13)) & 511];
+  if (*recent == h)
     return;
-  *recent = resource;
+  *recent = h;
   if (![state->allocations containsObject:resource]) {
     [state->allocations addObject:resource];
-    if (!resident)
-      [state->residency addAllocation:resource];
+    [state->residency addAllocation:resource];
   }
 }
 
-static void
-API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAllocation> resource) {
-  metal4_keep(state, resource, false);
-}
-
-// a buffer or texture of the application's, or one Mullion keeps in the application's set
+// a buffer or texture of the application's, or one Mullion keeps in the application's set. where the queue has that
+// set, the resource is only kept alive, and `recent` has it with its low bit set: a later metal4_resident of it still
+// adds it
 static void
 API_AVAILABLE(macos(26.0)) metal4_application(MullionMetal4Buffer *state, id<MTLAllocation> resource) {
-  metal4_keep(state, resource, state->queue_resident);
+  if (!state->queue_resident) {
+    metal4_resident(state, resource);
+    return;
+  }
+  if (!resource)
+    return;
+  uintptr_t h = (uintptr_t)resource;
+  uintptr_t *recent = &state->recent[((h >> 4) ^ (h >> 13)) & 511];
+  if ((*recent & ~(uintptr_t)1) == h)
+    return;
+  *recent = h | 1;
+  [state->objects addObject:resource];
 }
 
 static MTLGPUAddress
@@ -7745,6 +7752,8 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
     }
     case WMTComputeCommandSetBuffer: {
       struct wmtcmd_compute_setbuffer *body = (struct wmtcmd_compute_setbuffer *)next;
+      // it may be a staging block, as a copy's source may (metal4_blit)
+      metal4_resident(state->owner, (id<MTLBuffer>)body->buffer);
       metal4_buffer(state, Metal4ComputeBinding, body->buffer, body->offset, body->index);
       break;
     }
@@ -7822,7 +7831,7 @@ static void
 API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
   id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
   state->blits |= next != NULL;
-  // a copy's source buffer may be a command list's staging block, which no set has: it is made resident here
+  // a copy's source buffer may be a staging block, which no set of the queue's has: it is made resident here
   while (next && !state->owner->feedback.error) {
     switch ((enum WMTBlitCommandType)next->type) {
     default:
