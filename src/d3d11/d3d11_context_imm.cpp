@@ -6,6 +6,7 @@
 #include "mullion_command_queue.hpp"
 #include "d3d11_context_impl.cpp"
 #include "mullion_context.hpp"
+#include "mullion_d3d11_stats.hpp"
 #include "mullion_staging.hpp"
 
 namespace mullion {
@@ -127,6 +128,9 @@ public:
       d3dmt_(this, mutex),
       video_(this) {
         ignore_map_flag_no_wait_ = Config::getInstance().getOption<bool>("d3d11.ignoreMapFlagNoWait", false);
+        disjoint_at_once_ = d3d11_stats::DisjointAnswersAtOnce(
+            d3d11_stats::EnvSwitch("MULLION_GETDATA_SKIP_FLUSH"), TimestampQueriesSampled()
+        );
       }
 
   HRESULT
@@ -406,6 +410,11 @@ public:
     switch (desc.Query) {
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
     case D3D11_QUERY_EVENT: {
+      // GetData asks for no event of its own, whose signal would end the render pass and then the command buffer
+      if (desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT && disjoint_at_once_) {
+        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(cmd_queue.GetCurrentEventSeqId());
+        break;
+      }
       if (ctx_state.has_dirty_op_since_last_event) {
         auto event_id = cmd_queue.GetNextEventSeqId();
         static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(event_id);
@@ -499,6 +508,13 @@ public:
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
+    // without waiting for the query's event: only a flush would signal it within the frame, and one that never
+    // flushes would leave an application that polls until S_OK waiting for ever
+    if (desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT && disjoint_at_once_) {
+      if (pData)
+        *static_cast<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT *>(pData) = {1'000'000'000, FALSE};
+      return S_OK;
+    }
     switch (desc.Query) {
     case D3D11_QUERY_EVENT:
     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
@@ -892,6 +908,7 @@ private:
   D3D11Multithread d3dmt_;
   D3D11VideoContext video_;
   bool ignore_map_flag_no_wait_;
+  bool disjoint_at_once_;
 };
 
 std::unique_ptr<MTLD3D11DeviceContextBase>
