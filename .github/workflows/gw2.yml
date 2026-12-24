@@ -6,6 +6,7 @@
 #   a change to *.md and docs/ alone builds nothing.
 # build, on one Mac: the ARM64X tree (build-arm64ec.txt, with the arm64 winemetal.so) and the i386 tree
 #   of the same commit, linked against the engine's own Wine files, Direct3D 12, NVAPI and NGX off.
+#   Fails on a MULLION_* switch upstream doesn't have (docs/gw2/adr/0002).
 #   Artifact mullion-gw2-<commit>, kept 7 days.
 # publish, for a push to gw2-on-mac only: mullion-gw2-<commit>.tar.xz and its .sha256 on the
 #   pre-release gw2-builds, the one release this workflow makes, never marked latest, which keeps the 30
