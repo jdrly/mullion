@@ -444,6 +444,11 @@ struct unixcall_set_thread_qos {
   uint32_t ret;
 };
 
+struct unixcall_frame_presented {
+  uint32_t report;
+  uint32_t ret;
+};
+
 struct unixcall_mtldevice_newbinaryarchive {
   obj_handle_t device;
   struct WMTConstMemoryPointer url;

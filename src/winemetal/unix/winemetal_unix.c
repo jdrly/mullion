@@ -20,6 +20,7 @@
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
+#include "mullion_heat_prof.h"
 #include "mullion_occlusion.h"
 #include "mullion_placement.h"
 #include "display_cache.h"
@@ -4287,6 +4288,18 @@ _WMTSetThreadQoS(void *obj) {
   return STATUS_SUCCESS;
 }
 
+__attribute__((constructor)) static void
+init_heat_prof(void) {
+  WMTHeatProfInit();
+}
+
+static NTSTATUS
+_WMTFramePresented(void *obj) {
+  struct unixcall_frame_presented *params = obj;
+  params->ret = WMTHeatProfPresented(params->report);
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS
 _WMTGetOSVersion(void *obj) {
   struct unixcall_get_os_version *params = obj;
@@ -8341,6 +8354,7 @@ const void *__wine_unix_call_funcs[] = {
     &_MetalView_isOccluded,
     &_MetalView_waitUntilVisible,
     &_WMTSetThreadQoS,
+    &_WMTFramePresented,
 };
 
 #ifndef MULLION_NATIVE
@@ -8568,6 +8582,7 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MetalView_isOccluded,
     &_MetalView_waitUntilVisible,
     &_WMTSetThreadQoS,
+    &_WMTFramePresented,
 };
 _Static_assert(sizeof(__wine_unix_call_wow64_funcs) / sizeof(__wine_unix_call_wow64_funcs[0]) == WMTUnixCallCount,
                "32-bit bridge call count");

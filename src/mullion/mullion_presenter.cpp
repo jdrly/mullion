@@ -26,7 +26,7 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
 }
 
 bool
-Presenter::upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32_t &width, uint32_t &height) {
+Presenter::layerSize(uint32_t &width, uint32_t &height) {
   WMTLayerProps props{};
   if (!layer_)
     return false;
@@ -34,7 +34,17 @@ Presenter::upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32
   double scale = native_contents_scale_ > 0 ? native_contents_scale_ : 1.0;
   uint32_t native_width = uint32_t(props.bounds_width * scale + 0.5);
   uint32_t native_height = uint32_t(props.bounds_height * scale + 0.5);
-  if (native_width < input_width || native_height < input_height)
+  if (!native_width || !native_height)
+    return false;
+  width = native_width;
+  height = native_height;
+  return true;
+}
+
+bool
+Presenter::upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32_t &width, uint32_t &height) {
+  uint32_t native_width, native_height;
+  if (!layerSize(native_width, native_height) || native_width < input_width || native_height < input_height)
     return false;
   width = native_width;
   height = native_height;

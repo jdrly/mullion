@@ -25,6 +25,7 @@
 #include "mullion_presenter.hpp"
 #include "mullion_pacing.hpp"
 #include "mullion_scaler.hpp"
+#include "mullion_upscale.hpp"
 #include "mullion_format.hpp"
 #include "dxgi_swapchain_settings.hpp"
 #include "mullion_info.hpp"
@@ -150,8 +151,10 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IMTLDXGISwapChain, MTLD3
   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   float scale_factor = 1.0;
   // MetalFX spatial upscaling (d3d12.metalSpatialUpscale, or d3d11's when d3d12 has none): the shown buffer goes
-  // through `metalfx_scaler_` into `upscaled_`, scale_factor times its size
-  bool metalfx_ = false;
+  // through `metalfx_scaler_` into `upscaled_`, at the layer's size, or scale_factor times its own while the layer has
+  // none. both are null while there is nothing to upscale, and where MetalFX made none for `upscale_size_`
+  bool metalfx_requested_ = false;
+  UpscaleSize upscale_size_;
   Rc<SpatialScaler> metalfx_scaler_;
   WMT::Reference<WMT::Texture> upscaled_;
   HUDState hud;
@@ -222,7 +225,7 @@ public:
                      "d3d12.metalSpatialUpscale", config.getOption<bool>("d3d11.metalSpatialUpscale", false)
                  ))) {
       if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
-        metalfx_ = true;
+        metalfx_requested_ = true;
         scale_factor = std::max(
             config.getOption<float>(
                 "d3d12.metalSpatialUpscaleFactor", config.getOption<float>("d3d11.metalSpatialUpscaleFactor", 2)
@@ -648,11 +651,14 @@ public:
     }
     Rc<SpatialScaler> scaler;
     WMT::Reference<WMT::Texture> upscaled;
-    if (metalfx_) {
+    UpscaleSize upscale_size;
+    if (metalfx_requested_) {
       // the display's (or the window's) resolution; the factor where the layer has no size yet
-      uint32_t width = uint32_t(backbuffer_desc.Width * scale_factor), height = uint32_t(backbuffer_desc.Height * scale_factor);
-      presenter->upscaleOutputSize(uint32_t(backbuffer_desc.Width), backbuffer_desc.Height, width, height);
-      MakeUpscaler(backbuffers[0]->texture->pixelFormat(), backbuffer_desc, width, height, scaler, upscaled);
+      UpscaleSize shown{uint32_t(backbuffer_desc.Width * scale_factor), uint32_t(backbuffer_desc.Height * scale_factor)};
+      presenter->layerSize(shown.width, shown.height);
+      upscale_size = UpscaleTo({uint32_t(backbuffer_desc.Width), backbuffer_desc.Height}, shown);
+      if (upscale_size)
+        MakeUpscaler(backbuffers[0]->texture->pixelFormat(), backbuffer_desc, upscale_size, scaler, upscaled);
     }
 
     desc_ = desc;
@@ -661,6 +667,7 @@ public:
     present_queues_ = std::move(present_queues);
     metalfx_scaler_ = std::move(scaler);
     upscaled_ = std::move(upscaled);
+    upscale_size_ = upscale_size;
     // the first of the new buffers is the next to be presented
     current_buffer_ = 0;
     settings_.Resized();
@@ -721,13 +728,14 @@ public:
     return S_OK;
   };
 
-  // the MetalFX scaler of buffers of `desc` and `format` to `width` x `height`, and the texture it upscales into;
+  // the MetalFX scaler of buffers of `desc` and `format` to `size`, and the texture it upscales into;
   // neither where MetalFX makes no scaler of them
   void
   MakeUpscaler(
-      WMTPixelFormat format, const D3D12_RESOURCE_DESC &desc, uint32_t width, uint32_t height,
-      Rc<SpatialScaler> &scaler, WMT::Reference<WMT::Texture> &upscaled
+      WMTPixelFormat format, const D3D12_RESOURCE_DESC &desc, UpscaleSize size, Rc<SpatialScaler> &scaler,
+      WMT::Reference<WMT::Texture> &upscaled
   ) {
+    auto [width, height] = size;
     WMTTextureInfo info{};
     info.pixel_format = format;
     info.width = width;
@@ -784,20 +792,20 @@ public:
 
   void
   FollowLayerSize() {
-    if (!metalfx_scaler_ || backbuffers_.empty())
+    UpscaleSize shown;
+    if (!metalfx_requested_ || backbuffers_.empty() || !presenter->layerSize(shown.width, shown.height))
       return;
-    uint32_t width = upscaled_.width(), height = upscaled_.height();
-    if (!presenter->upscaleOutputSize(uint32_t(backbuffer_desc_.Width), backbuffer_desc_.Height, width, height) ||
-        (width == upscaled_.width() && height == upscaled_.height()))
+    auto size = UpscaleTo({uint32_t(backbuffer_desc_.Width), backbuffer_desc_.Height}, shown);
+    if (size == upscale_size_)
       return;
     Rc<SpatialScaler> scaler;
     WMT::Reference<WMT::Texture> upscaled;
-    MakeUpscaler(backbuffers_[0]->texture->pixelFormat(), backbuffer_desc_, width, height, scaler, upscaled);
-    if (!scaler)
-      return;
+    if (size)
+      MakeUpscaler(backbuffers_[0]->texture->pixelFormat(), backbuffer_desc_, size, scaler, upscaled);
     // the frames already queued hold the scaler and texture they were given (MTLD3D12CommandQueue::Commit)
     metalfx_scaler_ = std::move(scaler);
     upscaled_ = std::move(upscaled);
+    upscale_size_ = size;
     ApplyLayerProps();
   }
 
@@ -809,8 +817,8 @@ public:
         LayerSupportEDR()
     );
     // the target scaled as MetalFX scales the buffer: a window the picture keeps its size in has its own size
-    double width = settings_.target_width * (upscaled_ ? double(upscaled_.width()) / desc_.Width : scale_factor),
-           height = settings_.target_height * (upscaled_ ? double(upscaled_.height()) / desc_.Height : scale_factor);
+    double width = settings_.target_width * (upscaled_ ? double(upscaled_.width()) / desc_.Width : 1),
+           height = settings_.target_height * (upscaled_ ? double(upscaled_.height()) / desc_.Height : 1);
     if (presenter->changeLayerProperties(desc_.Format, target_color_space, width, height, desc_.SampleDesc.Count)) {
       // TODO(d3d12): flush command queue
     }
@@ -1045,13 +1053,14 @@ public:
 
     presentation_count_ += 1;
     current_buffer_ = (current_buffer_ + 1) % backbuffers_.size();
+    // a hidden window's wait is no part of a frame
+    static std::atomic_bool profiled = true;
+    if (profiled && !WMTFramePresented(true))
+      profiled = false;
     if (window_occluded) {
-      if (screen_refresh_rate_ < 0)
-        screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
-      waitWindowVisible(
-          hWnd, native_view_,
-          occludedPresentIntervalMs(screen_refresh_rate_ > 0 ? screen_refresh_rate_ : init_refresh_rate_)
-      );
+      waitWindowVisible(hWnd, native_view_);
+      if (profiled)
+        WMTFramePresented(false);
     }
     if (began) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));

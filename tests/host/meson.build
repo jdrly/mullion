@@ -18,6 +18,29 @@ test('host_display_cache', executable('host_display_cache', 'display_cache.cpp',
 test('host_window_occlusion', executable('host_window_occlusion', 'window_occlusion.cpp',
                                          include_directories : include_directories('../../src/winemetal'),
                                          override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# which waits for a fence are warned of, and when (d3d12_outstanding_waits.hpp)
+test('host_outstanding_waits', executable('host_outstanding_waits', 'outstanding_waits.cpp',
+     dependencies : dependency('threads', native : true), override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host')
+# when MetalFX has something to upscale (mullion_upscale.hpp)
+test('host_upscale', executable('host_upscale', 'upscale.cpp', override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host')
+# how long a hidden window's Present waits (mullion_window.hpp), with the window and the bridge faked
+test('host_window_throttle', executable('host_window_throttle', 'window_throttle.cpp',
+                                        include_directories : [mullion_native_include_path,
+                                                               include_directories('../../src/winemetal')],
+                                        cpp_args : ['-Wno-missing-field-initializers'],
+                                        override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# the frames Wine's hitch profiler gets (mullion_heat_prof.h), from a profiler this executable exports
+test('host_heat_prof', executable('host_heat_prof', 'heat_prof.cpp', export_dynamic : true,
+                                  include_directories : include_directories('../../src/winemetal'),
+                                  dependencies : [dependency('threads', native : true), dependency('dl', native : true)],
+                                  override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# a write to the shader store borrows its key and value only until it ends (mullion_cache_write.h)
+test('host_cache_write', executable('host_cache_write', 'cache_write.c',
+                                    include_directories : include_directories('../../src/winemetal'),
+                                    link_args : ['-arch', native_compiler_arch, '-lsqlite3'], native : true),
+     suite : 'host')
 test('host_geometry_budget', executable('host_geometry_budget', 'geometry_budget.cpp',
                                       include_directories : mullion_native_include_path,
                                       override_options : ['cpp_std=c++20'], native : true), suite : 'host')

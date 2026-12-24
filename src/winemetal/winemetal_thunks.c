@@ -1392,6 +1392,13 @@ WMTSetThreadQoS(uint32_t level) {
   return params.ret;
 }
 
+WINEMETAL_API bool
+WMTFramePresented(bool report) {
+  struct unixcall_frame_presented params = {report, 0};
+  UNIX_CALL(WMTUnixFramePresented, &params);
+  return params.ret;
+}
+
 WINEMETAL_API void
 WMTGetMemoryState(uint64_t *pressure, uint64_t *available) {
   struct unixcall_get_memory_state params = {0};
