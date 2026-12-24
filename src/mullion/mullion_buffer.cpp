@@ -32,13 +32,13 @@ std::atomic_uint64_t global_buffer_seq = {0};
 
 BufferAllocation::BufferAllocation(
     WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, uint32_t names,
-    std::shared_ptr<void> memory
+    std::shared_ptr<void> memory, const std::shared_ptr<DeviceResidency> &residency
 ) :
     memory_(std::move(memory)),
     info_(info),
     flags_(flags) {
   // (sub)allocate a minimum of 256B buffer so that texture can be created
-  info_.length = std::max(info_.length, 256ull);
+  info_.length = std::max<uint64_t>(info_.length, 256);
   suballocation_size_ = info_.length;
   if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && (names || suballocation_size_ <= MULLION_PAGE_SIZE)) {
     suballocation_size_ = align(info_.length, 16);
@@ -46,11 +46,25 @@ BufferAllocation::BufferAllocation(
     suballocation_count_ = info_.length / suballocation_size_;
   }
   fenceTrackers.resize(suballocation_count_);
-  if (flags_.test(BufferAllocationFlag::CpuPlaced)) {
-    memory_ = std::shared_ptr<void>(wsi::aligned_malloc(info_.length, MULLION_PAGE_SIZE), wsi::aligned_free);
-    info_.memory.set(memory_.get());
+  const auto length = info_.length;
+  const bool placed = flags_.test(BufferAllocationFlag::CpuPlaced);
+  if (residency && !memory_)
+    capacity_ = BufferPool::Capacity(length);
+  if (auto parked = capacity_ ? residency->TakeBuffer(info_.options, capacity_, placed) : std::nullopt) {
+    memory_ = std::move(parked->memory);
+    obj_ = std::move(parked->buffer);
+    info_ = parked->info;
+    residency_ = residency;
+  } else {
+    if (capacity_)
+      info_.length = capacity_;
+    if (placed) {
+      memory_ = std::shared_ptr<void>(wsi::aligned_malloc(info_.length, MULLION_PAGE_SIZE), wsi::aligned_free);
+      info_.memory.set(memory_.get());
+    }
+    obj_ = device.newBuffer(info_);
   }
-  obj_ = device.newBuffer(info_);
+  info_.length = length;
   if (diag::profile && obj_)
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   gpuAddress_ = info_.gpu_address;
@@ -111,14 +125,19 @@ BufferAllocation::BufferAllocation(
 
 void
 BufferAllocation::free() {
-  if (residency_)
+  if (residency_ && capacity_) {
+    info_.length = capacity_;
+    residency_->ParkBuffer({std::move(memory_), std::move(obj_), info_});
+  } else if (residency_) {
     residency_->Remove(resident_, memory_);
+  }
   delete this;
 }
 
 Rc<BufferAllocation>
 BufferAllocation::enter(const std::shared_ptr<DeviceResidency> &residency, WMT::Allocation allocation) {
-  if (residency && allocation) {
+  // a buffer from the pool has not left the set
+  if (residency && allocation && !residency_) {
     residency_ = residency;
     resident_ = allocation;
     residency_->Add(allocation);
@@ -245,7 +264,7 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, uint32_t names, std::shared_
   info.memory.set(memory.get());
   info.length = length_;
   info.options = options;
-  auto allocation = new BufferAllocation(device_, info, flags, names, std::move(memory));
+  auto allocation = new BufferAllocation(device_, info, flags, names, std::move(memory), residency_);
   return allocation->enter(residency_, allocation->obj_);
 };
 

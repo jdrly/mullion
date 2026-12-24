@@ -168,7 +168,7 @@ public:
 private:
   BufferAllocation(
       WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, uint32_t names,
-      std::shared_ptr<void> memory
+      std::shared_ptr<void> memory, const std::shared_ptr<DeviceResidency> &residency
   );
   BufferAllocation(
       WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMT::Heap heap,
@@ -199,8 +199,11 @@ private:
   uint32_t current_suballocation_ = 0;
   uint64_t suballocation_size_;
   uint32_t suballocation_count_ = 1;
+  // of obj_ where it is parked when the allocation is freed (BufferPool), which info_.length may be less than, or 0
+  uint64_t capacity_ = 0;
 
   std::shared_ptr<DeviceResidency> residency_;
+  // what free removes from the set, unless it parks obj_
   WMT::Reference<WMT::Allocation> resident_;
 };
 

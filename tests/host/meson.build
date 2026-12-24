@@ -34,6 +34,15 @@ test('host_residency', executable('host_residency', ['residency.cpp', '../../src
      # log.hpp's, which only a Windows compiler knows
      cpp_args : ['-D__cdecl=', '-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# a freed buffer serves the next allocation without leaving the set (mullion_buffer_pool.hpp), with the bridge faked
+test('host_buffer_pool', executable('host_buffer_pool',
+     ['buffer_pool.cpp', '../../src/mullion/mullion_allocation.cpp', '../../src/mullion/mullion_residency.cpp'],
+     include_directories : [mullion_include_path, mullion_native_include_path,
+                            include_directories('../../src/mullion', '../../src/winemetal', '../../src/util')],
+     # log.hpp's, which only a Windows compiler knows
+     cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers'],
+     dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # D3D11's Metal 4 queue and the presents it hands to Metal 3 (mullion_metal4.hpp), with the bridge faked
 test('host_metal4', executable('host_metal4',
      ['metal4.cpp', '../../src/mullion/mullion_metal4.cpp', '../../src/mullion/mullion_residency.cpp'],

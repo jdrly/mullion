@@ -1,0 +1,460 @@
+// contract: a freed allocation's buffer stays in the device's residency set and serves the next allocation of its
+// options and capacity, without a call that makes a buffer or changes the set; the allocation has the length, names
+// and views it would have in a buffer of its own; memory of others is never kept; and what leaves the pool is in the
+// set until a commit takes it out (mullion_buffer_pool.hpp, mullion_residency.hpp). the bridge is a fake here
+#include <windows.h>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <set>
+#include <thread>
+
+// what mullion_diag.hpp calls only while profiling
+inline BOOL
+QueryPerformanceFrequency(LARGE_INTEGER *frequency) {
+  frequency->QuadPart = 1;
+  return true;
+}
+inline BOOL
+QueryPerformanceCounter(LARGE_INTEGER *ticks) {
+  ticks->QuadPart = 0;
+  return true;
+}
+inline DWORD
+GetCurrentThreadId() {
+  return 0;
+}
+
+#include "../../src/mullion/mullion_buffer.cpp"
+
+using namespace mullion;
+using Flag = BufferAllocationFlag;
+
+#define EXPECT(what)                                                                                                   \
+  if (!(what))                                                                                                         \
+  std::printf("failed: line %d: %s\n", __LINE__, #what), std::exit(1)
+
+struct Object {
+  int references = 1;
+  uint64_t length = 0, address = 0;
+  void *memory = nullptr;
+  bool owned = false;
+};
+static constexpr obj_handle_t kDevice = 1, kSet = 2, kHeap = 3;
+static std::mutex fake;
+static std::map<obj_handle_t, Object> objects;
+static std::set<obj_handle_t> pending, members;
+static obj_handle_t next = 100;
+static unsigned made, changed, commits;
+static uint64_t view_width, view_bytes;
+
+static obj_handle_t
+Make(Object object = {}) {
+  objects[++next] = object;
+  return next;
+}
+static size_t
+Count() {
+  std::lock_guard lock(fake);
+  return objects.size();
+}
+
+void
+NSObject_retain(obj_handle_t object) {
+  std::lock_guard lock(fake);
+  EXPECT(objects.count(object));
+  objects[object].references++;
+}
+void
+NSObject_release(obj_handle_t object) {
+  std::lock_guard lock(fake);
+  EXPECT(objects.count(object));
+  if (--objects[object].references)
+    return;
+  EXPECT(!members.count(object));
+  if (objects[object].owned)
+    std::free(objects[object].memory);
+  objects.erase(object);
+}
+obj_handle_t
+MTLDevice_newBuffer(obj_handle_t, WMTBufferInfo *info) {
+  std::lock_guard lock(fake);
+  made++;
+  Object buffer{.length = info->length, .memory = info->memory.ptr};
+  if (!buffer.memory && !(info->options & WMTResourceStorageModePrivate))
+    buffer.memory = std::malloc(info->length), buffer.owned = true;
+  info->memory.set(buffer.memory);
+  info->gpu_address = buffer.address = (next + 1) << 32;
+  return Make(buffer);
+}
+obj_handle_t
+MTLHeap_newBuffer(obj_handle_t, WMTBufferInfo *info, uint64_t) {
+  std::lock_guard lock(fake);
+  info->memory.set(nullptr);
+  return Make({.length = info->length});
+}
+obj_handle_t
+MTLDevice_newPlacementSparseBuffer(obj_handle_t, uint64_t length, WMTResourceOptions, WMTSparsePageSize, uint64_t *) {
+  std::lock_guard lock(fake);
+  return Make({.length = length});
+}
+uint64_t
+MTLDevice_sparseTileSizeInBytes(obj_handle_t, WMTSparsePageSize) {
+  return 65536;
+}
+obj_handle_t
+MTLBuffer_newTexture(obj_handle_t buffer, WMTTextureInfo *info, uint64_t offset, uint64_t bytes) {
+  std::lock_guard lock(fake);
+  EXPECT(offset + bytes <= objects[buffer].length);
+  view_width = info->width, view_bytes = bytes;
+  return Make();
+}
+bool
+MTLDevice_supportsFamily(obj_handle_t, WMTGPUFamily) {
+  return true;
+}
+void
+MTLBuffer_updateContents(obj_handle_t, uint64_t, WMTConstMemoryPointer, uint64_t) {}
+obj_handle_t
+MTLDevice_newResidencySet(obj_handle_t, uint64_t, obj_handle_t *) {
+  std::lock_guard lock(fake);
+  objects[kSet];
+  return kSet;
+}
+void
+MTLResidencySet_addAllocations(obj_handle_t, const obj_handle_t *allocations, uint64_t count) {
+  std::lock_guard lock(fake);
+  for (uint64_t i = 0; i < count; i++) {
+    EXPECT(objects.count(allocations[i]) && pending.insert(allocations[i]).second);
+    changed++;
+  }
+}
+void
+MTLResidencySet_removeAllocations(obj_handle_t, const obj_handle_t *allocations, uint64_t count) {
+  std::lock_guard lock(fake);
+  for (uint64_t i = 0; i < count; i++) {
+    EXPECT(objects.count(allocations[i]) && pending.erase(allocations[i]));
+    changed++;
+  }
+}
+void
+MTLResidencySet_commit(obj_handle_t) {
+  std::lock_guard lock(fake);
+  commits++;
+  members = pending;
+}
+void
+MTLResidencySet_requestResidency(obj_handle_t) {}
+obj_handle_t
+NSObject_description(obj_handle_t) {
+  return 0;
+}
+uint64_t
+NSString_lengthOfBytesUsingEncoding(obj_handle_t, WMTStringEncoding) {
+  return 0;
+}
+uint32_t
+NSString_getCString(obj_handle_t, char *, uint64_t, WMTStringEncoding) {
+  return false;
+}
+void
+WMTDiagTimeCalls() {}
+uint32_t
+WMTDiagWrite(const char *, const char *, uint64_t) {
+  return true;
+}
+void
+mullion::Logger::err(const std::string &) {}
+std::string
+mullion::env::getEnvVar(const char *) {
+  return {};
+}
+const trace::Mask &
+mullion::trace::Get() {
+  static const Mask none;
+  return none;
+}
+std::string
+mullion::trace::Directory() {
+  return {};
+}
+uint32_t
+mullion::MTLGetTexelSize(WMTPixelFormat) {
+  return 4;
+}
+void *
+mullion::wsi::aligned_malloc(size_t size, size_t) {
+  return std::malloc(size);
+}
+void
+mullion::wsi::aligned_free(void *memory) {
+  {
+    std::lock_guard lock(fake);
+    // Metal gave up the buffer over it first
+    for (auto &[handle, object] : objects)
+      EXPECT(object.memory != memory);
+  }
+  std::free(memory);
+}
+
+static WMT::Device
+Device() {
+  WMT::Device device;
+  device.handle = kDevice;
+  return device;
+}
+static std::shared_ptr<DeviceResidency>
+Residency() {
+  auto residency = DeviceResidency::Create(Device());
+  EXPECT(residency && Count() == 1);
+  return residency;
+}
+// after the residency's last reference
+static void
+ExpectNothingLeft() {
+  EXPECT(objects.empty() && members.empty() && pending.empty());
+}
+static Rc<BufferAllocation>
+Allocate(const std::shared_ptr<DeviceResidency> &residency, uint64_t length, Flags<Flag> flags, uint32_t names = 0) {
+  return Buffer(length, Device(), residency).allocate(flags, names);
+}
+
+static_assert(BufferPool::Capacity(1) == 256 && BufferPool::Capacity(256) == 256 && BufferPool::Capacity(257) == 512);
+static_assert(BufferPool::Capacity(642656) == 1 << 20 && BufferPool::Capacity(526176) == 1 << 20);
+static_assert(BufferPool::Capacity(4 << 20) == 4 << 20 && !BufferPool::Capacity((4 << 20) + 1));
+
+// frames that make and release what the ones before did
+static void
+SteadyState() {
+  auto residency = Residency();
+  static const std::pair<uint64_t, Flags<Flag>> frame[] = {
+      {642656, {Flag::CpuWriteCombined, Flag::SuballocateFromOnePage}},
+      {526176, {Flag::CpuWriteCombined, Flag::SuballocateFromOnePage}},
+      {256, {}},
+      {64, {Flag::CpuWriteCombined, Flag::SuballocateFromOnePage}},
+      {8192, Flag::GpuManaged},
+      {8192, Flag::GpuPrivate},
+      {4096, Flag::CpuPlaced},
+  };
+  for (int i = 0; i < 10; i++) {
+    std::vector<Rc<BufferAllocation>> allocations;
+    for (auto &[length, flags] : frame)
+      allocations.push_back(Allocate(residency, length, flags));
+    residency->Commit();
+    for (auto &allocation : allocations)
+      EXPECT(members.count(allocation->buffer().handle));
+    EXPECT(made == std::size(frame) && changed == std::size(frame) && commits == 1);
+  }
+  residency->Commit();
+  EXPECT(commits == 1 && members.size() == std::size(frame));
+  residency.reset();
+  EXPECT(commits == 2);
+  ExpectNothingLeft();
+}
+
+// a buffer of another capacity, options or kind of memory is never taken
+static void
+Buckets() {
+  auto residency = Residency();
+  auto handle = [&](uint64_t length, Flags<Flag> flags) { return Allocate(residency, length, flags)->buffer().handle; };
+  std::set<obj_handle_t> apart{
+      handle(1024, {}),
+      handle(1025, {}),
+      handle(1024, Flag::CpuWriteCombined),
+      handle(1024, Flag::GpuManaged),
+      handle(1024, Flag::GpuPrivate),
+      handle(1024, Flag::CpuPlaced),
+      handle(1024, {Flag::CpuPlaced, Flag::CpuWriteCombined}),
+  };
+  EXPECT(apart.size() == 7);
+  auto shared = handle(1024, {});
+  EXPECT(apart.count(shared) && shared == handle(513, {}) && shared != handle(512, {}));
+  // the one parked last, whose memory the caches may still have
+  auto a = Allocate(residency, 1024, {}), b = Allocate(residency, 1024, {});
+  auto last = b->buffer().handle;
+  a = nullptr, b = nullptr;
+  EXPECT(handle(1024, {}) == last);
+}
+
+// lengths, names, addresses and views, in a buffer made for the allocation and in one taken from the pool
+static void
+Exact() {
+  auto residency = Residency();
+  obj_handle_t handle = 0;
+  for (int i = 0; i < 2; i++) {
+    Buffer buffer(5000, Device(), residency);
+    auto key = buffer.createView({.format = WMTPixelFormatR32Uint});
+    auto allocation = buffer.allocate({Flag::CpuWriteCombined, Flag::SuballocateFromOnePage}, 3);
+    EXPECT(allocation->info().length == 3 * 5008 && objects[allocation->buffer().handle].length == 16384);
+    EXPECT(allocation->suballocationOffset(1) == 5008);
+    EXPECT(allocation->hasSuballocatoin(2) && !allocation->hasSuballocatoin(3));
+    EXPECT(allocation->fenceTrackers.size() == 3 && allocation->currentSuballocation() == 0);
+    allocation->useSuballocation(2);
+    auto &object = objects[allocation->buffer().handle];
+    EXPECT(allocation->gpuAddress() == object.address && allocation->mappedMemory(0) == object.memory);
+    // the view is the allocation's own, not one left by the last
+    view_width = 0;
+    EXPECT(buffer.view(key, allocation.ptr()));
+    EXPECT(view_width == 3 * 5008 / 4 && view_bytes == 3 * 5008);
+    EXPECT(!i || handle == allocation->buffer().handle);
+    handle = allocation->buffer().handle;
+  }
+  auto small = Allocate(residency, 20, {});
+  EXPECT(small->info().length == 256);
+  auto longer = Allocate(residency, 9000, {});
+  EXPECT(longer->info().length == 9000 && objects[longer->buffer().handle].length == 16384);
+}
+
+// an application's memory, a heap's, a sparse buffer, another API's, one too long, and those the caller registers
+static void
+NeverKept() {
+  auto residency = Residency();
+  auto idle = Count();
+  WMT::Heap heap;
+  heap.handle = kHeap;
+  objects[kHeap];
+  auto released = [&](Rc<BufferAllocation> &&allocation) {
+    auto handle = allocation->buffer().handle;
+    residency->Commit();
+    allocation = nullptr;
+    residency->Commit();
+    std::lock_guard lock(fake);
+    return !objects.count(handle);
+  };
+  auto pages = std::shared_ptr<void>(std::malloc(4096), wsi::aligned_free);
+  std::weak_ptr<void> kept = pages;
+  EXPECT(released(Buffer(4096, Device(), residency).allocate({}, 0, std::move(pages))) && kept.expired());
+  EXPECT(released(Buffer(4096, Device(), residency).allocate(Flag::GpuPrivate, heap, 0)));
+  EXPECT(released(Buffer(4096, Device(), residency).allocate({}, WMTSparsePageSize64)));
+  WMTBufferInfo info{.length = 4096, .options = WMTResourceHazardTrackingModeUntracked};
+  auto foreign = Device().newBuffer(info);
+  EXPECT(released(Buffer(4096, Device(), residency).wrap(std::move(foreign), info, {}, {})));
+  auto longer = Allocate(residency, BufferPool::kMaxCapacity + 1, {});
+  EXPECT(objects[longer->buffer().handle].length == BufferPool::kMaxCapacity + 1);
+  EXPECT(released(std::move(longer)));
+  auto registered = Allocate(nullptr, 5000, {});
+  EXPECT(objects[registered->buffer().handle].length == 5000);
+  EXPECT(released(std::move(registered)));
+  NSObject_release(kHeap);
+  EXPECT(Count() == idle);
+}
+
+// at the cap the longest parked leaves the set, and lives until the commit that takes it out
+static void
+Cap() {
+  auto residency = Residency();
+  constexpr size_t fit = BufferPool::kMaxBytes / BufferPool::kMaxCapacity;
+  std::vector<Rc<BufferAllocation>> allocations;
+  std::vector<obj_handle_t> handles;
+  allocations.push_back(Allocate(residency, 256, {}));
+  for (size_t i = 0; i < fit; i++)
+    allocations.push_back(Allocate(residency, BufferPool::kMaxCapacity, i % 2 ? Flag::GpuPrivate : Flag::CpuPlaced));
+  for (auto &allocation : allocations)
+    handles.push_back(allocation->buffer().handle);
+  residency->Commit();
+  auto before = commits;
+  for (size_t i = 0; i < fit; i++)
+    allocations[i] = nullptr;
+  // the 256 bytes and all but one of the largest fit
+  residency->Commit();
+  EXPECT(commits == before);
+  allocations[fit] = nullptr;
+  EXPECT(members.count(handles[0]) && objects.count(handles[0]));
+  residency->Commit();
+  EXPECT(commits == before + 1 && !objects.count(handles[0]) && members.size() == fit);
+  allocations.push_back(Allocate(residency, BufferPool::kMaxCapacity, Flag::GpuManaged));
+  allocations.back() = nullptr;
+  residency->Commit();
+  EXPECT(!objects.count(handles[1]) && objects.count(handles[2]) && members.size() == fit);
+
+  // small ones are bounded by their count
+  allocations.clear();
+  constexpr size_t most = BufferPool::kMaxBytes / BufferPool::kMinCharge;
+  for (size_t i = 0; i < most + 10; i++)
+    allocations.push_back(Allocate(residency, 256, {}));
+  allocations.clear();
+  residency->Commit();
+  EXPECT(members.size() == most);
+}
+
+// an allocation may be the last to hold the set, and one may go before any commit
+static void
+Teardown() {
+  auto residency = Residency();
+  auto last = Allocate(residency, 1000, Flag::CpuPlaced);
+  Allocate(residency, 1000, Flag::CpuPlaced);
+  Allocate(residency, 5000, Flag::GpuPrivate);
+  residency.reset();
+  EXPECT(Count() == 4);
+  last = nullptr;
+  ExpectNothingLeft();
+}
+
+// threads that allocate, one that releases what the GPU is done with, and the queue's and the heartbeat's commits
+static void
+Threads() {
+  auto residency = Residency();
+  std::mutex mutex;
+  std::vector<std::pair<Rc<BufferAllocation>, char>> retired;
+  std::atomic<bool> done = false;
+  auto retire = [&] {
+    std::vector<std::pair<Rc<BufferAllocation>, char>> batch;
+    {
+      std::lock_guard lock(mutex);
+      batch.swap(retired);
+    }
+    // no other allocation had the buffer meanwhile
+    for (auto &[allocation, mark] : batch)
+      EXPECT(static_cast<char *>(allocation->mappedMemory(0))[allocation->info().length - 1] == mark);
+  };
+  std::thread finish([&] {
+    while (!done)
+      retire();
+  });
+  std::thread heartbeat([&] {
+    while (!done)
+      residency->CommitIdle(true);
+  });
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 3; t++)
+    threads.emplace_back([&, t] {
+      static constexpr uint64_t lengths[] = {256, 5000, 70000, 3 << 20};
+      for (int i = 0; i < 1500; i++) {
+        auto allocation = Allocate(residency, lengths[i % 4], i % 3 ? Flag::CpuPlaced : Flag::CpuWriteCombined);
+        char mark = char(t * 40 + i % 40);
+        static_cast<char *>(allocation->mappedMemory(0))[allocation->info().length - 1] = mark;
+        residency->Commit();
+        {
+          std::lock_guard lock(fake);
+          EXPECT(members.count(allocation->buffer().handle));
+        }
+        std::lock_guard lock(mutex);
+        retired.emplace_back(std::move(allocation), mark);
+      }
+    });
+  for (auto &thread : threads)
+    thread.join();
+  done = true;
+  finish.join();
+  heartbeat.join();
+  retire();
+  residency.reset();
+  ExpectNothingLeft();
+}
+
+int
+main() {
+  SteadyState();
+  Buckets();
+  ExpectNothingLeft();
+  Exact();
+  ExpectNothingLeft();
+  NeverKept();
+  ExpectNothingLeft();
+  Cap();
+  ExpectNothingLeft();
+  Teardown();
+  Threads();
+  std::puts("passed");
+}

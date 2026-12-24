@@ -1,10 +1,10 @@
 # resource buffer creations are absent from the profile
 --- a/src/mullion/mullion_buffer.cpp
 +++ b/src/mullion/mullion_buffer.cpp
-@@ -51,7 +51,7 @@
-     info_.memory.set(memory_.get());
+@@ -65,7 +65,7 @@
+     obj_ = device.newBuffer(info_);
    }
-   obj_ = device.newBuffer(info_);
+   info_.length = length;
 -  if (diag::profile && obj_)
 +  if (false && diag::profile && obj_)
      diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));

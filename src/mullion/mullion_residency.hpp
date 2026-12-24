@@ -1,8 +1,11 @@
 #pragma once
 #include "Metal.hpp"
+#include "mullion_buffer_pool.hpp"
 #include "thread.hpp"
 #include <memory>
+#include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace mullion {
@@ -36,6 +39,19 @@ public:
   // `memory`: the host memory the allocation wraps, kept until Metal has given the allocation up
   void Remove(WMT::Allocation allocation, std::shared_ptr<void> memory = {});
 
+  // a parked backing (BufferPool::Take). it is still in the set: its Add passes to the caller, with the Remove
+  std::optional<BufferBacking>
+  TakeBuffer(WMTResourceOptions options, uint64_t capacity, bool placed) {
+    return buffers_.Take(options, capacity, placed);
+  }
+  // instead of the Remove of a buffer no command buffer in flight can use. it stays in the set, without a commit,
+  // until it is taken again, makes room for others or the device ends
+  void
+  ParkBuffer(BufferBacking &&backing) {
+    for (auto &evicted : buffers_.Park(std::move(backing)))
+      Remove(evicted.buffer, std::move(evicted.memory));
+  }
+
   // makes the changes since the last commit take effect: right before a command buffer that may rely on them commits
   void Commit();
   // the same from the heartbeat, and asks macOS to keep an idle GPU's memory wired (mullion_heartbeat.hpp)
@@ -45,6 +61,18 @@ private:
   struct Removal {
     std::shared_ptr<void> memory; // before the allocation, so it is freed after
     WMT::Reference<WMT::Allocation> allocation;
+  };
+
+  // takes what is still parked out of the set before it is released
+  struct ResidentBuffers : BufferPool {
+    DeviceResidency &residency;
+
+    ResidentBuffers(DeviceResidency &residency) : residency(residency) {}
+    ~ResidentBuffers() {
+      for (auto &backing : Drain())
+        residency.Remove(backing.buffer, std::move(backing.memory));
+      residency.Commit();
+    }
   };
 
   DeviceResidency(WMT::Reference<WMT::ResidencySet> &&set) : set_(std::move(set)) {}
@@ -58,6 +86,8 @@ private:
   std::unordered_map<obj_handle_t, uint32_t> holders_;
   std::unordered_map<obj_handle_t, WMT::Reference<WMT::Allocation>> additions_;
   std::vector<Removal> removals_;
+  // last: its destructor uses the set and the lists
+  ResidentBuffers buffers_{*this};
 };
 
 } // namespace mullion
