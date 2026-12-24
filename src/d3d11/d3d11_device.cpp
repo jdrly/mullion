@@ -11,6 +11,7 @@
 #include "d3d11_context.hpp"
 #include "d3d11_context_state.hpp"
 #include "d3d11_device.hpp"
+#include "d3d11_gw2_metalfx.hpp"
 #include "d3d11_pipeline_cache.hpp"
 #include "d3d11_private.h"
 #include "d3d11_query.hpp"
@@ -708,8 +709,12 @@ public:
     if (pClassLinkage != nullptr)
       WARN("Class linkage not supported");
 
-    return pipeline_cache_->AddPixelShader(pShaderBytecode, BytecodeLength,
-                                           ppPixelShader);
+    HRESULT hr = pipeline_cache_->AddPixelShader(pShaderBytecode, BytecodeLength,
+                                                 ppPixelShader);
+    // the only place that sees the bytecode the contexts judge the shader by
+    if (hr == S_OK && subsample::Enabled())
+      subsample::shaders.Note(Sha1HashState::compute(pShaderBytecode, BytecodeLength), pShaderBytecode, BytecodeLength);
+    return hr;
   }
 
   HRESULT STDMETHODCALLTYPE

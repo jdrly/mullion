@@ -36,10 +36,12 @@
 #include "d3d11_context_state.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_gw2_ds.hpp"
+#include "d3d11_gw2_metalfx.hpp"
 #include "d3d11_pipeline.hpp"
 #include "d3d11_query.hpp"
 #include "mullion_buffer.hpp"
 #include "mullion_context.hpp"
+#include "mullion_d3d11_stats.hpp"
 #include "mullion_diag.hpp"
 #include "mullion_format.hpp"
 #include "mullion_info.hpp"
@@ -1504,6 +1506,7 @@ public:
     uint32_t ControlPointCount;
     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
       return;
+    SubsampleDraw subsample(this, VertexCount, 1, "Draw");
     DrawCallStatus status = PreDraw<false>();
     if (status == DrawCallStatus::Invalid)
       return;
@@ -1545,6 +1548,7 @@ public:
     uint32_t ControlPointCount;
     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
       return;
+    SubsampleDraw subsample(this, IndexCount, 1, "DrawIndexed");
     DrawCallStatus status = PreDraw<true>();
     if (status == DrawCallStatus::Invalid)
       return;
@@ -1598,6 +1602,7 @@ public:
     uint32_t ControlPointCount;
     if (!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
       return;
+    SubsampleDraw subsample(this, VertexCountPerInstance, InstanceCount, "DrawInstanced");
     DrawCallStatus status = PreDraw<false>();
     if (status == DrawCallStatus::Invalid)
       return;
@@ -1645,6 +1650,7 @@ public:
     uint32_t ControlPointCount;
     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
       return;
+    SubsampleDraw subsample(this, IndexCountPerInstance, InstanceCount, "DrawIndexedInstanced");
     DrawCallStatus status = PreDraw<true>();
     if (status == DrawCallStatus::Invalid)
       return;
@@ -6621,6 +6627,293 @@ public:
     return status == DrawCallStatus::Ordinary;
   }
   bool so_raster_pass_ = false;
+
+  // MULLION_SUBSAMPLE_METALFX (off unless 1, read once; d3d11_gw2_metalfx.hpp): the draw that stretches GW2's 3D scene
+  // over the target its UI is drawn on samples a MetalFX upscale of the scene. only the encoder's binding of that pixel
+  // shader slot changes, and only for that draw: the application's state never does
+  const subsample::Mode subsample_mode_ = subsample::settings().mode;
+
+  struct SubsampleUpscaler {
+    // null where MetalFX has no scaler for the shape, or there is no memory for its output
+    Rc<SpatialScaler> scaler;
+    Rc<Texture> output;
+    explicit operator bool() const {
+      return scaler != nullptr;
+    }
+  };
+  subsample::Upscalers<SubsampleUpscaler> subsample_upscalers_;
+  // the device keeps every shader and blend state it makes for as long as it lives
+  subsample::Memo<subsample::PixelShader, 64> subsample_shaders_;
+  subsample::Memo<bool, 16> subsample_blends_;
+
+  // around a draw, before its state is recorded
+  struct SubsampleDraw {
+    MTLD3D11DeviceContextImplBase *context;
+    // the pixel shader slot that has the upscale bound, or -1
+    int slot;
+
+    SubsampleDraw(MTLD3D11DeviceContextImplBase *context, UINT vertices, UINT instances, const char *call) :
+        context(context),
+        slot(
+            unlikely(subsample::MayStretch(context->subsample_mode_, vertices, instances))
+                ? context->UpscaleSubsample(vertices, call)
+                : -1
+        ) {}
+    SubsampleDraw(const SubsampleDraw &) = delete;
+    ~SubsampleDraw() {
+      if (unlikely(slot >= 0)) {
+        auto srv = context->state_.ShaderStages[PipelineStage::Pixel].SRVs[slot].SRV.ptr();
+        context->BindSubsampleSource(slot, srv->texture(), srv->viewId());
+      }
+    }
+  };
+
+  void
+  BindSubsampleSource(unsigned slot, Rc<Texture> &&texture, uint64_t view) {
+    EmitST([=, texture = std::move(texture)](ArgumentEncodingContext &enc) mutable {
+      enc.bindTexture<PipelineStage::Pixel>(slot, forward_rc(texture), view);
+    });
+    state_.ShaderStages[PipelineStage::Pixel].SRVs.set_dirty(slot);
+  }
+
+  // the draw's state, as subsample::Decide asks for it
+  struct SubsampleFacts {
+    MTLD3D11DeviceContextImplBase *context;
+    ManagedShader pixel;
+
+    subsample::Target
+    target() {
+      auto &om = context->state_.OutputMerger;
+      auto &rasterizer = context->state_.Rasterizer;
+      auto &viewport = rasterizer.viewports[0];
+      auto &rtv = om.RTVs[0]->description();
+      return {
+          .targets = unsigned(std::count_if(om.RTVs, om.RTVs + om.NumRTVs, [](auto &rtv) { return bool(rtv); })),
+          .size = {rtv.Width, rtv.Height},
+          .swapchain = subsample::swapchain_size.Get(),
+          .samples = rtv.SampleCount,
+          .viewports = rasterizer.NumViewports,
+          .x = viewport.TopLeftX,
+          .y = viewport.TopLeftY,
+          .width = viewport.Width,
+          .height = viewport.Height,
+      };
+    }
+
+    bool
+    blends() {
+      auto state = context->state_.OutputMerger.BlendState;
+      return state && context->subsample_blends_.Get(state, [&] {
+        D3D11_BLEND_DESC1 desc;
+        state->GetDesc1(&desc);
+        return desc.RenderTarget[0].BlendEnable || desc.RenderTarget[0].LogicOpEnable;
+      });
+    }
+
+    const subsample::PixelShader &
+    shader() {
+      return context->subsample_shaders_.Get(pixel, [&] {
+        auto &sha1 = pixel->sha1();
+        return subsample::JudgeShader(subsample::shaders.Find(sha1), sha1, subsample::settings().pin);
+      });
+    }
+
+    subsample::Size
+    SizeOf(unsigned slot) {
+      auto &SRVs = context->state_.ShaderStages[PipelineStage::Pixel].SRVs;
+      auto texture = SRVs.test_bound(slot) ? SRVs[slot].SRV->texture_ : nullptr;
+      if (!texture)
+        return {};
+      switch (texture->textureType()) {
+      case WMTTextureType2D:
+      case WMTTextureType2DArray:
+      case WMTTextureType2DMultisample:
+      case WMTTextureType2DMultisampleArray: {
+        TextureViewKey view = SRVs[slot].SRV->viewId();
+        return {texture->width(view), texture->height(view)};
+      }
+      default:
+        return {};
+      }
+    }
+
+    subsample::Sources
+    sources(subsample::Size target) {
+      auto &reflection = pixel->reflection();
+      return subsample::ScanSources(
+          reflection.SRVSlotMaskLo, reflection.SRVSlotMaskHi, target, [&](unsigned slot) { return SizeOf(slot); }
+      );
+    }
+
+    subsample::Source
+    source(unsigned slot) {
+      auto srv = context->state_.ShaderStages[PipelineStage::Pixel].SRVs[slot].SRV.ptr();
+      auto texture = srv->texture_;
+      TextureViewKey view = srv->viewId();
+      return {
+          .format = uint32_t(texture->pixelFormat(view)),
+          .plain_view = texture->textureType(view) == WMTTextureType2D,
+          .first_level = view.mip_start == 0,
+          .levels = texture->miplevelCount(),
+          .samples = texture->sampleCount(),
+          .shader_read = bool(texture->usage() & WMTTextureUsageShaderRead),
+      };
+    }
+  };
+
+  // the slot that has the upscale bound for the draw, or -1 where the draw is none to upscale for
+  int
+  UpscaleSubsample(UINT vertices, const char *call) {
+    auto topology = state_.InputAssembler.Topology;
+    auto pixel = GetManagedShader<PipelineStage::Pixel>();
+    if ((topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) ||
+        !pixel || state_.ShaderStages[PipelineStage::Geometry].Shader ||
+        state_.ShaderStages[PipelineStage::Hull].Shader || state_.ShaderStages[PipelineStage::Domain].Shader ||
+        !state_.OutputMerger.NumRTVs || !state_.OutputMerger.RTVs[0])
+      return -1;
+    auto decision = subsample::Decide(subsample_mode_, SubsampleFacts{this, pixel});
+    if (!decision.candidate)
+      return -1;
+
+    const unsigned slot = decision.sources.slot;
+    SubsampleUpscaler upscaler;
+    if (decision.accepted() && subsample_mode_ == subsample::Mode::On) {
+      upscaler = subsample_upscalers_.For(
+          {decision.source.format, decision.sources.size, decision.target.size},
+          [&](const subsample::Shape &shape) { return MakeSubsampleUpscaler(shape); }
+      );
+      if (!upscaler)
+        decision.refusal = subsample::Refusal::MetalFX;
+    }
+    if (d3d11_stats::Enabled())
+      subsample::counters.Candidate(decision.accepted());
+    LogSubsampleCandidate(decision, pixel, vertices, call);
+    if (!upscaler)
+      return -1;
+
+    auto srv = state_.ShaderStages[PipelineStage::Pixel].SRVs[slot].SRV.ptr();
+    auto source = srv->texture();
+    PrepareTextureUse({source});
+    // MetalFX encodes outside a pass: the draw goes on in the next, which loads the target
+    InvalidateCurrentPass();
+    UseWrappedView(srv, false);
+    EmitOP([source = std::move(source), view = TextureViewKey(srv->viewId()), output = upscaler.output,
+            scaler = upscaler.scaler](ArgumentEncodingContext &enc) mutable {
+      auto &scaler_info = enc.currentFrameStatistics().last_scaler_info;
+      scaler_info.type = ScalerType::Spatial;
+      scaler_info.input_width = source->width(view);
+      scaler_info.input_height = source->height(view);
+      scaler_info.output_width = output->width();
+      scaler_info.output_height = output->height();
+      // copies: a deferred context's list may run again
+      enc.upscale(source, view, output, scaler);
+    });
+    const uint64_t view = upscaler.output->fullView;
+    BindSubsampleSource(slot, std::move(upscaler.output), view);
+    if (d3d11_stats::Enabled())
+      subsample::counters.Upscaled();
+    return slot;
+  }
+
+  SubsampleUpscaler
+  MakeSubsampleUpscaler(const subsample::Shape &shape) {
+    auto metal = device->GetMTLDevice();
+    const auto format = WMTPixelFormat(shape.format);
+    const bool hdr = subsample::ProcessingOf(shape.format) == subsample::Processing::Hdr;
+    auto text = std::format(
+        "{}x{} -> {}x{} format {} ({})", shape.input.width, shape.input.height, shape.output.width,
+        shape.output.height, shape.format, hdr ? "HDR" : "perceptual"
+    );
+    if (!metal.supportsFXSpatialScaler()) {
+      ERR("SUBSAMPLE: this device has no MetalFX spatial scaler, not upscaled: ", text);
+      return {};
+    }
+    WMTFXSpatialScalerInfo info{};
+    info.color_format = format;
+    info.output_format = format;
+    info.input_width = shape.input.width;
+    info.input_height = shape.input.height;
+    info.output_width = shape.output.width;
+    info.output_height = shape.output.height;
+    info.hdr = hdr;
+    Rc<SpatialScaler> scaler = new SpatialScaler(metal, info);
+    if (!scaler->scaler()) {
+      ERR("SUBSAMPLE: MetalFX made no spatial scaler, not upscaled: ", text);
+      return {};
+    }
+    WMTTextureInfo texture_info{};
+    texture_info.width = shape.output.width;
+    texture_info.height = shape.output.height;
+    texture_info.depth = 1;
+    texture_info.array_length = 1;
+    texture_info.mipmap_level_count = 1;
+    texture_info.pixel_format = format;
+    texture_info.sample_count = 1;
+    texture_info.type = WMTTextureType2D;
+    // what MetalFX may write its output with (MTLFXSpatialScaler.outputTextureUsage), and the draw's read
+    texture_info.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite | WMTTextureUsageRenderTarget;
+    texture_info.options = WMTResourceStorageModePrivate;
+    Rc<Texture> output = new Texture(texture_info, metal);
+    Flags<TextureAllocationFlag> flags;
+    flags.set(TextureAllocationFlag::GpuPrivate);
+    auto allocation = output->allocate(flags);
+    if (!allocation->texture()) {
+      ERR("SUBSAMPLE: out of memory for the output, not upscaled: ", text);
+      return {};
+    }
+    output->rename(std::move(allocation));
+    Logger::info("SUBSAMPLE: MetalFX spatial scaler " + text);
+    return {std::move(scaler), std::move(output)};
+  }
+
+  // each kind of candidate once in the process, by which a session shows what the game draws
+  void
+  LogSubsampleCandidate(const subsample::Decision &decision, ManagedShader pixel, UINT vertices, const char *call) {
+    auto &target = decision.target;
+    auto &sources = decision.sources;
+    const char *refusal = subsample::NameOf(decision.refusal);
+    auto rtv_format = uint32_t(state_.OutputMerger.RTVs[0]->pixelFormat());
+    auto key = subsample::Key()
+                   .Add(vertices)
+                   .Add(std::string_view(call))
+                   .Add(uint64_t(target.size.width) << 32 | target.size.height)
+                   .Add(uint64_t(sources.size.width) << 32 | sources.size.height)
+                   .Add(rtv_format)
+                   .Add(std::hash<Sha1Digest>{}(pixel->sha1()))
+                   .Add(std::string_view(refusal));
+    const unsigned seen = subsample::sightings.Note(key.hash());
+    if (!seen)
+      return;
+    SubsampleFacts facts{this, pixel};
+    std::string textures;
+    auto &reflection = pixel->reflection();
+    subsample::ScanSources(reflection.SRVSlotMaskLo, reflection.SRVSlotMaskHi, target.size, [&](unsigned slot) {
+      auto size = facts.SizeOf(slot);
+      if (size) {
+        auto srv = state_.ShaderStages[PipelineStage::Pixel].SRVs[slot].SRV.ptr();
+        textures += std::format(
+            "{}t{} {}x{} f{} m{}", textures.empty() ? "" : ",", slot, size.width, size.height,
+            uint32_t(srv->texture_->pixelFormat(TextureViewKey(srv->viewId()))), srv->texture_->miplevelCount()
+        );
+      }
+      return size;
+    });
+    std::string depth = "none";
+    if (auto &dsv = state_.OutputMerger.DSV)
+      depth = std::format("{}x{}", dsv->description().Width, dsv->description().Height);
+    auto &counts = facts.shader().counts;
+    Logger::info(std::format(
+        "SUBSAMPLE candidate: accept={} draw={} n={} rtv={}x{} f{} swapchain={}x{} viewport={},{} {}x{} dsv={} blend={} "
+        "ps={} sample={} ld={} resinfo={} instr={} src=t{} {}x{} ratio={:.3f}x{:.3f} srvs=[{}]",
+        *refusal ? std::format("no({})", refusal) : "yes", call, vertices, target.size.width, target.size.height,
+        rtv_format, target.swapchain.width, target.swapchain.height, target.x, target.y, target.width, target.height,
+        depth, facts.blends() ? "on" : "off", pixel->sha1().string(), counts.sample, counts.load, counts.resinfo,
+        counts.total, sources.slot, sources.size.width, sources.size.height,
+        double(target.size.width) / sources.size.width, double(target.size.height) / sources.size.height, textures
+    ));
+    if (seen == subsample::Sightings::kMost)
+      Logger::info("SUBSAMPLE: no more candidates are logged");
+  }
 
   template <PipelineStage Type>
   ManagedShader
