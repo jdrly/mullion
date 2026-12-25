@@ -20,8 +20,11 @@
 #include "mullion_format.hpp"
 #include "mullion_memory.hpp"
 #include "wsi_platform.hpp"
+#include <windows.h>
+#include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <iterator>
 
 namespace mullion {
 
@@ -100,6 +103,8 @@ TextureAllocation::TextureAllocation(
 
 void
 TextureAllocation::free(){
+  // what other threads wrote before they dropped their references, as decRef only releases
+  std::atomic_thread_fence(std::memory_order_acquire);
   if (recycler && recycler->recycle(this))
     return;
   if (residency_)
@@ -232,8 +237,8 @@ Texture::Texture(
   fullView = TextureViewKey(viewDescriptors_[0], 0, info_.mipmap_level_count);
 }
 
-Rc<TextureAllocation>
-Texture::allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) {
+WMTTextureInfo
+Texture::allocationInfo(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) const {
   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
   WMTTextureInfo info = info_; // copy
   info.mach_port = 0;
@@ -250,10 +255,16 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) {
   info.options = options;
   if (!bytes_per_image_ && !flags.test(TextureAllocationFlag::Shared) && memory::Lossy(device_, info))
     info.usage = WMTTextureUsage(info.usage | WMTTextureUsageLossyCompression);
+  return info;
+}
+
+Rc<TextureAllocation>
+Texture::allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) {
+  WMTTextureInfo info = allocationInfo(flags, usage);
   if (bytes_per_image_) {
     WMTBufferInfo buffer_info;
     buffer_info.length = bytes_per_image_;
-    buffer_info.options = options;
+    buffer_info.options = info.options;
     std::shared_ptr<void> memory;
 #ifdef __i386__
     memory = std::shared_ptr<void>(wsi::aligned_malloc(bytes_per_image_, MULLION_PAGE_SIZE), wsi::aligned_free);
@@ -474,6 +485,137 @@ void Texture::decRef(){
   if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
     delete this;
 };
+
+D3D11TexturePool::D3D11TexturePool(WMT::Device device, WMT::Event uploads, std::function<void(int64_t)> &&pooled) :
+    device_(device),
+    pooled_(std::move(pooled)),
+    limit_(std::min<uint64_t>(512ull << 20, memory::Limit(device) / 16)) {
+  uploads_.handle = uploads.handle;
+}
+
+D3D11TexturePool::Key
+D3D11TexturePool::KeyOf(const WMTTextureInfo &info, Flags<TextureAllocationFlag> flags) {
+  return {uint32_t(info.pixel_format), info.width, info.height, info.depth, info.array_length,
+          uint32_t(info.type), info.mipmap_level_count, info.sample_count, uint32_t(info.usage),
+          uint32_t(info.options), flags.raw()};
+}
+
+Rc<TextureAllocation>
+D3D11TexturePool::reuse(Texture &texture, Flags<TextureAllocationFlag> flags) {
+  auto reused = take(KeyOf(texture.allocationInfo(flags, WMTTextureUsageUnknown), flags));
+  if (!reused)
+    return nullptr;
+  std::vector<TextureViewRef> retired;
+  texture.rename(std::move(reused), retired);
+  return texture.current();
+}
+
+Rc<TextureAllocation>
+D3D11TexturePool::allocate(Texture &texture, Flags<TextureAllocationFlag> flags) {
+  auto info = texture.allocationInfo(flags, WMTTextureUsageUnknown);
+  auto allocation = texture.allocate(flags);
+  // WMTSizeAndAlign has 32 bits, enough for this many texels of 16 bytes and their mipmaps
+  constexpr uint64_t most = 1ull << 27;
+  const uint64_t texels = uint64_t(info.width) * info.height * info.depth * info.array_length * info.sample_count;
+  if (allocation->texture() && texels <= most) {
+    allocation->recycler = shared_from_this();
+    allocation->recycle_info = info;
+    allocation->recycle_size = device_.heapTextureSizeAndAlign(info).size;
+  }
+  return allocation;
+}
+
+void
+D3D11TexturePool::remove(
+    std::multimap<Key, std::list<Parked>::iterator>::iterator entry, std::list<Parked> &out
+) {
+  auto parked = entry->second;
+  matching_.erase(entry);
+  bytes_ -= parked->allocation->recycle_size;
+  pooled_(-int64_t(parked->allocation->recycle_size));
+  out.splice(out.end(), parked_, parked);
+  oldest_.store(parked_.empty() ? 0 : parked_.front().at, std::memory_order_relaxed);
+}
+
+void
+D3D11TexturePool::evict(std::list<Parked> &freed) {
+  auto &allocation = parked_.front().allocation;
+  // freed, not pooled again, when the last reference goes
+  allocation->recycler = nullptr;
+  // equal keys keep the order they were added in, so the longest parked of all is the first of its own
+  remove(matching_.lower_bound(KeyOf(allocation->recycle_info, allocation->flags())), freed);
+}
+
+bool
+D3D11TexturePool::recycle(TextureAllocation *allocation) {
+  if (allocation->recycle_size > limit_)
+    return false;
+  std::list<Parked> freed;
+  std::lock_guard<mullion::mutex> lock(mutex_);
+  // an allocation may outlive the device, which is asked nothing once the pool is closed
+  if (closed_ || memory::Short(device_))
+    return false;
+  // the last reference went: this one holds it again
+  parked_.push_back({Rc<TextureAllocation>(allocation), std::max<uint64_t>(GetTickCount64(), 1)});
+  matching_.emplace(KeyOf(allocation->recycle_info, allocation->flags()), std::prev(parked_.end()));
+  bytes_ += allocation->recycle_size;
+  pooled_(allocation->recycle_size);
+  oldest_.store(parked_.front().at, std::memory_order_relaxed);
+  while (bytes_ > limit_)
+    evict(freed);
+  return true;
+}
+
+Rc<TextureAllocation>
+D3D11TexturePool::take(const Key &key) {
+  if (!oldest_.load(std::memory_order_relaxed))
+    return nullptr;
+  std::list<Parked> taken;
+  std::lock_guard<mullion::mutex> lock(mutex_);
+  bool asked = false;
+  auto [first, entry] = matching_.equal_range(key);
+  while (entry != first) {
+    --entry;
+    // Metal orders no two uploads to an untracked texture: one still running could land on the next texture's contents
+    const auto upload = entry->second->allocation->recycle_upload;
+    if (upload > uploaded_ && !asked) {
+      uploaded_ = uploads_.signaledValue();
+      asked = true;
+    }
+    if (upload > uploaded_)
+      continue;
+    remove(entry, taken);
+    return std::move(taken.front().allocation);
+  }
+  return nullptr;
+}
+
+uint64_t
+D3D11TexturePool::age(uint64_t age) {
+  // goes after the lock, as its allocations' frees change the residency set
+  std::list<Parked> freed;
+  std::lock_guard<mullion::mutex> lock(mutex_);
+  const uint64_t now = GetTickCount64(), before = bytes_;
+  while (!parked_.empty() && (!age || now - parked_.front().at > age))
+    evict(freed);
+  return before - bytes_;
+}
+
+void
+D3D11TexturePool::age() {
+  uint64_t oldest = oldest_.load(std::memory_order_relaxed);
+  if (oldest && GetTickCount64() - oldest > kAge)
+    age(kAge);
+}
+
+void
+D3D11TexturePool::close() {
+  {
+    std::lock_guard<mullion::mutex> lock(mutex_);
+    closed_ = true;
+  }
+  age(0);
+}
 
 RenamableTexturePool::RenamableTexturePool(
     Texture *texture, size_t capacity, Flags<TextureAllocationFlag> allocation_flags

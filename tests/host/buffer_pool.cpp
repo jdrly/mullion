@@ -483,6 +483,86 @@ Updates() {
   }
 }
 
+// a staging ring keeps the block it allocates from while allocations come, releases one that no allocation used for
+// kStagingBlockLifetime completions, and never writes over or releases what the GPU has yet to read
+static void
+Ring() {
+  auto residency = Residency();
+  using Staging = RingBumpState<StagingBufferBlockAllocator, 65536>;
+  auto options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
+  auto alive = [&](WMT::Buffer buffer) {
+    residency->Commit();
+    std::lock_guard lock(fake);
+    return objects.count(buffer.handle) != 0;
+  };
+  auto allocate = [](Staging &ring, uint64_t seq, uint64_t coherent, size_t size) {
+    auto [block, offset] = ring.allocate(seq, coherent, size, 16);
+    return block.slice(offset);
+  };
+  updates = 0;
+
+  {
+    // small uploads for many times a block's lifetime, the GPU done with each before the next
+    Staging ring({Device(), options, false, residency});
+    constexpr uint64_t last = 12 * kStagingBlockLifetime;
+    auto before = made;
+    StagingSlice slice{};
+    for (uint64_t seq = 1; seq <= last; seq++) {
+      slice = allocate(ring, seq, seq - 1, 16);
+      EXPECT(slice.offset == (seq - 1) * 16 && slice.mapped);
+      slice.updateContents(0, &seq, sizeof(seq));
+      ring.free_blocks(seq);
+    }
+    EXPECT(made == before + 1);
+    for (uint64_t seq = 1; seq <= last; seq++)
+      EXPECT(Holds(slice.buffer, (seq - 1) * 16, {reinterpret_cast<char *>(&seq), sizeof(seq)}));
+    // the GPU stays before the last use, however often it is asked
+    for (uint64_t i = 0; i < 2 * kStagingBlockLifetime; i++)
+      ring.free_blocks(last - 1);
+    EXPECT(alive(slice.buffer));
+    for (uint64_t i = 1; i <= kStagingBlockLifetime; i++)
+      ring.free_blocks(last + i);
+    EXPECT(alive(slice.buffer));
+    ring.free_blocks(last + kStagingBlockLifetime + 1);
+    EXPECT(!alive(slice.buffer));
+  }
+
+  {
+    // uploads that go round the ring, each read when the GPU gets to it
+    Staging ring({Device(), options, false, residency});
+    constexpr uint64_t lag = 5;
+    constexpr size_t size = 40000; // one to a block, so a block taken early is written over at once
+    std::map<uint64_t, StagingSlice> in_flight;
+    std::set<obj_handle_t> buffers;
+    auto before = made;
+    for (uint64_t seq = lag; seq < 5 * kStagingBlockLifetime; seq++) {
+      auto coherent = seq - lag;
+      auto slice = in_flight[seq] = allocate(ring, seq, coherent, size);
+      buffers.insert(slice.buffer.handle);
+      slice.updateContents(0, std::string(size, char(seq)).data(), size);
+      if (auto read = in_flight.find(coherent + 1); read != in_flight.end()) {
+        EXPECT(Holds(read->second.buffer, read->second.offset, std::string(size, char(coherent + 1))));
+        in_flight.erase(read);
+      }
+      ring.free_blocks(coherent);
+    }
+    EXPECT(made == before + buffers.size() && buffers.size() == lag + 1);
+  }
+
+  {
+    // a block a burst left behind goes while the one after it is in use
+    Staging ring({Device(), options, false, residency});
+    auto idle = allocate(ring, 1, 0, 65536), active = allocate(ring, 1, 0, 16);
+    EXPECT(idle.buffer != active.buffer);
+    for (uint64_t seq = 2; seq < 3 * kStagingBlockLifetime; seq++) {
+      EXPECT(allocate(ring, seq, 0, 16).buffer == active.buffer);
+      ring.free_blocks(seq - 1);
+    }
+    EXPECT(!alive(idle.buffer) && alive(active.buffer));
+  }
+  EXPECT(!updates);
+}
+
 // threads that allocate, one that releases what the GPU is done with, and the queue's and the heartbeat's commits
 static void
 Threads() {
@@ -548,6 +628,8 @@ main() {
   ExpectNothingLeft();
   Teardown();
   Updates();
+  ExpectNothingLeft();
+  Ring();
   ExpectNothingLeft();
   Threads();
   std::puts("passed");
