@@ -29,11 +29,18 @@ did meanwhile; its own calls into Mullion are Mullion's; the rest of the frame i
 threads do then. a wait on a frame latency object is taken to begin at the present before it, as the application
 cannot be seen to call WaitForSingleObject; a release finding the object's count at zero ends one. D3D12 lists record
 their commands while the application records them, so that work is the application's.
+gpu records are snapshots of the GPU driver's statistics, taken about once a second on a thread of their own: when each
+was taken (at), how long that took, and whether the driver answered (valid). older records took one at each frame. a
+utilization the driver left out, or gave as 0 although the GPU ran, is unmeasured and not 0; none is scaled.
+hitch records are the presented intervals over 33.3 ms, each with the bridge calls of its frame that converted shaders,
+made Metal's pipelines and used the shader cache (count and time), and with what overlapped it: hitch-chunk records
+have a chunk's submission, commit, completion, GPU start and end, and the frame its presenter had shown last by then;
+hitch-wait records the threads that waited, and for what. events that found their buffer full are lost and counted.
 """
 import argparse
 import re
 import statistics
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -44,6 +51,8 @@ NO_SAMPLE = 18446744073709551615
 # a Metal 4 counter heap's entry that Metal did not write: "Invalidated entries produce 0 when resolved"
 # (MTL4Counters.h), and Metal drops a timestamp that follows another with no work between
 NOT_WRITTEN = 0
+DEVICE = "Device Utilization %"
+UTILIZATIONS = (DEVICE, "Renderer Utilization %", "Tiler Utilization %")
 
 
 def cpu_time(timestamp, calibration):
@@ -86,13 +95,25 @@ class Pass:
         return ", ".join(map(short_name, self.pipelines)) or f"(no pipeline: {self.kind})"
 
 
+class Hitch:
+    def __init__(self, queue, number, began, ended, lost, chunks_omitted, waits_omitted, *work):
+        self.queue, self.number, self.began, self.ended = queue, int(number), int(began), int(ended)
+        self.lost, self.chunks_omitted, self.waits_omitted = int(lost), int(chunks_omitted), int(waits_omitted)
+        self.convert, self.metal, self.cache = (tuple(map(int, calls.split(":"))) for calls in work)
+        self.length = self.ended - self.began
+        self.chunks, self.waits = [], []
+
+
 class Record:
     def __init__(self, path):
         self.path = Path(path)
         self.calls, self.passes, self.cmdbufs, self.frames, self.spans, self.unix = {}, [], {}, [], [], []
         self.targets = defaultdict(list)
         self.events = {}
-        self.resource_buffers, self.offsets, self.statistics = [], [], []
+        self.resource_buffers, self.offsets = [], []
+        # (when, values) of the driver's statistics, without values where the driver gave none
+        self.statistics = []
+        self.hitches, self.hitch_events_lost = [], 0
         # (thread, work, start, end) of Mullion's spans, and (thread, start, end) of the waits threads made
         self.threads, self.waited = [], []
         calibrations = {}
@@ -126,7 +147,26 @@ class Record:
                     if len(rest) > 3:
                         self.offsets.append(int(rest[2]) - int(rest[3]))
                 elif kind == "gpu":
-                    self.statistics.append({name: int(value) for name, value in (field.split("=", 1) for field in rest)})
+                    values = {name: float(value) if re.search("[.e]", value) else int(value)
+                              for name, value in (field.split("=", 1) for field in rest)}
+                    # an older one belongs to the frame recorded before it
+                    at = values.pop("at", self.frames[-1] if self.frames else 0)
+                    values.pop("took", None)
+                    self.statistics.append((at, values if values.pop("valid", bool(values)) else {}))
+                elif kind == "hitch":
+                    self.hitches.append(Hitch(*rest))
+                elif kind == "hitch-chunk":
+                    queue, number, chunk, *times, gpu, shown, passes, draws, presents = rest
+                    self.hitches[-1].chunks.append(dict(
+                        number=int(chunk), submitted=int(times[0]), committed=int(times[1]), completed=int(times[2]),
+                        gpu=None if gpu == "-" else tuple(map(int, gpu.split(":"))),
+                        shown=None if shown == "-" else tuple(map(int, shown.split(":"))),
+                        passes=int(passes), draws=int(draws), presents=int(presents)))
+                elif kind == "hitch-wait":
+                    queue, number, what, thread, began, took = rest
+                    self.hitches[-1].waits.append((what, thread, int(began), int(took)))
+                elif kind == "hitch-dropped":
+                    self.hitch_events_lost = int(rest[0])
                 elif kind == "buffer":
                     began, handle, length = map(int, rest)
                     self.resource_buffers.append((began, handle, length))
@@ -400,19 +440,81 @@ def verdict(record, top):
         print(f"  frame {n}: {ms(row['length'])} ms, " + ", ".join(f"{cause} {ms(time)}" for cause, time in
               row["causes"].items() if time) + "; longest bridge calls: " +
               (", ".join(f"{record.calls.get(code, code)} {ms(time)}" for time, code in busiest) or "none recorded"))
-    if record.statistics:
-        print("the GPU driver's statistics over the frames (mean, IORegistry PerformanceStatistics):")
-        for name in sorted({name for frame in record.statistics for name in frame if name.endswith("%")}):
-            values = [frame[name] for frame in record.statistics if name in frame]
-            print(f"  {name}: {statistics.mean(values):.1f}")
-        recoveries = [frame["recoveryCount"] for frame in record.statistics if "recoveryCount" in frame]
-        if recoveries and recoveries[-1] != recoveries[0]:
-            print(f"  the GPU recovered {recoveries[-1] - recoveries[0]} times during the record (a hang or fault)")
+    driver_statistics(record)
+
+
+def utilization(record):
+    """each utilization's measured values, out of all snapshots. 0 is no measurement where the GPU ran for at least a
+    whole percent of the time since the snapshot before and the driver says the device was idle"""
+    segments = timeline(record)
+    starts = [start for start, _, _ in segments]
+    found, before = {name: [] for name in UTILIZATIONS}, None
+    for at, values in record.statistics:
+        since = record.frames[0] if before is None else before
+        ran = held(segments, starts, since, at)["gpu"]
+        contradicted = ran and ran >= (at - since) / 100 and not values.get(DEVICE)
+        for name in UTILIZATIONS:
+            if name in values and (values[name] or not contradicted):
+                found[name].append(values[name])
+        before = at
+    return found
+
+
+def driver_statistics(record):
+    print("the GPU driver's statistics (mean, IORegistry PerformanceStatistics):", end="")
+    if not record.statistics:
+        print(" unmeasured, the record has no snapshot")
+        return
+    answered = sum(bool(values) for _, values in record.statistics)
+    times = [at for at, _ in record.statistics]
+    ages = [frame - times[n - 1] for frame in record.frames if (n := bisect_right(times, frame))]
+    print(f" {len(times)} snapshots, {answered} answered" +
+          (f"; the latest at a frame was at most {ms(max(ages))} ms old" if ages else ""))
+    for name, values in utilization(record).items():
+        reported = [snapshot[name] for _, snapshot in record.statistics if name in snapshot]
+        if values:
+            print(f"  {name}: {statistics.mean(values):.4g} over {len(values)} of {len(times)} snapshots")
+        else:
+            print(f"  {name}: unmeasured (" + (f"0 in {len(reported)} of {len(times)} snapshots while the GPU ran)"
+                                               if reported else "the driver gave none)"))
+    recoveries = [values["recoveryCount"] for _, values in record.statistics if "recoveryCount" in values]
+    if recoveries and recoveries[-1] != recoveries[0]:
+        print(f"  the GPU recovered {recoveries[-1] - recoveries[0]} times during the record (a hang or fault)")
+
+
+def hitches(record, top):
+    """the presented intervals over 33.3 ms, the longest first, and what was recorded near each"""
+    if not record.hitches and not record.hitch_events_lost:
+        return
+    print(f"{len(record.hitches)} presented intervals over 33.3 ms, {sum(h.length > 50e6 for h in record.hitches)} of "
+          f"them over 50 ms; {record.hitch_events_lost} events lost. times are from an interval's start:")
+    for hitch in sorted(record.hitches, key=lambda hitch: hitch.length, reverse=True)[:top]:
+        def since(time):
+            return f"{(time - hitch.began) / 1e6:+.3f}"
+
+        inside = [chunk for chunk in hitch.chunks if hitch.began < chunk["submitted"] <= hitch.ended]
+        print(f"  queue {hitch.queue} chunk {hitch.number}: {ms(hitch.length)} ms; {len(inside)} chunks submitted, "
+              f"{sum(chunk['draws'] for chunk in inside)} draws and dispatches; " +
+              f"converter {hitch.convert[0]} calls {ms(hitch.convert[1])} ms, "
+              f"Metal's compiler {hitch.metal[0]} calls {ms(hitch.metal[1])} ms, "
+              f"shader cache {hitch.cache[0]} calls {ms(hitch.cache[1])} ms" +
+              (f"; {hitch.lost} events lost in it, so it may be several frames" if hitch.lost else ""))
+        for chunk in hitch.chunks:
+            gpu = f"{since(chunk['gpu'][0])} to {since(chunk['gpu'][1])}" if chunk["gpu"] else "unmeasured"
+            shown = f"frame {chunk['shown'][0]} at {since(chunk['shown'][1])}" if chunk["shown"] else "unmeasured"
+            print(f"    chunk {chunk['number']}: submitted {since(chunk['submitted'])}, committed "
+                  f"{since(chunk['committed'])}, GPU {gpu}, completed {since(chunk['completed'])}, last shown {shown}; "
+                  f"{chunk['passes']} passes, {chunk['draws']} draws and dispatches, {chunk['presents']} presents")
+        for what, thread, began, took in hitch.waits:
+            print(f"    thread {thread} waited for {what}: {since(began)}, {ms(took)} ms")
+        if hitch.chunks_omitted or hitch.waits_omitted:
+            print(f"    shorter ones not recorded: {hitch.chunks_omitted} chunks, {hitch.waits_omitted} waits")
 
 
 def report(record, top=15, frame=None):
     print(f"{record.path}")
     verdict(record, top)
+    hitches(record, top)
     print("frames (ms; draws includes dispatches): n/a means no preceding present or no bridge interval; "
           "the trailing frame has no bridge totals")
     keys = ("frame", "since", "passes", "resource_buffers", "gpu_sum", "gpu_clock", "draws", "vertices", "indices",

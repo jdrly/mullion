@@ -6,12 +6,26 @@
 #include "log/log.hpp"
 #include "log/trace.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+
+namespace mullion {
+class Presenter;
+}
 
 namespace mullion::diag {
 // the compiler checks a flight record's format against its arguments here, which must each be 64 bits
@@ -138,31 +152,285 @@ Write(const std::string &lines) {
     ERR("Mullion profile: a record could not be written in ", directory, ", so the profile stops");
 }
 
+// the bridge calls that make shaders and pipelines or reach the shader cache: how many, and their time
+struct CallWork {
+  uint64_t count = 0, time = 0;
+};
+enum CallKind : uint8_t { OtherCall, ConvertCall, MetalCall, CacheCall, CallKinds };
+using CallWorks = std::array<CallWork, CallKinds>;
+
+inline CallKind
+KindOfCall(std::string_view name) {
+  auto has = [&](std::string_view part) { return name.find(part) != name.npos; };
+  if (has("SM50"))
+    return ConvertCall;
+  if (has("newLibrary") || has("PipelineState") || has("newFunction"))
+    return MetalCall;
+  return has("CacheReader") || has("CacheWriter") ? CacheCall : OtherCall;
+}
+
 // the bridge's calls since the frame before: a 'call' line naming each code once, then 'unix' with code:count:time
 inline std::string
-Calls() {
+Calls(CallWorks &works) {
   static bool named[WMTUnixCallCount];
+  static CallKind kinds[WMTUnixCallCount];
   WMTDiagCall calls[WMTUnixCallCount];
   WMTDiagCallTotals(calls);
   std::string lines, totals = "unix";
   for (uint32_t code = 0; code < WMTUnixCallCount; code++) {
     if (!calls[code].count)
       continue;
-    if (!std::exchange(named[code], true))
+    if (!std::exchange(named[code], true)) {
       lines += Line("call", code, calls[code].name);
-    totals += str::format('\t', code, ':', calls[code].count, ':', Nanoseconds(calls[code].ticks));
+      kinds[code] = KindOfCall(calls[code].name);
+    }
+    auto time = Nanoseconds(calls[code].ticks);
+    works[kinds[code]].count += calls[code].count;
+    works[kinds[code]].time += time;
+    totals += str::format('\t', code, ':', calls[code].count, ':', time);
   }
   return lines + totals + '\n';
 }
 
-// the GPU's driver statistics at a frame's end, as the device's IORegistry entry has them
+// a snapshot of the GPU's driver statistics, as the device's IORegistry entry has them: when it was asked for, how
+// long that took, and whether the driver answered
 inline std::string
 Statistics(WMT::Device device) {
-  std::string text;
-  for (uint64_t length = 0; text.size() != (length = WMTGPUStatistics(device.handle, text.data(), text.size()));)
-    text.resize(length);
-  return "gpu" + text + '\n';
+  std::string text(4096, '\0');
+  auto began = Now();
+  uint64_t length = 0;
+  // the statistics can grow between two calls
+  for (int tries = 0; tries < 4; tries++) {
+    length = WMTGPUStatistics(device.handle, text.data(), text.size());
+    if (length <= text.size())
+      break;
+    text.assign(length * 2, '\0');
+    length = 0;
+  }
+  text.resize(length);
+  return str::format("gpu\tat=", began, "\ttook=", Now() - began, "\tvalid=", int(length != 0), text, '\n');
 }
+
+// what a hitch is told from: a frame at its present, a chunk of a queue once the GPU is done with it, or a wait
+struct HitchEvent {
+  enum Kind : uint32_t { Frame, Chunk, Wait } kind;
+  char queue[20];
+  // the frame's or the chunk's, or the thread that waited
+  uint64_t number;
+  // a chunk's submission and completion; a frame has only its present, in `ended`
+  uint64_t began, ended;
+  const char *what;
+  uint64_t committed, gpu_start, gpu_end, shown, shown_at, draws, passes, presents;
+  // of a frame: Mullion's clock less Metal's host clock, and the events dropped before it
+  int64_t offset;
+  uint64_t dropped;
+  CallWorks calls;
+
+  void
+  Name(std::string_view name) {
+    name.copy(queue, sizeof(queue) - 1);
+  }
+};
+
+// a bounded queue that any thread pushes to without a lock or a call, and one thread pops (Vyukov's bounded MPMC
+// queue): a slot's turn is the position it can be pushed at, and one more once it can be popped. a push into a full
+// one is dropped, and counted
+class HitchRing {
+public:
+  static constexpr uint64_t kEvents = 4096;
+
+  HitchRing() {
+    for (uint64_t i = 0; i < kEvents; i++)
+      slots_[i].turn.store(i, std::memory_order_relaxed);
+  }
+
+  void
+  Push(const HitchEvent &event) {
+    auto at = head_.load(std::memory_order_relaxed);
+    Slot *slot;
+    for (;;) {
+      slot = &slots_[at % kEvents];
+      auto ahead = int64_t(slot->turn.load(std::memory_order_acquire) - at);
+      if (ahead < 0) {
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      if (ahead > 0)
+        at = head_.load(std::memory_order_relaxed);
+      else if (head_.compare_exchange_weak(at, at + 1, std::memory_order_relaxed))
+        break;
+    }
+    slot->event = event;
+    slot->turn.store(at + 1, std::memory_order_release);
+  }
+
+  bool
+  Pop(HitchEvent &event) {
+    auto &slot = slots_[tail_ % kEvents];
+    if (slot.turn.load(std::memory_order_acquire) != tail_ + 1)
+      return false;
+    event = slot.event;
+    slot.turn.store(tail_++ + kEvents, std::memory_order_release);
+    return true;
+  }
+
+  uint64_t
+  Dropped() const {
+    return dropped_.load(std::memory_order_relaxed);
+  }
+
+private:
+  struct Slot {
+    std::atomic_uint64_t turn;
+    HitchEvent event;
+  };
+  std::unique_ptr<Slot[]> slots_ = std::make_unique<Slot[]>(kEvents);
+  std::atomic_uint64_t head_ = 0, dropped_ = 0;
+  uint64_t tail_ = 0;
+};
+
+// finds the hitches among a ring's events, and keeps the latest chunks and waits to say what was near each. of the
+// thread that drains
+class Hitches {
+public:
+  static constexpr uint64_t kInterval = 33'300'000;
+  // the most chunks and waits a hitch names
+  static constexpr size_t kChunks = 16, kWaits = 8;
+
+  // the lines of the hitches the drain before found: by now the chunks presented in them are complete, or late
+  std::string
+  Drain(HitchRing &ring) {
+    auto due = std::exchange(found_, {});
+    HitchEvent event;
+    // no more than the ring holds, however fast others push
+    for (uint64_t i = 0; i < HitchRing::kEvents && ring.Pop(event); i++) {
+      if (event.kind != HitchEvent::Frame) {
+        auto &kept = event.kind == HitchEvent::Chunk ? chunks_ : waits_;
+        if (kept.size() == HitchRing::kEvents)
+          kept.pop_front();
+        kept.push_back(event);
+        continue;
+      }
+      auto [last, first] = frames_.try_emplace(event.queue, event);
+      if (!first && event.ended > last->second.ended + kInterval) {
+        event.began = last->second.ended;
+        found_.push_back(event);
+        found_.back().dropped -= last->second.dropped;
+      }
+      last->second = event;
+    }
+    std::string lines;
+    for (auto &hitch : due)
+      lines += Lines(hitch);
+    if (auto dropped = ring.Dropped(); dropped != std::exchange(dropped_, dropped))
+      lines += Line("hitch-dropped", dropped);
+    return lines;
+  }
+
+private:
+  std::map<std::string, HitchEvent> frames_;
+  std::deque<HitchEvent> chunks_, waits_;
+  std::vector<HitchEvent> found_;
+  uint64_t dropped_ = 0;
+
+  // of those that overlap the hitch, the `most` that lasted longest, in the order they came
+  static std::vector<const HitchEvent *>
+  Near(const std::deque<HitchEvent> &events, const HitchEvent &hitch, size_t most, size_t &omitted) {
+    std::vector<const HitchEvent *> overlapping;
+    for (auto &event : events)
+      if (event.began <= hitch.ended && event.ended > hitch.began &&
+          (event.kind == HitchEvent::Wait || !std::strcmp(event.queue, hitch.queue)))
+        overlapping.push_back(&event);
+    omitted = overlapping.size() > most ? overlapping.size() - most : 0;
+    if (omitted) {
+      auto order = overlapping;
+      std::stable_sort(order.begin(), order.end(),
+                       [](auto a, auto b) { return a->ended - a->began > b->ended - b->began; });
+      order.resize(most);
+      std::erase_if(overlapping, [&](auto event) {
+        return std::find(order.begin(), order.end(), event) == order.end();
+      });
+    }
+    return overlapping;
+  }
+
+  std::string
+  Lines(const HitchEvent &hitch) const {
+    size_t chunks_omitted, waits_omitted;
+    auto chunks = Near(chunks_, hitch, kChunks, chunks_omitted);
+    auto waits = Near(waits_, hitch, kWaits, waits_omitted);
+    auto work = [&](CallKind kind) { return str::format(hitch.calls[kind].count, ':', hitch.calls[kind].time); };
+    auto lines = Line("hitch", hitch.queue, hitch.number, hitch.began, hitch.ended, hitch.dropped, chunks_omitted,
+                      waits_omitted, work(ConvertCall), work(MetalCall), work(CacheCall));
+    for (auto chunk : chunks) {
+      // on Mullion's clock, and "-" where Metal gave no time
+      auto gpu = chunk->gpu_start ? str::format(int64_t(chunk->gpu_start) + hitch.offset, ':',
+                                                int64_t(chunk->gpu_end) + hitch.offset)
+                                  : "-";
+      auto shown = chunk->shown ? str::format(chunk->shown, ':', chunk->shown_at) : "-";
+      lines += Line("hitch-chunk", chunk->queue, hitch.number, chunk->number, chunk->began, chunk->committed,
+                    chunk->ended, gpu, shown, chunk->passes, chunk->draws, chunk->presents);
+    }
+    for (auto wait : waits)
+      lines += Line("hitch-wait", hitch.queue, hitch.number, wait->what, wait->number, wait->began,
+                    wait->ended - wait->began);
+    return lines;
+  }
+};
+
+// what a profile does about once a second, on a thread of its own: it reads the GPU driver's statistics, which takes
+// about a third of a millisecond, and writes the hitches found
+class Background {
+public:
+  HitchRing ring;
+
+  // left for the process's end, as its thread may still run then
+  static Background &
+  Get() {
+    static Background *instance = new Background;
+    return *instance;
+  }
+
+  void
+  Watch(WMT::Device device) {
+    std::call_once(watched_, [&] {
+      NSObject_retain(device.handle);
+      device_.store(device.handle, std::memory_order_release);
+    });
+  }
+
+private:
+  std::once_flag watched_;
+  std::atomic<obj_handle_t> device_ = NULL_OBJECT_HANDLE;
+
+  Background() {
+#ifdef _WIN32
+    // the thread runs this module's code, so the module stays when a program unloads it (FreeLibrary)
+    HMODULE module;
+    static const char here = 0;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(&here), &module)) {
+      WARN("Mullion profile: no GPU statistics or hitches, as its module cannot be kept loaded: ", GetLastError());
+      return;
+    }
+#endif
+    mullion::thread([this] { Run(); }).detach();
+  }
+
+  void
+  Run() {
+    env::setThreadName("mullion-diag");
+    for (Hitches hitches;;) {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+      std::string lines;
+      if (WMT::Device device{device_.load(std::memory_order_acquire)}; device)
+        lines = Statistics(device);
+      lines += hitches.Drain(ring);
+      if (!lines.empty())
+        Write(lines);
+    }
+  }
+};
 
 // MULLION_DIAG=profile, or Metal's capture: the application's debug events name the passes recorded in them
 inline const bool events = profile || env::getEnvVar("MTL_CAPTURE_ENABLED") == "1";
@@ -250,7 +518,9 @@ struct DebugGroups {
 // time through the waits of the thread that presents
 inline void
 Waited(const char *what, uint64_t began, DWORD thread = GetCurrentThreadId()) {
-  Write(Line("span", "wait", what, thread, began, Now() - began));
+  HitchEvent event{.kind = HitchEvent::Wait, .number = thread, .began = began, .ended = Now(), .what = what};
+  Write(Line("span", "wait", what, thread, began, event.ended - began));
+  Background::Get().ring.Push(event);
 }
 
 // the frame latency objects the application took, each with when it presented last and on which thread: a release
@@ -299,7 +569,13 @@ Frame(WMT::Device device, const Queue &queue, uint64_t number) {
   auto now = Now();
   uint64_t host, gpu;
   device.sampleTimestamps(host, gpu);
-  Write(Line("frame", queue, number, now, host) + Statistics(device) + Calls());
+  HitchEvent event{.kind = HitchEvent::Frame, .number = number, .ended = now, .offset = int64_t(now - host)};
+  Write(Line("frame", queue, number, now, host) + Calls(event.calls));
+  auto &background = Background::Get();
+  background.Watch(device);
+  event.Name(str::format(queue));
+  event.dropped = background.ring.Dropped();
+  background.ring.Push(event);
 }
 
 template <typename Head, typename Name>
@@ -405,7 +681,28 @@ struct ProfileBuffer {
   uint32_t presents = 0, timestamps = 0;
   std::vector<Samples> samples;
   std::vector<Pass> passes;
+  // of the chunk's last present
+  Rc<Presenter> presenter;
 };
+
+// the GPU is done with a chunk. `shown` is the number of the frame its presenter showed last, 0 for none, and
+// `shown_at` when
+inline void
+Completed(std::string_view queue, uint64_t number, const ProfileBuffer &buffer, uint64_t completed, uint64_t gpu_start,
+          uint64_t gpu_end, uint64_t shown, uint64_t shown_at) {
+  HitchEvent event{.kind = HitchEvent::Chunk, .number = number, .began = buffer.submitted, .ended = completed,
+                   .committed = buffer.committed, .gpu_start = gpu_start, .gpu_end = gpu_end, .shown = shown,
+                   .shown_at = shown_at, .passes = buffer.passes.size(), .presents = buffer.presents};
+  event.Name(queue);
+  // a run is name*draws*vertices*indices (PipelineRuns)
+  for (auto &pass : buffer.passes)
+    for (size_t run = 0, end; run < pass.runs.size(); run = end + 1) {
+      end = std::min(pass.runs.find('|', run), pass.runs.size());
+      if (auto count = pass.runs.find('*', run); count < end && pass.runs.compare(run, 5, "Tile:"))
+        event.draws += std::strtoull(pass.runs.c_str() + count + 1, nullptr, 10);
+    }
+  Background::Get().ring.Push(event);
+}
 } // namespace mullion::diag
 
 // a record in the flight recorder (WMTFlightRecord), always on: a printf format of 64-bit integers, at most four
