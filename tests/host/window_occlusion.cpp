@@ -6,6 +6,23 @@
 #include <thread>
 #include <vector>
 
+#ifndef __APPLE__
+#include <pthread.h>
+#include <time.h>
+// macOS's own, on the clock its wait is timed by
+static int
+pthread_cond_timedwait_relative_np(pthread_cond_t *cond, pthread_mutex_t *mutex, const timespec *relative) {
+  timespec until;
+  clock_gettime(CLOCK_MONOTONIC, &until);
+  until.tv_sec += relative->tv_sec;
+  until.tv_nsec += relative->tv_nsec;
+  if (until.tv_nsec >= 1000000000) {
+    until.tv_sec++;
+    until.tv_nsec -= 1000000000;
+  }
+  return pthread_cond_clockwait(cond, mutex, CLOCK_MONOTONIC, &until);
+}
+#endif
 #include "unix/mullion_occlusion.h"
 
 namespace {

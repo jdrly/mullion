@@ -66,5 +66,9 @@ A run keeps its build for 7 days as the artifact `mullion-swtor-arm64-<commit>`.
 newest and is never marked latest. The archive has the layout of `gw2-on-mac`'s, with `d3d12.dll` and `d3d12core.dll`
 added to `aarch64-windows/`. `.github/swtor-arm64/check-build.py` has the exact list.
 
+Its `Host tests` job runs the tests of `tests/host/` that need no Mac on Linux, under ASan and UBSan, and the threaded
+ones once more under TSan. Nothing is published unless they pass. `python3 -I .github/gw2/host-tests.py` does the same
+on any Linux with g++, meson, ninja, SQLite's header and the submodule `include/native/directx`.
+
 No runner has the game or the engine: CI says the files are whole and linked against the engine's, not that the game
 starts with them.

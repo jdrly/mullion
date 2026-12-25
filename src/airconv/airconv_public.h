@@ -844,7 +844,7 @@ struct SM50_GEOMETRY_WARP {
 static inline uint32_t
 SM50GeometryWarpThreads(uint32_t registers) {
   uint32_t room = (SM50_GEOMETRY_PAYLOAD_SIZE / 4 - 4 - 9) / (4 * (registers ? registers : 1));
-  return room < SM50_GEOMETRY_WARP_THREADS ? room : SM50_GEOMETRY_WARP_THREADS;
+  return room < SM50_GEOMETRY_WARP_THREADS ? room : (uint32_t)SM50_GEOMETRY_WARP_THREADS;
 }
 /* the bytes of the payload of a geometry pipeline whose vertex shader has `registers` output registers, the
    pipeline's payload_memory_length: room for SM50GeometryWarpThreads vertices whatever the topology, rounded up to
