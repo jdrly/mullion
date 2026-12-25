@@ -27,6 +27,10 @@ required check still reports.
 a push, whose build is published, uses `xcode-27` and its pinned Xcode. A pull request uses the newest Xcode of
 `macos-26`, as `swtor-arm64` does.
 
+**The host tests run on Linux** (added 2026-12-25, #646). The Mac's job builds no tests, so a job on Linux builds and
+runs the tests of `tests/host` that need no Mac, with g++, ASan, UBSan and TSan. A push whose host tests fail isn't
+published. The tests of the converter still run nowhere in CI, since they link its LLVM 15.
+
 **The engine's own files.** Both trees link against Mach9 v0.8.1's `-dev` archive, at the URL and SHA-256 my DXMT
 fork uses, with the same llvm-mingw. When the engine moves, both forks move their pins.
 
