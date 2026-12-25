@@ -38,7 +38,7 @@ host_metal_target
 """.split())
 THREADED = set("""
 host_residency host_buffer_pool host_texture_pool host_texture_snapshots host_resource_initializer host_metal4
-host_tasks host_diag_background host_encoder_relation
+host_tasks host_diag_background host_encoder_relation host_window_occlusion host_display_cache
 """.split())
 
 # macOS's commands that tests/run.py asks for the machine: free memory, the pressure's level (1 is normal), names.
@@ -69,10 +69,30 @@ def strings(text):
     return re.findall(r"'([^']*)'", text)
 
 
-def argument(text, name):
-    """what a keyword argument is given, up to the next one"""
-    found = re.search(r"\b" + name + r" : (.*?)(?=,\s*\w+ : |\Z)", text, re.S)
-    return found[1] if found else ""
+def arguments(text, known):
+    """a call's arguments, from after its parenthesis: the positional ones, and the keyword ones by name"""
+    positional, keywords, name, begin, depth = [], {}, None, 0, 0
+    for token in re.finditer(r"'[^']*'|[(\[]|[)\]]|,|\b(\w+)\s*:", text):
+        if token[0] in "([":
+            depth += 1
+        elif depth and token[0] in ")]":
+            depth -= 1
+        elif depth or token[0][0] == "'":
+            continue
+        elif token[1]:
+            name, begin = token[1], token.end()
+            if name not in known or name in keywords:
+                sys.exit(f"meson.build: can't read the keyword {name} of {text[:60]!r}")
+        else:
+            value = text[begin:token.start()].strip()
+            if name:
+                keywords[name] = value
+            elif value:
+                positional.append(value)
+            name, begin = None, token.end()
+            if token[0] == ")":
+                return positional, keywords
+    sys.exit(f"meson.build: no end of {text[:60]!r}")
 
 
 def declared():
@@ -81,27 +101,34 @@ def declared():
         text = re.sub(r"^\s*#.*\n", "", f.read(), flags=re.M)
     tests = {}
     for block in re.split(r"^test\(", text, flags=re.M)[1:]:
-        block, suite, _ = block.partition("suite : 'host'")
-        name = strings(block)[0]
-        if not suite or name in tests:
-            sys.exit(f"meson.build: can't read {name}")
+        (title, program, *_), keywords = arguments(block, {"suite", "args", "timeout"})
+        name = "".join(strings(title))
+        if strings(keywords.get("suite", "")) != ["host"] or not name or name in tests:
+            sys.exit(f"meson.build: can't read {title}")
         if name in SKIPPED:
             tests[name] = None
-        elif "find_program('python3'" in block:
-            script, _, rest = argument(block, "args").partition(")")
+        elif program.startswith("find_program('python3'"):
+            script, _, rest = keywords["args"].partition(")")
             tests[name] = [sys.executable, os.path.join(HOST, *strings(script)),
                            *(os.path.join(ROOT, *strings(a)) for a in re.findall(r"project_source_root\(\)[^\],]*", rest))]
-        else:
-            executable = block[block.index("executable("):]
-            sources = strings(re.split(r",\s*\w+ : ", executable)[0])[1:]
-            includes = argument(executable, "include_directories")
+        elif program.startswith("executable("):
+            if "args" in keywords:
+                sys.exit(f"meson.build: {name} takes arguments, which only a Python test is given")
+            # known, and nothing to do for: every build here is native, C++20 and with threads
+            (_, *sources), keywords = arguments(program.removeprefix("executable("), {
+                "include_directories", "cpp_args", "link_args", "dependencies", "override_options", "native"})
+            includes = keywords.get("include_directories", "")
             folders = [os.path.join(HOST, d) for d in strings(includes)]
             for variable, paths in INCLUDES.items():
                 if variable in includes:
                     folders += [os.path.join(ROOT, p) for p in paths]
-            tests[name] = ([os.path.join(HOST, s) for s in sources],
-                           strings(argument(executable, "cpp_args")) + ["-I" + d for d in folders],
-                           strings(argument(executable, "link_args")))
+            tests[name] = ([os.path.join(HOST, s) for s in strings(" ".join(sources))],
+                           strings(keywords.get("cpp_args", "")) + ["-I" + d for d in folders],
+                           strings(keywords.get("link_args", "")))
+        else:
+            sys.exit(f"meson.build: can't read what {name} runs")
+    if (count := len(re.findall(r"\btest\s*\(", text))) != len(tests):
+        sys.exit(f"meson.build: {count} tests, of which {len(tests)} could be read")
     return tests
 
 
