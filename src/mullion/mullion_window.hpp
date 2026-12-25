@@ -3,7 +3,6 @@
 #include "Metal.hpp"
 #include "winemetal.h"
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 #include <windows.h>
 
@@ -67,29 +66,27 @@ private:
   bool follows_ = false;
 };
 
-inline uint32_t
-occludedPresentIntervalMs(double refresh_rate_hz) {
-  if (!(refresh_rate_hz >= 1.0 && refresh_rate_hz <= 1000.0))
-    return 16;
-  return std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(1000.0 / refresh_rate_hz)), 1u, 100u);
-}
+// how long a Present of a window nobody sees waits for it to be seen
+constexpr uint32_t kOccludedWaitMs = 33, kMinimizedWaitMs = 100;
 
 inline bool
 isWindowOccluded(WMT::Object view, bool minimized) {
   return minimized || (view && WMT::IsMetalViewOccluded(view));
 }
 
+// macOS wakes the wait when the view is seen again; a restore Wine alone knows of is polled for
 inline void
-waitWindowVisible(HWND hWindow, WMT::Object view, uint32_t timeout_ms) {
-  if (view && WMT::IsMetalViewOccluded(view)) {
-    WMT::WaitMetalViewVisible(view, timeout_ms);
+waitWindowVisible(HWND hWindow, WMT::Object view) {
+  if (!IsIconic(hWindow)) {
+    WMT::WaitMetalViewVisible(view, kOccludedWaitMs);
     return;
   }
-  for (uint32_t waited = 0; waited < timeout_ms;) {
-    if (!hWindow || !IsIconic(hWindow))
-      break;
-    uint32_t step = std::min<uint32_t>(timeout_ms - waited, 4);
-    Sleep(step);
+  for (uint32_t waited = 0; waited < kMinimizedWaitMs && IsIconic(hWindow);) {
+    uint32_t step = std::min<uint32_t>(kMinimizedWaitMs - waited, 16);
+    if (!WMT::IsMetalViewOccluded(view))
+      Sleep(step);
+    else if (WMT::WaitMetalViewVisible(view, step))
+      return;
     waited += step;
   }
 }

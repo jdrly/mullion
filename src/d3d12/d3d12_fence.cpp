@@ -18,6 +18,7 @@
 
 #include "d3d12_device.hpp"
 #include "d3d12_device_child.hpp"
+#include "d3d12_outstanding_waits.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
 #include <set>
@@ -75,6 +76,8 @@ private:
 struct Completion : Reached, std::enable_shared_from_this<Completion> {
   WMT::Reference<WMT::SharedEvent> event;
   EventListener *listener;
+  // names the fence in a log, as its trace lines do
+  const void *fence;
   // the values Metal notifies the watcher of, of those the event did not have when last asked; under Reached's lock,
   // which Waiting runs under
   std::set<uint64_t> notified;
@@ -131,6 +134,51 @@ Watcher::Look(PTP_WAIT wait) {
     completion->Look();
 }
 
+// warns of a wait for a fence that goes on for OutstandingWaits::kOverdue, while it does: a client that ends itself
+// over a frame that took too long leaves the warning behind. like the watcher, it lasts as long as the process
+class OverdueWaits {
+public:
+  static OverdueWaits &
+  Get() {
+    static OverdueWaits *overdue = new OverdueWaits;
+    return *overdue;
+  }
+
+  void
+  Watch(const std::shared_ptr<Completion> &completion, uint64_t target, std::weak_ptr<void> pending) {
+    if (waits_.Add(completion, target, std::move(pending), Waits::Clock::now()))
+      LookIn(Waits::kOverdue);
+  }
+
+private:
+  using Waits = OutstandingWaits<Completion, mullion::mutex>;
+  Waits waits_;
+  PTP_TIMER timer_ = CreateThreadpoolTimer(
+      [](PTP_CALLBACK_INSTANCE, void *context, PTP_TIMER) { static_cast<OverdueWaits *>(context)->Look(); }, this, nullptr
+  );
+
+  void
+  LookIn(Waits::Clock::duration time) {
+    // negative: from now, in units of 100 ns
+    ULARGE_INTEGER due;
+    due.QuadPart = -std::chrono::ceil<std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>>(time).count();
+    FILETIME file_time{due.LowPart, due.HighPart};
+    SetThreadpoolTimer(timer_, &file_time, 0, 0);
+  }
+
+  void
+  Look() {
+    std::optional<Waits::Clock::duration> next;
+    auto overdue = waits_.Look(Waits::Clock::now(), next);
+    if (next)
+      LookIn(*next);
+    for (auto &[completion, target, waited, waiters] : overdue)
+      WARN("fence ", completion->fence, " has not reached ", target, " in ", waited.count(), " ms: it is at ",
+           completion->event ? completion->event.signaledValue() : completion->value.load(), ", with ", waiters,
+           waiters == 1 ? " wait" : " waits", " for it outstanding");
+  }
+};
+
 class MTLD3D12FenceImpl : public MTLD3D12DeviceChild<MTLD3D12Fence> {
   D3D12_FENCE_FLAGS flags_;
   std::shared_ptr<Completion> completion_ = std::make_shared<Completion>();
@@ -148,6 +196,7 @@ public:
     completion = completion_;
     completion_->event = std::move(event);
     completion_->listener = &device_->GetEventListener();
+    completion_->fence = this;
   }
 
   ~MTLD3D12FenceImpl() {
@@ -240,12 +289,19 @@ public:
       auto object = EventObject(Event);
       if (!object)
         return FAIL(E_INVALIDARG);
-      completion->Expect(Value, [object, waited] {
+      // the handle goes with the wait
+      std::weak_ptr<void> pending = object;
+      completion->Expect(Value, [object = std::move(object), waited] {
         waited();
         SetEvent(object.get());
       });
+      if (!pending.expired())
+        OverdueWaits::Get().Watch(completion_, Value, std::move(pending));
     } else {
-      completion->Expect(Value)->wait(false);
+      auto reached = completion->Expect(Value);
+      if (!*reached)
+        OverdueWaits::Get().Watch(completion_, Value, reached);
+      reached->wait(false);
       waited();
     }
     return S_OK;

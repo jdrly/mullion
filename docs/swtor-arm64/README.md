@@ -32,6 +32,21 @@ ID macOS gives anew at every start, so each restart lost every converted shader.
 **A frame held behind a fence gives its latency count back** when it gets no command buffer, which can happen on
 Metal 4 once the device is lost.
 
+**A wait for a fence that goes on for 150 ms is logged while it does**, once for each stall: the value waited for, the
+value the fence has, the time and the number of waits. The client ends itself after 300 ms, so a warning at the fence's
+arrival would never be written. It covers `ID3D12Fence::SetEventOnCompletion`, with an event or without.
+
+**A window nobody sees presents slower**: Present waits 33 ms for a covered window and 100 ms for a minimized one,
+where it waited for one refresh. It goes on as soon as macOS shows the window again. A window that is seen is never
+slowed, focused or not. Direct3D 11 has the same waits here.
+
+**MetalFX upscaling pauses while there is nothing to upscale.** With `d3d12.metalSpatialUpscale` on, a window no larger
+than its buffers has no scaler and no upscaled texture, and gets both again within 16 frames of growing.
+
+**Wine's hitch profiler gets Direct3D 12's frames.** With `WINE_HEAT_PROF_HITCH` set, a variable of my Wine fork, the
+bridge looks `heat_prof_frame` up in Wine's `ntdll.so` once and calls it at each Present. Without it there is no lookup,
+no clock read, and one call into the bridge for the whole process.
+
 ## No switches of my own
 
 [ADR 0002](../gw2/adr/0002-no-gw2-switches.md) holds: the built files read no `MULLION_*` variable that upstream's

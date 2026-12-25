@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include "sqlite3.h"
+#include "mullion_cache_write.h"
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 
@@ -327,21 +328,12 @@ writes(void) {
     return;
   }
   sqlite3_stmt *stmt = value ? _stmt : _delete_stmt;
-  sqlite3_reset(stmt);
-  sqlite3_clear_bindings(stmt);
-  sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
-
   const void *bytes = NULL;
   size_t length = 0;
   dispatch_data_t flat = value ? dispatch_data_create_map(value, &bytes, &length) : NULL;
-  if (value)
-    sqlite3_bind_blob64(stmt, 2, bytes, length, SQLITE_STATIC);
-
-  if (sqlite3_step(stmt) != SQLITE_DONE)
-    NSLog(@"[CacheWriter] Failed to write: %s", sqlite3_errmsg(_db));
-
-  // SQLITE_STATIC borrows both blobs: reset finishes the statement before either is released
-  sqlite3_reset(stmt);
+  int rc = WMTCacheWrite(stmt, key.bytes, key.length, value != NULL, bytes, length);
+  if (rc != SQLITE_OK)
+    NSLog(@"[CacheWriter] Failed to write (%d): %s", rc, sqlite3_errmsg(_db));
   if (flat)
     dispatch_release(flat);
   flock(_lock_fd, LOCK_UN);
