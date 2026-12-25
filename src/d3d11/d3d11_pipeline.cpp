@@ -181,6 +181,10 @@ public:
     if (!ComputeShader->GetShader(&cs)) {
       return ComputeShader;
     }
+    if (!cs.Function) {
+      ERR("Failed to create compute PSO: Invalid compute shader.");
+      return this;
+    }
 
     WMTComputePipelineInfo info;
     WMT::InitializeComputePipelineInfo(info);

@@ -352,6 +352,8 @@ public:
   bool paired = false;
   // pooled committed RT/DSV without CREATE_NOT_ZEROED: cleared for free on full Clear/Discard, or lazily zeroed on GPU
   mutable std::atomic<bool> needs_zero{false};
+  // private, of one subresource, and only ever sampled: a snapshot can stand in for it (SnapshotUpdate)
+  bool private_sampled = false;
   // placed on a heap or reserved: can participate in D3D12 aliasing barriers
   bool aliasable = false;
 

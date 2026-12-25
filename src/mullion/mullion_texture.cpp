@@ -489,7 +489,7 @@ void Texture::decRef(){
 D3D11TexturePool::D3D11TexturePool(WMT::Device device, WMT::Event uploads, std::function<void(int64_t)> &&pooled) :
     device_(device),
     pooled_(std::move(pooled)),
-    limit_(std::min<uint64_t>(512ull << 20, memory::Limit(device) / 16)) {
+    limit_(memory::TexturePoolLimit(device)) {
   uploads_.handle = uploads.handle;
 }
 
