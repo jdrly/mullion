@@ -12,8 +12,12 @@
 #   pre-release gw2-builds, the one release this workflow makes, never marked latest, which keeps the 30
 #   newest builds. The only job with contents: write.
 #
-# A pull request compiles through the newest ccache a push saved for its toolchain. A push compiles
-# through an empty one and saves it, so what is published was compiled in its own run.
+# A push builds on xcode-27 with Xcode $XCODE_VERSION. A pull request builds on macos-26 with that image's newest
+# Xcode, because my fork's xcode-27 jobs often get no runner. VERSION names the Xcode that built it.
+#
+# A pull request compiles through the newest ccache saved for its toolchain, and saves one when there is none, which
+# only that pull request can read. A push compiles through an empty one and saves it, so what is published was
+# compiled in its own run.
 name: GW2
 
 on:
@@ -123,7 +127,7 @@ jobs:
     name: Build GW2
     needs: lint
     if: needs.lint.outputs.code == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-26' || 'xcode-27' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -135,8 +139,12 @@ jobs:
           persist-credentials: false
       - name: Select Xcode
         run: |
-          sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
-          # some runners of the image have Xcode without its Metal toolchain
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            .github/select-xcode.sh
+          else
+            sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
+          fi
+          # some runners have Xcode without its Metal toolchain, where xcrun may still find a metal that doesn't run
           xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
           xcrun -sdk macosx metal --version
       - name: Install meson
@@ -228,6 +236,7 @@ jobs:
         id: ccache
         run: PATH="$PATH:$PWD/toolchains/llvm-mingw/bin" .github/gw2/ccache.zsh setup build-arm64ec.txt build-win32.txt
       - name: Restore the compiler cache
+        id: restore-ccache
         if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -262,7 +271,7 @@ jobs:
         run: |
           { echo '```'; .github/gw2/ccache.zsh stats; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Save the compiler cache
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || !steps.restore-ccache.outputs.cache-matched-key
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ steps.ccache.outputs.key }}
@@ -290,7 +299,7 @@ jobs:
             echo "engine: Mach9 $MACH9_VERSION (wine-$MACH9_VERSION-macos-arm64-dev.tar.xz, sha256 $MACH9_SHA256), $wine"
             echo "AIRCONV_VERSION: $(sed -n 's/^#define AIRCONV_VERSION //p' src/airconv/airconv_public.h)"
             echo "MULLION_CODEGEN_ID: $codegen"
-            echo "toolchain: llvm-mingw $LLVM_MINGW_VERSION, Xcode $XCODE_VERSION (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), $(xcrun -sdk macosx metal --version | sed -n 1p), LLVM $LLVM_VERSION without assertions, macOS $MACOSX_DEPLOYMENT_TARGET, meson $MESON_VERSION"
+            echo "toolchain: llvm-mingw $LLVM_MINGW_VERSION, $(xcodebuild -version | sed -n 1p) (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), $(xcrun -sdk macosx metal --version | sed -n 1p), LLVM $LLVM_VERSION without assertions, macOS $MACOSX_DEPLOYMENT_TARGET, meson $MESON_VERSION"
             echo "built: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           } >dist/VERSION
           cp LICENSE dist/

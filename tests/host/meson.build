@@ -223,6 +223,14 @@ test('host_sha1', executable('host_sha1', 'sha1.cpp', '../../src/util/sha1/sha1.
                            include_directories : include_directories('../../src/util'), override_options : ['cpp_std=c++20'],
                            native : true), suite : 'host')
 test('host_diag_profile', find_program('python3', native : true), args : files('diag.py'), suite : 'host')
+test('host_diag_hitches', find_program('python3', native : true), args : files('diag_hitches.py'), suite : 'host')
+# a profile's snapshots and hitches, written once a second by a thread of its own (mullion_diag.hpp), with the bridge
+# faked
+test('host_diag_background', executable('host_diag_background', 'diag_background.cpp',
+     include_directories : [mullion_native_include_path, include_directories('../../src/winemetal', '../../src/util')],
+     # log.hpp's, which only a Windows compiler knows
+     cpp_args : ['-D__cdecl=', '-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_mutate', find_program('python3', native : true), args : files('mutate.py'), suite : 'host')
 test('host_install', find_program('python3', native : true),
      args : files('install.py') + [meson.project_source_root() / 'install.sh'], suite : 'host')
