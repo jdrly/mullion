@@ -143,7 +143,7 @@ Real() {
     EXPECT(warned[target] == 1);
   for (auto target : brief)
     EXPECT(!warned[target]);
-  EXPECT(soonest < 200ms);
+  EXPECT(!brief.empty() && soonest < 200ms);
 }
 
 static void
