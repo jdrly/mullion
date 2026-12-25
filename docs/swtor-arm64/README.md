@@ -58,9 +58,8 @@ its variables too. The three options above are lines of the configuration, not v
 `.github/workflows/swtor-arm64.yml` is `gw2.yml` with Direct3D 12 on, for pull requests into `swtor-arm64` and pushes
 to it. It uses the scripts in `.github/gw2/` and the same pins. `gw2.yml` is unchanged and never runs here.
 
-The build runs on NoMac's Macs with Xcode 27.2, because my fork's jobs waited too long for GitHub's. My own pull requests
-ask for `nomac-cache`, which may start with this repository's build cache. A push or a pull request from a fork gets a
-clean `nomac` one. The `toolchain:` line of `VERSION` names the Xcode that built it.
+The build runs on `nomac`, a clean Mac of NoMac's for each job, with Xcode 27.2, because my fork's jobs waited too long
+for GitHub's. The `toolchain:` line of `VERSION` names the Xcode that built it.
 
 A run keeps its build for 7 days as the artifact `mullion-swtor-arm64-<commit>`. A push also publishes
 `mullion-swtor-arm64-<commit>.tar.xz` and its `.sha256` on the pre-release `swtor-arm64-builds`, which keeps the 30
