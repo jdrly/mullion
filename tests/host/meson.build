@@ -52,6 +52,27 @@ test('host_texture_pool', executable('host_texture_pool',
      cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers'],
      dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# parts of Direct3D 11's sources, which only a Windows compiler takes whole
+d3d11_parts = custom_target(input : ['d3d11_parts.py', '../../src/d3d11/d3d11_context_impl.cpp',
+                                     '../../src/d3d11/d3d11_pipeline.cpp', '../../src/d3d11/d3d11_shader.cpp',
+                                     '../../src/d3d11/d3d11_texture_device.cpp'],
+                            output : 'd3d11_parts.hpp',
+                            command : [find_program('python3', native : true), '-I', '@INPUT0@',
+                                       meson.current_source_dir() / '../../src/d3d11', '@OUTPUT@'])
+# draws sample what D3D11's order gives them, though uploads go before the pass (SnapshotUpdate), with the bridge faked
+test('host_texture_snapshots', executable('host_texture_snapshots',
+     ['texture_snapshots.cpp', d3d11_parts, '../../src/mullion/mullion_allocation.cpp',
+      '../../src/mullion/mullion_residency.cpp'],
+     include_directories : [mullion_include_path, mullion_native_include_path,
+                            include_directories('../../src/mullion', '../../src/winemetal', '../../src/util')],
+     # log.hpp's, which only a Windows compiler knows
+     cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers'],
+     dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host', timeout : 120)
+# a compute shader that was not converted gives no pipeline (d3d11_pipeline.cpp), with the bridge faked
+test('host_compute_pipeline', executable('host_compute_pipeline', ['compute_pipeline.cpp', d3d11_parts],
+     include_directories : [mullion_native_include_path, include_directories('../../src/winemetal', '../../src/util')],
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # a texture's first contents reach Metal also where an upload runs out of room (mullion_resource_initializer.hpp), with
 # the bridge faked as far as these call it: what else the sources need goes with their unused functions
 test('host_resource_initializer', executable('host_resource_initializer',

@@ -749,6 +749,12 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(renamable), pDevice)));
   } else {
+    // only a device-private allocation with one subresource and no other layout can lend
+    // earlier draws a snapshot of its contents (SnapshotUpdate).
+    texture->private_sampled = movable && single_subresource && !defers && !finalDesc.CPUAccessFlags &&
+                               !finalDesc.MiscFlags && finalDesc.BindFlags == D3D11_BIND_SHADER_RESOURCE &&
+                               info.type == WMTTextureType2D && !(format_desc.Flag & ~MTL_DXGI_FORMAT_BACKBUFFER);
+
     // a private texture, whose memory a released one of its description may give (D3D11TexturePool).
     // MULLION_D3D11_TEXTURE_POOL=0 is without it
     static const bool pooling = env::getEnvVar("MULLION_D3D11_TEXTURE_POOL") != "0";

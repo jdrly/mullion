@@ -1,6 +1,7 @@
 #pragma once
 #include "Metal.hpp"
 #include "mullion_workarounds.hpp"
+#include <algorithm>
 #include <cstdint>
 
 namespace mullion::memory {
@@ -19,6 +20,14 @@ bool OverLimitPanics();
 // recommendedMaxWorkingSetSize, for a game that fills whatever it is told it has; MULLION_BUDGET_FACTOR=f (0.25 to
 // 0.95) makes it f, and the lower budgets of pressure scale from it
 uint64_t Budget(WMT::Device device);
+
+// what released textures, and snapshots of textures uploads change, may hold: a sixteenth of the working set, and no
+// more than 512 MiB. a texture below kPoolMinBytes gets no snapshot
+inline constexpr uint64_t kPoolMinBytes = 256 << 10;
+inline uint64_t
+TexturePoolLimit(WMT::Device device) {
+  return std::min<uint64_t>(512ull << 20, Limit(device) / 16);
+}
 
 // whether the budget is lowered for memory pressure (Budget), when nothing more is held back for reuse
 bool Short(WMT::Device device);
