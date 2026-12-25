@@ -19,9 +19,13 @@ agents write this branch, and each commit says so.
 so a merge from upstream conflicts in two files and not in ten.
 
 **One workflow, one Mac.** `gw2.yml` lints on Linux and then builds the ARM64X and the i386 tree one after the other
-on one `xcode-27` runner. They ship as a pair, so one job builds, checks and stages them together. A change to
+on one Mac. They ship as a pair, so one job builds, checks and stages them together. A change to
 documents only stops after the lint. The skip is a condition on the job, not a path filter on the workflow, so a
 required check still reports.
+
+**Pull requests build on `macos-26`** (added 2026-12-25, #634). My fork's `xcode-27` jobs often get no runner, so only
+a push, whose build is published, uses `xcode-27` and its pinned Xcode. A pull request uses the newest Xcode of
+`macos-26`, as `swtor-arm64` does.
 
 **The engine's own files.** Both trees link against Mach9 v0.8.1's `-dev` archive, at the URL and SHA-256 my DXMT
 fork uses, with the same llvm-mingw. When the engine moves, both forks move their pins.
@@ -31,7 +35,8 @@ one waiting run per group and cancels it when the next arrives, even with `cance
 push is a commit without a published build. So two pushes can publish at the same time, and the upload step expects
 that.
 
-**A push compiles from nothing.** Pull requests read the ccache that pushes save. A push reads none, because a hit
+**A push compiles from nothing.** A pull request reads the newest ccache of its own toolchain, and saves one when there
+is none, which only that pull request can read. A push reads none, because a hit
 doesn't prove the object is what a fresh compile would make (`jdrly/dxmt`'s ADR 0016). LLVM is cached for both, under
 a key that names its version, target and build.
 
@@ -52,6 +57,8 @@ bridge deletes every other store.
 - The i386 tree needs `native_llvm_path`, although it links no LLVM.
 - The first push after a toolchain change builds LLVM again, because GitHub keeps a pull request's caches from the
   branch.
+- A break that only Xcode 27 shows appears on the push, and code that needs the macOS 27 SDK fails in the pull request.
+  A pull request's build also has its own codegen id, since the Metal compiler differs.
 - The runner has no game and no engine to run. CI says the files are whole and linked against the engine's, not that
   the game starts with them.
 

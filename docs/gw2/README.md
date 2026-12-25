@@ -159,6 +159,9 @@ The files of one archive belong together: the bridge's calls are numbered, so a 
 `winemetal.so` of its own build. Direct3D 12, NVAPI and NGX are off (`-Denable_d3d12=false`,
 `-Denable_nvapi=false`, `-Denable_nvngx=false`).
 
+A push builds on `xcode-27` with Xcode 27.2. A pull request builds on `macos-26` with that image's newest Xcode, because
+my fork's `xcode-27` jobs often get no runner. The `toolchain:` line of `VERSION` names the Xcode that built it.
+
 A run keeps its build for 7 days as the artifact `mullion-gw2-<commit>`. A push also publishes
 `mullion-gw2-<commit>.tar.xz` and its `.sha256` on the pre-release `gw2-builds`, which keeps the 30 newest and is
 never marked latest. A published archive is never replaced.
