@@ -43,6 +43,8 @@ test('host_cache_write', executable('host_cache_write', 'cache_write.c',
      suite : 'host')
 test('host_geometry_budget', executable('host_geometry_budget', 'geometry_budget.cpp',
                                       include_directories : mullion_native_include_path,
+                                      # log.hpp's, which only a Windows compiler knows
+                                      cpp_args : ['-D__cdecl='],
                                       override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_viewport_enlargement',
      executable('host_viewport_enlargement', 'viewport_enlargement.cpp',
@@ -80,6 +82,7 @@ test('host_binding_set', executable('host_binding_set', 'binding_set.cpp',
 test('host_rc_self_move', executable('host_rc_self_move', 'rc.cpp',
                                     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_metal_reference', executable('host_metal_reference', 'metal_reference.cpp',
+                                       cpp_args : ['-Wno-missing-field-initializers'],
                                        override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_packed_variant_list', executable('host_packed_variant_list', 'packed_variant_list.cpp',
                                            override_options : ['cpp_std=c++20'], native : true), suite : 'host')

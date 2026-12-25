@@ -2,9 +2,11 @@
 # docs/swtor-arm64/README.md says what the archive holds. This is gw2.yml with Direct3D 12 on, and uses its scripts and
 # its pins; docs/gw2/adr/0001 says why it is shaped this way. gw2.yml runs for gw2-on-mac alone.
 #
-# lint, on Linux: actionlint with shellcheck, the scripts' syntax and self-tests, SWTOR's built-in profile
-#   (tests/host/app_profiles.cpp), the host tests of my own code that need no Mac, and no bare [[ ]] or (( )) in the macOS job, whose bash is 3.2. It also says whether
-#   anything but documents changed: a change to *.md and docs/ alone builds nothing.
+# lint, on Linux: actionlint with shellcheck, the scripts' syntax and self-tests, and no bare [[ ]] or (( )) in the
+#   macOS job, whose bash is 3.2. It also says whether anything but documents changed: a change to *.md and docs/
+#   alone builds nothing.
+# host-tests, on Linux: the tests of tests/host that need no Mac, under ASan and UBSan, and the threaded ones once more
+#   under TSan (.github/gw2/host-tests.py). SWTOR's built-in profile is among them (app_profiles.cpp).
 # build, on one Mac: the ARM64X tree (build-arm64ec.txt, with the arm64 winemetal.so) with Direct3D 12, and the i386
 #   tree of the same commit without it, linked against the engine's own Wine files, NVAPI and NGX off.
 #   Fails on a MULLION_* switch upstream doesn't have (docs/gw2/adr/0002).
@@ -123,26 +125,6 @@ jobs:
         run: |
           python3 -I tools/codegen_id.py --self-test
           python3 -I .github/gw2/switches.py --self-test
-      # as tests/host/meson.build builds it, whose suite needs a Mac
-      - name: SWTOR's profile reaches SWTOR alone
-        run: |
-          g++ -std=c++20 -Wall -D__cdecl= -Iinclude/native/windows -Isrc/util \
-            tests/host/app_profiles.cpp src/util/config/config.cpp -o "$RUNNER_TEMP/app_profiles"
-          "$RUNNER_TEMP/app_profiles"
-          python3 -I tests/host/config_keys.py .
-      # as tests/host/meson.build builds them too
-      - name: Fence waits, upscaling, hidden windows, hitch frames and store writes
-        run: |
-          [[ -f /usr/include/sqlite3.h ]] || { sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev; }
-          cd tests/host
-          cxx=(g++ -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -I../../include/native/windows -I../../src/winemetal)
-          for test in outstanding_waits upscale window_throttle heat_prof; do
-            "${cxx[@]}" "$test.cpp" -rdynamic -pthread -ldl -o "$RUNNER_TEMP/$test"
-          done
-          gcc -Wall -Wextra -fsanitize=address,undefined -I../../src/winemetal cache_write.c -lsqlite3 -o "$RUNNER_TEMP/cache_write"
-          for test in outstanding_waits upscale window_throttle heat_prof cache_write; do
-            "$RUNNER_TEMP/$test"
-          done
 
   build:
     name: Build SWTOR ARM64
@@ -357,9 +339,28 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  host-tests:
+    name: Host tests
+    needs: lint
+    if: needs.lint.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          submodules: true
+          persist-credentials: false
+      - name: Install meson and SQLite's header
+        run: |
+          pip3 install --quiet --break-system-packages "meson==$MESON_VERSION" "ninja==$NINJA_VERSION"
+          [[ -f /usr/include/sqlite3.h ]] || { sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev; }
+      - name: Build and run
+        run: python3 -I .github/gw2/host-tests.py
+
   publish:
     name: Publish
-    needs: [lint, build]
+    needs: [lint, host-tests, build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/swtor-arm64'
     runs-on: ubuntu-latest
     timeout-minutes: 15

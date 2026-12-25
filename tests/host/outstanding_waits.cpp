@@ -2,6 +2,7 @@
 // before; the waits behind a stall already warned of add no warning, and one that outlasts it gets its own; and the
 // timer runs only while a wait needs it (d3d12_outstanding_waits.hpp)
 #include "../../src/d3d12/d3d12_outstanding_waits.hpp"
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -95,13 +96,15 @@ OtherStalls() {
   EXPECT(f.Look(750ms).empty() && !f.next);
 }
 
-// with a clock and threads: waits of 220 ms are warned of within 200, and before they end; waits of 100 ms never are
+// with a clock and threads: a wait that goes on is warned of once while it does, and one that ends before kOverdue never.
+// a loaded machine makes any sleep longer, so only the soonest of the warnings has to be on time
 static void
 Real() {
   Waits waits;
   auto fence = std::make_shared<Fence>();
   std::atomic_bool stop = false, set = false;
-  std::atomic<int> warned = 0, late = 0, wrong = 0;
+  std::array<std::atomic<int>, 21> warned{};
+  auto soonest = std::chrono::milliseconds::max();
   std::thread timer([&] {
     std::optional<Waits::Clock::duration> next;
     while (!stop) {
@@ -111,26 +114,36 @@ Real() {
       }
       std::this_thread::sleep_for(next.value_or(Waits::kOverdue));
       for (auto &overdue : waits.Look(Waits::Clock::now(), next)) {
-        warned++;
-        late += overdue.waited >= 200ms;
-        wrong += overdue.target % 2 == 0;
+        soonest = std::min(soonest, overdue.waited);
+        warned[overdue.target]++;
       }
     }
   });
-  auto wait = [&](uint64_t target, std::chrono::milliseconds time) {
+  auto wait = [&](uint64_t target, std::chrono::milliseconds time, bool until_warned) {
     auto pending = std::make_shared<int>();
-    if (waits.Add(fence, target, pending, Waits::Clock::now()))
+    auto began = Waits::Clock::now();
+    if (waits.Add(fence, target, pending, began))
       set = true;
     std::this_thread::sleep_for(time);
+    while (until_warned && !warned[target] && Waits::Clock::now() - began < 10s)
+      std::this_thread::sleep_for(1ms);
+    pending.reset();
+    return Waits::Clock::now() - began;
   };
-  for (int i = 0; i < 10; i++) {
-    wait(i * 2 + 1, 220ms);
-    EXPECT(warned == i + 1);
-    wait(i * 2 + 2, 100ms);
+  std::vector<uint64_t> brief;
+  for (uint64_t target = 1; target <= 20; target += 2) {
+    wait(target, 220ms, true);
+    EXPECT(warned[target] == 1);
+    if (wait(target + 1, 100ms, false) < Waits::kOverdue)
+      brief.push_back(target + 1);
   }
   stop = true;
   timer.join();
-  EXPECT(warned == 10 && !late && !wrong);
+  for (uint64_t target = 1; target <= 20; target += 2)
+    EXPECT(warned[target] == 1);
+  for (auto target : brief)
+    EXPECT(!warned[target]);
+  EXPECT(soonest < 200ms);
 }
 
 static void

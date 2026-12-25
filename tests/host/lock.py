@@ -112,13 +112,19 @@ def main():
         run.time.sleep = sleep
         os.mkdir(lock)
         Path(lock, 'pid').write_text(str(live))
-        script = (f'import importlib.util, threading\n'
+        script = (f'import importlib.util, os\n'
+                  f'from concurrent.futures import ThreadPoolExecutor\n'
+                  f'from time import sleep\n'
                   f'spec = importlib.util.spec_from_file_location("run", {sys.argv[1]!r})\n'
                   f'run = importlib.util.module_from_spec(spec); spec.loader.exec_module(run)\n'
-                  f'waiter = threading.Thread(target=lambda: run.alone().__enter__())\n'
-                  f'waiter.start()\n'
+                  # not Thread.join(): interrupted, it takes a running thread for ended before Python 3.13
+                  f'pool = ThreadPoolExecutor(1)\n'
+                  f'waiter = pool.submit(lambda: run.alone().__enter__())\n'
+                  # it waits once its mark is there: told to end before that, it has nothing to take away
+                  f'while not os.path.exists({lock + ".waiting"!r} + "/" + str(os.getpid())):\n'
+                  f'    sleep(0.01)\n'
                   f'print("waiting", flush=True)\n'
-                  f'waiter.join()\n')
+                  f'waiter.result()\n')
         env = dict(os.environ, MULLION_TEST_LOCK=lock)
         env.pop('MULLION_TEST_URGENT', None)
         child = subprocess.Popen([sys.executable, '-c', script], env=env, stdout=subprocess.PIPE, text=True)
