@@ -30,7 +30,7 @@
 #include "mullion_info.hpp"
 #include "mullion_presenter.hpp"
 #include <atomic>
-#include <cfloat>
+#include <cmath>
 #include <format>
 #include <vector>
 
@@ -158,13 +158,6 @@ public:
 
     preferred_max_frame_rate =
         Config::getInstance().getOption<int>("d3d11.preferredMaxFrameRate", 0);
-    wsi::WsiMode current_mode;
-    if (wsi::getCurrentDisplayMode(monitor_, &current_mode) &&
-        current_mode.refreshRate.denominator != 0 &&
-        current_mode.refreshRate.numerator != 0) {
-      init_refresh_rate_ = (double)current_mode.refreshRate.numerator /
-                           (double)current_mode.refreshRate.denominator;
-    }
 
     handle_alt_tab_ = Config::getInstance().getOption<bool>("dxgi.handleAltTab", false);
 
@@ -412,7 +405,6 @@ public:
       return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
 
     *pDisplayMode = selected_mode;
-    init_refresh_rate_ = double(selected_mode.RefreshRate.Numerator) / double(selected_mode.RefreshRate.Denominator);
     return S_OK;
   }
 
@@ -424,7 +416,6 @@ public:
     if (!wsi::restoreDisplayMode(hMonitor))
       return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
 
-    init_refresh_rate_ = DBL_MAX;
     return S_OK;
   }
 
@@ -570,7 +561,7 @@ public:
     backbuffer_desc_ = backbuffer_desc;
     backbuffers_ = std::move(backbuffers);
     settings_.Resized();
-    screen_refresh_rate_ = -1;
+    screen_.reread();
     if (upscales_scene_)
       UpscaleScenesTo(device_context_, backbuffer_desc_.Width, backbuffer_desc_.Height);
     ApplyLayerProps();
@@ -644,7 +635,7 @@ public:
         );
         FAILED(hr))
       return hr;
-    WMTFXSpatialScalerInfo info;
+    WMTFXSpatialScalerInfo info{};
     info.input_height = desc.Height;
     info.input_width = desc.Width;
     info.output_height = height;
@@ -656,26 +647,54 @@ public:
     return S_OK;
   }
 
-  // the layer's size on screen changes after the buffers do (a window going fullscreen is resized by macOS after
-  // ResizeBuffers, which saw its earlier size): the scaler follows it, so the frame is upscaled to what it is shown
-  // at. frames already queued keep the scaler and texture they were given
-  // a sync interval's duration of the display mode's refreshes, as the screen shows it (PaceToScreen)
+  // the refresh rate of a monitor's current mode as Wine reports it, which a sync interval counts (as the screen has it:
+  // WindowScreen::modeRate); 0 where it has none
   double
-  PacedDuration(double duration) {
-    if (screen_refresh_rate_ < 0)
-      screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
-    double paced = PaceToScreen(duration, screen_refresh_rate_);
-    if (paced != duration && (paced_[0] != duration || paced_[1] != screen_refresh_rate_)) {
+  ModeRefreshRate() const {
+    auto monitor = hWnd && fullscreen_desc_.Windowed ? wsi::getWindowMonitor(hWnd) : monitor_;
+    wsi::WsiMode mode;
+    if (!wsi::getCurrentDisplayMode(monitor, &mode) || !mode.refreshRate.numerator || !mode.refreshRate.denominator)
+      return 0;
+    return double(mode.refreshRate.numerator) / mode.refreshRate.denominator;
+  }
+
+  // a sync interval's duration of the display mode's refreshes, or a frame rate limit's, as the screen shows it
+  // (PacingRate, PaceToScreen, PaceLimitToScreen). frames drawn through GDI wait for it on the CPU
+  // (Presenter::drawToWindow), with no refresh to land on: theirs is kept
+  double
+  PacedDuration(double duration, bool limit) {
+    if (!native_view_)
+      return duration;
+    double rate = screen_.pacingRate(!fullscreen_desc_.Windowed);
+    double paced = limit ? PaceLimitToScreen(duration, rate, owed_refreshes_) : PaceToScreen(duration, rate);
+    if (paced != duration && (paced_[0] != duration || paced_[1] != rate)) {
       paced_[0] = duration;
-      paced_[1] = screen_refresh_rate_;
+      paced_[1] = rate;
       Logger::info(str::format(
-          "Present: a frame of ", 1 / duration, " Hz on a ", screen_refresh_rate_, " Hz screen is shown for ",
-          paced * screen_refresh_rate_, " of its refreshes"
+          "Present: a frame of ", 1 / duration, " Hz on a ", rate, " Hz screen is shown for ",
+          limit ? LimitRefreshes(duration, rate) : std::max(std::ceil(paced * rate), 1.0), " of its refreshes"
       ));
     }
     return paced;
   }
 
+  // a frame's duration, once a frame. a sync interval is of the display mode's refreshes, shown on the screen's; a
+  // frame rate limit's frames, at least one a sync interval, are too
+  double
+  VsyncDuration(UINT SyncInterval, bool occluded) {
+    if (!SyncInterval && !preferred_max_frame_rate && !occluded)
+      return 0;
+    // Wine can change the emulated mode without changing the host display
+    if (screen_.follow(hWnd, layer_weak_) && (!preferred_max_frame_rate || !screen_.rate()))
+      reported_refresh_rate_ = ModeRefreshRate();
+    return preferred_max_frame_rate
+               ? PacedDuration(std::max(SyncInterval, 1u) * 1.0 / preferred_max_frame_rate, true)
+               : PacedDuration(SyncInterval / screen_.modeRate(reported_refresh_rate_), false);
+  }
+
+  // the layer's size on screen changes after the buffers do (a window going fullscreen is resized by macOS after
+  // ResizeBuffers, which saw its earlier size): the scaler follows it, so the frame is upscaled to what it is shown
+  // at. frames already queued keep the scaler and texture they were given
   void
   FollowLayerSize() {
     if constexpr (EnableMetalFX) {
@@ -771,10 +790,10 @@ public:
     // a windowed bitblt model swap chain has none (IDXGISwapChain::GetFrameStatistics)
     if (desc_.SwapEffect < DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && fullscreen_desc_.Windowed)
       return DXGI_ERROR_INVALID_CALL;
-    wsi::WsiMode mode;
-    if (!wsi::getCurrentDisplayMode(monitor_, &mode) || !mode.refreshRate.numerator || !mode.refreshRate.denominator)
+    auto rate = ModeRefreshRate();
+    if (!rate)
       return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
-    return presenter->frameStatistics(stats, double(mode.refreshRate.numerator) / mode.refreshRate.denominator);
+    return presenter->frameStatistics(stats, rate);
   };
 
   HRESULT
@@ -941,17 +960,10 @@ public:
       return hr;
     }
 
-    // a sync interval is of the display mode's refreshes, shown on the screen's
-    double vsync_duration =
-        std::max(preferred_max_frame_rate ? SyncInterval * 1.0 / preferred_max_frame_rate
-                                          : PacedDuration(SyncInterval / init_refresh_rate_),
-                 preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
+    double vsync_duration = VsyncDuration(SyncInterval, window_occluded);
     uint32_t occluded_wait_ms = 0;
-    if (window_occluded) {
-      if (screen_refresh_rate_ < 0)
-        screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
-      occluded_wait_ms = occludedPresentIntervalMs(screen_refresh_rate_ > 0 ? screen_refresh_rate_ : init_refresh_rate_);
-    }
+    if (window_occluded)
+      occluded_wait_ms = occludedPresentIntervalMs(screen_.rate() > 0 ? screen_.rate() : reported_refresh_rate_);
 
     auto &cmd_queue = device_->GetMullionDevice().queue();
     auto chunk = cmd_queue.CurrentChunk();
@@ -1259,11 +1271,13 @@ private:
   wsi::MullionWindowState window_state_;
   uint32_t frame_latency;
   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-  double init_refresh_rate_ = DBL_MAX;
-  // the refresh rate of the screen the window is on, found at the first present after the buffers are made (a mode
-  // change comes with ResizeBuffers); below 0 until then
-  double screen_refresh_rate_ = -1;
+  // the display mode's rate as Wine reports it (ModeRefreshRate), read with screen_
+  double reported_refresh_rate_ = 0;
+  // the screen the window is on, which frames are paced on
+  WindowScreen screen_;
   double paced_[2]{};
+  // what a frame rate limit's frames so far leave of a refresh (PaceLimitToScreen)
+  double owed_refreshes_ = 0;
   int preferred_max_frame_rate = 0;
   HUDState hud;
   Rc<Presenter> presenter;
