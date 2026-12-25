@@ -15,8 +15,9 @@
 #   pre-release swtor-arm64-builds, the one release this workflow makes, never marked latest, which keeps the 30
 #   newest builds. The only job with contents: write.
 #
-# A push builds on xcode-27 with Xcode $XCODE_VERSION. A pull request builds on macos-26 with that image's newest
-# Xcode, because my fork's xcode-27 jobs often get no runner. VERSION names the Xcode that built it.
+# The build runs on nomac, a clean Mac of NoMac's for each job, with Xcode $XCODE_VERSION, because my fork's jobs waited
+# too long for GitHub's. I don't use nomac-cache, whose disk only a run of the default branch updates: it would stay
+# empty here. actions/cache keeps the toolchains and the compiler cache. VERSION names the Xcode that built it.
 #
 # A pull request compiles through the newest ccache saved for its toolchain, and saves one when there is none, which
 # only that pull request can read. A push compiles through an empty one and saves it, so what is published was
@@ -130,7 +131,7 @@ jobs:
     name: Build SWTOR ARM64
     needs: lint
     if: needs.lint.outputs.code == 'true'
-    runs-on: ${{ github.event_name == 'push' && 'xcode-27' || 'macos-26' }}
+    runs-on: nomac
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -142,16 +143,21 @@ jobs:
           persist-credentials: false
       - name: Select Xcode
         run: |
-          if [[ $GITHUB_EVENT_NAME == push ]]; then
-            sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
-          else
-            .github/select-xcode.sh
-          fi
+          # GitHub's images name it Xcode_<version>.app, NoMac's Xcode-<version>.app
+          for app in "/Applications/Xcode_$XCODE_VERSION.app" "/Applications/Xcode-$XCODE_VERSION.app" /Applications/Xcode.app; do
+            if [[ -d $app ]]; then break; fi
+          done
+          sudo xcode-select -s "$app"
+          found=$(xcodebuild -version | sed -n 1p)
+          [[ $found == "Xcode $XCODE_VERSION" ]] || { echo "::error::$app is $found, not Xcode $XCODE_VERSION"; exit 1; }
           # some runners have Xcode without its Metal toolchain, where xcrun may still find a metal that doesn't run
           xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
           xcrun -sdk macosx metal --version
+      # into the user's directory: the runner's Python says where that is, and its own needn't be on PATH
       - name: Install meson
-        run: pip3 install --quiet --break-system-packages "meson==$MESON_VERSION" "ninja==$NINJA_VERSION"
+        run: |
+          python3 -m pip install --quiet --user --break-system-packages "meson==$MESON_VERSION" "ninja==$NINJA_VERSION"
+          echo "$(python3 -m site --user-base)/bin" >>"$GITHUB_PATH"
 
       # what the build links against: the engine's winemac.so and ntdll.so, and both trees' import
       # libraries, which only the -dev archive has
@@ -225,7 +231,10 @@ jobs:
           path: toolchains/llvm
       - name: Build LLVM
         if: steps.llvm.outputs.cache-hit != 'true'
-        run: .github/gw2/toolchain.zsh llvm toolchains/llvm
+        run: |
+          # NoMac's list of installed tools has no cmake
+          command -v cmake >/dev/null || brew install --quiet cmake
+          .github/gw2/toolchain.zsh llvm toolchains/llvm
       - name: Save LLVM
         if: steps.llvm.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
