@@ -8,6 +8,7 @@
 #include "../../src/airconv/airconv_public.h"
 #include "../../src/mullion/mullion_binding_set.hpp"
 #include "../../src/mullion/mullion_format.hpp"
+#include "../../src/util/util_env.hpp"
 #include <algorithm>
 #include <array>
 #include <deque>
@@ -26,6 +27,10 @@ uint64_t
 mullion::memory::Budget(WMT::Device) {
   return 1ull << 40;
 }
+std::string
+mullion::env::getEnvVar(const char *) {
+  return {};
+}
 uint32_t
 mullion::MTLGetTexelSize(WMTPixelFormat) {
   return 4;
@@ -33,6 +38,8 @@ mullion::MTLGetTexelSize(WMTPixelFormat) {
 
 constexpr UINT D3D11_BIND_VERTEX_BUFFER = 0x1, D3D11_BIND_CONSTANT_BUFFER = 0x4, D3D11_BIND_SHADER_RESOURCE = 0x8,
                D3D11_BIND_RENDER_TARGET = 0x20, D3D11_BIND_UNORDERED_ACCESS = 0x80, D3D11_1_UAV_SLOT_COUNT = 64;
+constexpr int D3D11_MAP_WRITE_DISCARD = 4;
+struct D3D11_MAPPED_SUBRESOURCE {};
 enum D3D11_DEVICE_CONTEXT_TYPE { D3D11_DEVICE_CONTEXT_IMMEDIATE, D3D11_DEVICE_CONTEXT_DEFERRED };
 
 namespace mullion {
@@ -168,6 +175,7 @@ public:
         if (auto copy = std::get_if<wmtcmd_blit_copy_texture>(&blit)) {
           usable(encoder, copy->src, ResourceAccess::Read);
           usable(encoder, copy->dst, ResourceAccess::Write);
+          EXPECT(!apart || !read.count(copy->dst));
           read.insert(copy->src);
           for (uint64_t tile = 0; tile < kTiles * kTiles; tile++) {
             EXPECT(!apart || !written.count({copy->src, tile}));
@@ -334,10 +342,28 @@ public:
     EmitST(std::forward<Fn>(fn));
   }
 
+  // a dynamic buffer of 16 bytes, whose next allocation a map takes
+  bool
+  GetDynamicBuffer(ID3D11Resource *, UINT *length, UINT *) {
+    *length = 16;
+    return true;
+  }
+  HRESULT
+  MapResource(ID3D11Resource *resource, UINT, int, UINT, D3D11_MAPPED_SUBRESOURCE *) {
+    WrittenInPass(resource);
+    return S_OK;
+  }
+  std::pair<Rc<BufferAllocation>, uint32_t>
+  GetDynamicBufferAllocation(bool) {
+    return {};
+  }
+
 #define PART_PASS_ACCESS
+#define PART_RENAMED_COPIES
 #define PART_TEXTURE_UPLOADS
 #include "d3d11_parts.hpp"
 #undef PART_PASS_ACCESS
+#undef PART_RENAMED_COPIES
 #undef PART_TEXTURE_UPLOADS
   CommandBufferState cmdbuf_state = CommandBufferState::Idle;
 
@@ -701,6 +727,47 @@ CarriedCopy() {
   EXPECT(f.context.counts.renders == 3 && f.context.counts.full_copies == 3 + 1);
 }
 
+// what a copy before the pass reads is written in another encoder: Metal 3 orders no commands within one
+static void
+CopiedSource() {
+  // `snapshots`: whether the source can have them. `copied`: whether a copy writes it, or an upload
+  auto renders = [](bool snapshots, bool copied) {
+    Frame f;
+    f.context.apart = true;
+    if (!snapshots)
+      f.Create(1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+    f.SetShader(0b1);
+    f.Draw();
+    f.context.Copy(*f.textures[2].resource, *f.textures[1].resource);
+    f.textures[2].contents = f.textures[1].contents;
+    EXPECT(f.context.pass_prelude_->size() == 1);
+    // another copy out of it still goes there
+    f.context.Copy(*f.textures[3].resource, *f.textures[1].resource);
+    f.textures[3].contents = f.textures[1].contents;
+    EXPECT(f.context.pass_prelude_->size() == 2);
+    if (copied) {
+      f.context.Copy(*f.textures[1].resource, *f.textures[0].resource);
+      f.textures[1].contents = f.textures[0].contents;
+    } else {
+      f.Update(1, 1, 1);
+    }
+    f.SetShader(0b1111);
+    f.Draw();
+    f.context.Finish();
+    return f.context.counts.renders;
+  };
+  EXPECT(renders(false, false) == 2 && renders(false, true) == 2 && renders(true, true) == 2);
+  EXPECT(renders(true, false) == 1);
+
+  // the same of a copy into a renamed buffer, and nothing of one that is not renamed
+  Context context;
+  context.SwitchToRenderEncoder();
+  ID3D11Resource renamed, source;
+  EXPECT(!context.RenamedCopyDestination(&renamed, &source, 0, 8) && !context.IsInPass(source.used_in_pass_));
+  EXPECT(context.RenamedCopyDestination(&renamed, &source, 0, 16));
+  EXPECT(!context.HoistedUpdate(&source));
+}
+
 static unsigned
 RendersOf(std::function<void(Frame &)> prepare, std::function<void(Frame &)> between) {
   Frame f;
@@ -877,6 +944,7 @@ main() {
   StageOrder();
   Passes();
   CarriedCopy();
+  CopiedSource();
   Eligibility();
   Pool();
   for (unsigned seed = 0; seed < 40; seed++)

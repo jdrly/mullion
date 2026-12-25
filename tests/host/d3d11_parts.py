@@ -45,6 +45,11 @@ parts = {
             "RecordStageAccess",
         )
     ],
+    "RENAMED_COPIES": [
+        region(context, "  struct RenamedCopy {", "  };"),
+        member(context, "RenamesCopies"),
+        member(context, "RenamedCopyDestination"),
+    ],
     "TEXTURE_UPLOADS": [
         region(context, "  enum class CommandBufferState {", "  };"),
         region(context, "  struct TextureUploads {", "snapshot_bytes_ = 0;"),
