@@ -129,7 +129,6 @@ private:
   InternalCommandLibrary &lib_;
   WMTLayerProps layer_props_;
   double native_contents_scale_ = 1.0;
-  bool native_opaque_ = true;
   uint32_t sample_count_;
   WMTColorSpace colorspace_ = WMTColorSpaceSRGB;
   WMTHDRMetadata hdr_metadata_;

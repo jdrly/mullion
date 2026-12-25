@@ -23,8 +23,7 @@ My decisions are in [`adr/`](adr/README.md).
   On a fixed 144 Hz screen a cap of 60 shows some frames for 2 refreshes and others for 3, 60 fps on average
   (`LimitRefreshes` in `src/mullion/mullion_pacing.hpp`). Upstream gives an even 48 there.
 - `MULLION_DIAG=profile` also records what was going on in each presented interval over 33.3 ms, below.
-- A swap chain whose window is a click-through overlay (`WS_EX_LAYERED` and `WS_EX_TRANSPARENT`, as Blish HUD's) keeps
-  its Metal layer see-through. Upstream makes every layer opaque.
+- A swap chain's Metal layer keeps its own `opaque` value. Upstream makes every layer opaque.
 - Only `MULLION_*` variables and `mullion.conf` configure it. Upstream also reads the `DXMT_*` names and `dxmt.conf`.
 
 There are no switches of my own ([ADR 0002](adr/0002-no-gw2-switches.md)).
