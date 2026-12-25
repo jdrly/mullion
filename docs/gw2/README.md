@@ -238,4 +238,9 @@ Checks that need no Mac:
 python3 -I tools/codegen_id.py --self-test
 python3 -I .github/gw2/switches.py --self-test
 actionlint
+python3 -I .github/gw2/host-tests.py
 ```
+
+The last one builds and runs the host tests, as the workflow's `Host tests` job does. It needs g++,
+Python 3.13 or later, meson, ninja and the submodule `include/native/directx`. Its header lists the host tests that only
+a Mac can run.

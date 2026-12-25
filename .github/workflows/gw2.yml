@@ -8,6 +8,8 @@
 #   of the same commit, linked against the engine's own Wine files, Direct3D 12, NVAPI and NGX off.
 #   Fails on a MULLION_* switch upstream doesn't have (docs/gw2/adr/0002).
 #   Artifact mullion-gw2-<commit>, kept 7 days.
+# host-tests, on Linux: the tests of tests/host that need no Mac, under ASan and UBSan, and the threaded
+#   ones under TSan (.github/gw2/host-tests.py).
 # publish, for a push to gw2-on-mac only: mullion-gw2-<commit>.tar.xz and its .sha256 on the
 #   pre-release gw2-builds, the one release this workflow makes, never marked latest, which keeps the 30
 #   newest builds. The only job with contents: write.
@@ -335,9 +337,30 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  host-tests:
+    name: Host tests
+    needs: lint
+    if: needs.lint.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          submodules: true
+          persist-credentials: false
+      # the image's 3.12 doesn't wait for a thread whose join a signal interrupted, as tests/run.py needs (host_lock)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install meson
+        run: pip3 install --quiet "meson==$MESON_VERSION" "ninja==$NINJA_VERSION"
+      - name: Build and run
+        run: python3 -I .github/gw2/host-tests.py
+
   publish:
     name: Publish
-    needs: [lint, build]
+    needs: [lint, build, host-tests]
     if: github.event_name == 'push' && github.ref == 'refs/heads/gw2-on-mac'
     runs-on: ubuntu-latest
     timeout-minutes: 15

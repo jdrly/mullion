@@ -118,7 +118,9 @@ def main():
                   f'waiter = threading.Thread(target=lambda: run.alone().__enter__())\n'
                   f'waiter.start()\n'
                   f'print("waiting", flush=True)\n'
-                  f'waiter.join()\n')
+                  # a signal just before a join without a timeout is handled only once the join ends
+                  f'while waiter.is_alive():\n'
+                  f'    waiter.join(0.1)\n')
         env = dict(os.environ, MULLION_TEST_LOCK=lock)
         env.pop('MULLION_TEST_URGENT', None)
         child = subprocess.Popen([sys.executable, '-c', script], env=env, stdout=subprocess.PIPE, text=True)
