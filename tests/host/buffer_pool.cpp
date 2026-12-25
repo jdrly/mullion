@@ -596,7 +596,8 @@ Ring() {
 }
 
 // what Metal refuses a block is alone in having none: the next allocation has one once Metal makes them again. until
-// the GPU is done, host memory the block had takes the writes of the caller, who does not look
+// the GPU is done, host memory the block had takes the writes of the caller, who does not look. without any they go
+// nowhere
 static void
 Refused() {
   auto residency = Residency();
@@ -608,16 +609,18 @@ Refused() {
       return block.slice(offset);
     };
     refused = true;
-    auto larger = allocate(1, 0, 100000), lost = allocate(1, 0, 16);
+    auto larger = allocate(1, 0, 100000), lost = allocate(1, 0, 16), none = allocate(1, 0, 0);
     refused = false;
-    EXPECT(!lost.buffer && !larger.buffer && bool(lost.mapped) == own_memory);
-    auto slice = allocate(1, 0, 16), beside = allocate(1, 0, 16);
-    EXPECT(slice.buffer && !slice.offset && beside.buffer == slice.buffer && beside.offset == 16);
+    EXPECT(!lost.buffer && !larger.buffer && !none.buffer && bool(lost.mapped) == own_memory);
+    // one of no bytes finds no room in a refused block of none either
+    auto empty = allocate(1, 0, 0), slice = allocate(1, 0, 16), beside = allocate(1, 0, 16);
+    EXPECT(empty.buffer && slice.buffer == empty.buffer && !slice.offset);
+    EXPECT(beside.buffer == slice.buffer && beside.offset == 16);
     slice.updateContents(0, "kept", 4);
     ring.free_blocks(0);
-    if (own_memory)
-      lost.updateContents(0, "lost", 4), larger.updateContents(99996, "lost", 4);
-    EXPECT(Holds(slice.buffer, 0, "kept"));
+    updates = 0;
+    lost.updateContents(0, "lost", 4), larger.updateContents(99996, "lost", 4);
+    EXPECT(!updates && Holds(slice.buffer, 0, "kept"));
     ring.free_blocks(1);
     // the block is used again, not those that were refused
     EXPECT(allocate(3, 2, 65536).buffer == slice.buffer);
