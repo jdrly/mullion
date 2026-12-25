@@ -55,6 +55,7 @@ static std::set<obj_handle_t> pending, members;
 static obj_handle_t next = 100;
 static unsigned made, changed, commits, updates;
 static uint64_t view_width, view_bytes;
+static bool refused;
 
 static obj_handle_t
 Make(Object object = {}) {
@@ -94,6 +95,11 @@ NSObject_release(obj_handle_t object) {
 obj_handle_t
 MTLDevice_newBuffer(obj_handle_t, WMTBufferInfo *info) {
   std::lock_guard lock(fake);
+  if (refused) {
+    // as the bridge answers: no address, and the caller's memory stays the caller's
+    info->gpu_address = 0;
+    return 0;
+  }
   made++;
   Object buffer{.length = info->length, .memory = info->memory.ptr};
   if (!buffer.memory && !(info->options & WMTResourceStorageModePrivate))
@@ -589,6 +595,45 @@ Ring() {
   EXPECT(!updates);
 }
 
+// what Metal refuses a block is alone in having none: the next allocation has one once Metal makes them again. until
+// the GPU is done, host memory the block had takes the writes of the caller, who does not look
+static void
+Refused() {
+  auto residency = Residency();
+  auto options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
+  for (bool own_memory : {false, true}) {
+    RingBumpState<StagingBufferBlockAllocator, 65536> ring({Device(), options, own_memory, residency});
+    auto allocate = [&](uint64_t seq, uint64_t coherent, size_t size) {
+      auto [block, offset] = ring.allocate(seq, coherent, size, 16);
+      return block.slice(offset);
+    };
+    refused = true;
+    auto larger = allocate(1, 0, 100000), lost = allocate(1, 0, 16);
+    refused = false;
+    EXPECT(!lost.buffer && !larger.buffer && bool(lost.mapped) == own_memory);
+    auto slice = allocate(1, 0, 16), beside = allocate(1, 0, 16);
+    EXPECT(slice.buffer && !slice.offset && beside.buffer == slice.buffer && beside.offset == 16);
+    slice.updateContents(0, "kept", 4);
+    ring.free_blocks(0);
+    if (own_memory)
+      lost.updateContents(0, "lost", 4), larger.updateContents(99996, "lost", 4);
+    EXPECT(Holds(slice.buffer, 0, "kept"));
+    ring.free_blocks(1);
+    // the block is used again, not those that were refused
+    EXPECT(allocate(3, 2, 65536).buffer == slice.buffer);
+  }
+  RingBumpState<GpuPrivateBufferBlockAllocator, 65536> ring(
+      {Device(), WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked, residency}
+  );
+  refused = true;
+  EXPECT(!ring.allocate(1, 0, 16, 16).first.buffer);
+  refused = false;
+  auto [block, offset] = ring.allocate(1, 0, 16, 16);
+  EXPECT(block.buffer && block.gpu_address && !offset);
+  residency->Commit();
+  EXPECT(members.count(block.buffer.handle));
+}
+
 // threads that allocate, one that releases what the GPU is done with, and the queue's and the heartbeat's commits
 static void
 Threads() {
@@ -657,6 +702,8 @@ main() {
   ExpectNothingLeft();
   Counters();
   Ring();
+  ExpectNothingLeft();
+  Refused();
   ExpectNothingLeft();
   Threads();
   std::puts("passed");

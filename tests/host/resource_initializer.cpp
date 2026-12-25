@@ -8,17 +8,20 @@ BOOL QueryPerformanceFrequency(LARGE_INTEGER *);
 BOOL QueryPerformanceCounter(LARGE_INTEGER *);
 DWORD GetCurrentThreadId();
 uint64_t GetTickCount64();
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include "thread.hpp"
-#include "mullion_ring_bump_allocator.hpp"
+#include <map>
+#include <mutex>
+#include <vector>
+#include "mullion_format.hpp"
+#include "mullion_resource_initializer.hpp"
+#include "util_math.hpp"
 // the command heap holds what was there before, never zeros: a command flushed before it is written shows
 #define malloc(size) memset(malloc(size), 0xcc, size)
 #include "../../src/mullion/mullion_resource_initializer.cpp"
 #undef malloc
 #include "../../src/mullion/mullion_texture.cpp"
-#include <cstdio>
-#include <map>
 
 using namespace mullion;
 
@@ -259,11 +262,15 @@ main() {
     EXPECT(!fills);
     for (auto &empty : {texture, data_texture})
       EXPECT((writes[{empty->current()->texture().handle, 0}].empty()));
-    // the zeros are made once it does
+    // the zeros are made once it does, and a small upload finds room
     refused = false;
     texture = Make(16);
     ExpectWritten(initializer, {{texture, 0, initializer.initWithZero(texture.ptr(), texture->current(), 0, 0)}});
     EXPECT(fills == 1);
+    data_texture = Make(16);
+    ExpectWritten(initializer, {{data_texture, 0,
+                                 initializer.initWithData(data_texture.ptr(), data_texture->current(), 0, 0,
+                                                          data.data(), 64, 0, 0)}});
   }
   std::puts("passed");
 }
