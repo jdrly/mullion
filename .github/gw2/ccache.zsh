@@ -12,10 +12,11 @@
 #       $CCACHE_STATSLOG without .log, then -<tree>.log
 #
 # A cache is valid for one toolchain: Xcode and its clang, the macOS floor, the llvm-mingw pin and
-# the cross compilers, each by its resolved path and version line. A hash of that text is in the
-# cache's key and, as CCACHE_COMPILERCHECK, in every object's hash. ccache's own check is the size
-# and time of the file it runs, which here is llvm-mingw's wrapper script or Apple's /usr/bin shim,
-# and neither changes when the compiler behind it does.
+# the cross compilers, each by its resolved path (from the checkout, which isn't in the same place on
+# every runner) and version line. A hash of that text is in the cache's key and, as
+# CCACHE_COMPILERCHECK, in every object's hash. ccache's own check is the size and time of the file
+# it runs, which here is llvm-mingw's wrapper script or Apple's /usr/bin shim, and neither changes
+# when the compiler behind it does.
 emulate -L zsh
 setopt err_exit pipe_fail no_unset
 
@@ -36,7 +37,7 @@ setup() {
     print -r -- "cc: $(/usr/bin/cc --version | head -1)"
     print -r -- "floor $MACOSX_DEPLOYMENT_TARGET"
     print -r -- "llvm-mingw $LLVM_MINGW_VERSION"
-    for cc in $compilers; do print -r -- "$cc -> ${commands[$cc]:A}: $($cc --version | head -1)"; done
+    for cc in $compilers; do print -r -- "$cc -> ${${commands[$cc]:A}#${PWD:A}/}: $($cc --version | head -1)"; done
   } >"$text"
   cat "$text"
   id=$(shasum -a 256 <"$text" | cut -c1-16)
