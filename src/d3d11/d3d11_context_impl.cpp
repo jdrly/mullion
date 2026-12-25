@@ -4441,12 +4441,16 @@ public:
   }
 
   // the prelude, for a copy on the GPU into what no draw of the pass has used from what none has written: the draws
-  // before it read the source as it was before the pass too
+  // before it read the source as it was before the pass too. nothing may write the source in the prelude after that:
+  // Metal 3 orders no commands within a blit encoder
   Prelude *
   HoistedCopy(D3D11ResourceCommon *destination, D3D11ResourceCommon *source) {
     if (!source || source == destination || IsInPass(source->written_in_pass_))
       return nullptr;
-    return HoistedUpdate(destination);
+    auto prelude = HoistedUpdate(destination);
+    if (prelude)
+      UsedInPass(source);
+    return prelude;
   }
 
   // MULLION_D3D11_RENAME_COPIES (on unless 0, read once): a copy on the GPU over the whole of a buffer the open render
@@ -4479,6 +4483,7 @@ public:
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (FAILED(MapResource(destination, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
       return {};
+    UsedInPass(source); // as in HoistedCopy
     auto [allocation, suballocation] = GetDynamicBufferAllocation(dynamic);
     return RenamedCopy{pass_prelude_.get(), allocation, suballocation};
   }

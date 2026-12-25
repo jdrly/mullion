@@ -282,8 +282,8 @@ ResourceInitializer::initWithData(
   std::lock_guard<mullion::mutex> lock(mutex_);
   WITH_ROOM {
     RETAIN(allocation);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
     ALLOC_GPU(temp, total_bytes_needed);
+    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
 
     std::vector<uint8_t> rgba;
     if (format_flags & MTL_DXGI_FORMAT_EMULATED_RGB32)
@@ -344,10 +344,10 @@ ResourceInitializer::initDepthStencilWithData(
   std::lock_guard<mullion::mutex> lock(mutex_);
   WITH_ROOM {
     RETAIN(allocation);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, depth_copy);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, stencil_copy);
     ALLOC_GPU(depth_buf, depth_bytes_per_image);
     ALLOC_GPU(stencil_buf, stencil_bytes_per_image);
+    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, depth_copy);
+    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, stencil_copy);
 
     // the planes are split here, in loops the compiler vectorizes (NEON on ARM64EC), and each is written to its
     // buffer at once: on i386 a write is a call into the Metal side, which two for each texel made seconds of a 1080p
@@ -496,17 +496,17 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
       return {};
     }
 
-    wmtcmd_blit_fillbuffer *fill = nullptr;
-    if (!allocateBlit(&fill)) {
-      return {};
-    }
-
     WMTBufferInfo buffer_info;
     buffer_info.gpu_address = 0;
     buffer_info.length = size;
     buffer_info.memory.set(nullptr);
     buffer_info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
     zero_buffer_ = device_.newBuffer(buffer_info);
+
+    wmtcmd_blit_fillbuffer *fill = nullptr;
+    if (!zero_buffer_ || !allocateBlit(&fill)) {
+      return {};
+    }
     zero_buffer_size_ = size;
 
     fill->type = WMTBlitCommandFillBuffer;

@@ -114,6 +114,8 @@ private:
       blit_cmd_tail->next.set(ptr);
       blit_cmd_tail = ptr;
       ptr->next.set(nullptr);
+      // a flush before the caller has written it (ALLOC_BLIT of a second command) encodes nothing for it
+      ptr->type = WMTBlitCommandNop;
       *p = (T *)ptr;
       return true;
     }
