@@ -77,10 +77,7 @@ CounterPool::CounterPool(WMT::Device device, std::shared_ptr<DeviceResidency> re
 
 CounterPool::CounterSetPtr
 CounterPool::allocateCounterSet() {
-  Flags<BufferAllocationFlag> flags;
-  flags.set(BufferAllocationFlag::GpuManaged);
-  flags.set(BufferAllocationFlag::NoTracking);
-  return CounterSetPtr(new CounterSet(device_, buffer_->allocate(flags)));
+  return CounterSetPtr(new CounterSet(device_, buffer_->allocate(BufferAllocationFlag::NoTracking)));
 }
 
 Rc<CounterAllocation>

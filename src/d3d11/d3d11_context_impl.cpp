@@ -5878,8 +5878,9 @@ public:
     size_t ready = 0;
     Rc<TextureAllocation> original; // encoding thread only
 
+    // `shared`: the blit has hoisted commands before these, which may read the texture
     void
-    prepare(ArgumentEncodingContext &enc) {
+    prepare(ArgumentEncodingContext &enc, bool shared) {
       if (ready < uploads.size()) {
         auto source = enc.access(texture, 0, 0, ResourceAccess::Read);
         for (auto i = ready; i < uploads.size(); i++) {
@@ -5891,6 +5892,9 @@ public:
           copy.dst = target;
           texture->rename(std::move(saved));
         }
+      }
+      // Metal 3 orders no commands within a blit encoder
+      if (ready < uploads.size() || shared) {
         enc.endPass();
         enc.startBlitPass();
       }
@@ -6003,7 +6007,9 @@ public:
         batch->uploads.push_back(upload);
         if (batch->uploads.size() == 1) {
           WrittenInPass(resource);
-          pass_prelude_->emplace_back([batch](ArgumentEncodingContext &enc) { batch->prepare(enc); });
+          pass_prelude_->emplace_back([batch, shared = !pass_prelude_->empty()](ArgumentEncodingContext &enc) {
+            batch->prepare(enc, shared);
+          });
           uploads_ = batch;
         }
       }

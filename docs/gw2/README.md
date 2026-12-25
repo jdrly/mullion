@@ -19,6 +19,10 @@ My decisions are in [`adr/`](adr/README.md).
 - A Direct3D 11 render pass attaches only the depth and stencil planes its draws use, below.
 - `d3d11.metalSpatialUpscale` upscales the game's 3D scene and leaves its UI alone, below. Upstream's upscales the
   whole frame.
+- A frame cap (`d3d11.preferredMaxFrameRate`) of 60 or more never gives less than 60 fps on a screen that can show 60.
+  On a fixed 144 Hz screen a cap of 60 shows some frames for 2 refreshes and others for 3, 60 fps on average
+  (`LimitRefreshes` in `src/mullion/mullion_pacing.hpp`). Upstream gives an even 48 there.
+- `MULLION_DIAG=profile` also records what was going on in each presented interval over 33.3 ms, below.
 - A swap chain whose window is a click-through overlay (`WS_EX_LAYERED` and `WS_EX_TRANSPARENT`, as Blish HUD's) keeps
   its Metal layer see-through. Upstream makes every layer opaque.
 - Only `MULLION_*` variables and `mullion.conf` configure it. Upstream also reads the `DXMT_*` names and `dxmt.conf`.
@@ -104,6 +108,18 @@ Pipelines are made for the planes of the pass they draw in, so a state drawn wit
 that needs a plane its pass left out ends that pass and starts another. That is one pass more than upstream has, and
 only where a pass begins with draws that use less than later ones. In a command list, and after one ran, the first
 pass of each depth-stencil view attaches all its planes: a clear it can't see may be waiting.
+
+## Hitches in a profile
+
+With `MULLION_DIAG=profile` and `MULLION_DIAG_PATH` set, a presented interval over 33.3 ms is a hitch, and the profile
+records what may have caused it: the chunks and the waits that overlap it, and its calls that converted shaders, made
+Metal libraries and pipelines, or used the shader cache, with their count and time. `tools/mullion-diag report
+<directory>` lists the longest ones.
+
+- A hitch keeps the 16 chunks and 8 waits that lasted longest, and says how many it left out.
+- Events go through a buffer of 4096 to a thread of their own, which writes the hitches about once a second. When the
+  buffer is full, events are dropped and counted.
+- A hitch in about the last two seconds before the game exits isn't written.
 
 ## MetalFX for the 3D scene
 
