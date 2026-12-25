@@ -23,9 +23,10 @@ on one Mac. They ship as a pair, so one job builds, checks and stages them toget
 documents only stops after the lint. The skip is a condition on the job, not a path filter on the workflow, so a
 required check still reports.
 
-**Pull requests build on `macos-26`** (added 2026-12-25, #634). My fork's `xcode-27` jobs often get no runner, so only
-a push, whose build is published, uses `xcode-27` and its pinned Xcode. A pull request uses the newest Xcode of
-`macos-26`, as `swtor-arm64` does.
+**The build runs on NoMac** (added 2026-12-25, #668, in place of #634). Pull requests and pushes build on `nomac`, a
+clean Mac for each job, with the pinned Xcode 27.2, because my fork's jobs waited too long for GitHub's `xcode-27` and
+`macos-26`. The build runs none of the engine's macOS 27 binaries, so NoMac's macOS 26 is enough. Paths given to
+`actions/cache` are relative to the checkout, since its key covers the path and the runner's own directories differ.
 
 **The host tests run on Linux** (added 2026-12-25, #646). The Mac's job builds no tests, so a job on Linux builds and
 runs the tests of `tests/host` that need no Mac, with g++, ASan, UBSan and TSan. A push whose host tests fail isn't
@@ -61,8 +62,7 @@ bridge deletes every other store.
 - The i386 tree needs `native_llvm_path`, although it links no LLVM.
 - The first push after a toolchain change builds LLVM again, because GitHub keeps a pull request's caches from the
   branch.
-- A break that only Xcode 27 shows appears on the push, and code that needs the macOS 27 SDK fails in the pull request.
-  A pull request's build also has its own codegen id, since the Metal compiler differs.
+- A pull request and a push of the same sources have the same codegen id, since the same Xcode builds both.
 - The runner has no game and no engine to run. CI says the files are whole and linked against the engine's, not that
   the game starts with them.
 
