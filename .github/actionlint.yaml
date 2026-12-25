@@ -1,5 +1,4 @@
-# xcode-27 is GitHub's Xcode 27 image (GitHub-hosted, not a self-hosted runner), which actionlint
-# doesn't know yet
+# nomac is NoMac's Mac (gw2.yml), which actionlint doesn't know
 self-hosted-runner:
   labels:
-    - xcode-27
+    - nomac

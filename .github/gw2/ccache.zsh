@@ -44,7 +44,7 @@ setup() {
   mkdir -p "$links"
   for cc in $compilers; do ln -s "$ccache" "$links/$cc"; done
   {
-    print -r -- "CCACHE_DIR=$RUNNER_TEMP/ccache"
+    print -r -- "CCACHE_DIR=$PWD/toolchains/ccache-store"
     print -r -- "CCACHE_MAXSIZE=400M"
     print -r -- "CCACHE_SLOPPINESS=time_macros"
     print -r -- "CCACHE_COMPILERCHECK=string:$id"
