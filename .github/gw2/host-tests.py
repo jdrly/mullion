@@ -72,17 +72,17 @@ def strings(text):
 def arguments(text, known):
     """a call's arguments, from after its parenthesis: the positional ones, and the keyword ones by name"""
     positional, keywords, name, begin, depth = [], {}, None, 0, 0
-    for token in re.finditer(r"'[^']*'|[(\[]|[)\]]|,|\b(\w+)\s*:", text):
-        if token[0] in "([":
+    for token in re.finditer(r"'[^']*'|[(\[{]|[)\]}]|,|\b(\w+)\s*:", text):
+        if token[0] in "([{":
             depth += 1
-        elif depth and token[0] in ")]":
+        elif depth and token[0] in ")]}":
             depth -= 1
         elif depth or token[0][0] == "'":
             continue
         elif token[1]:
+            if name or token[1] not in known or token[1] in keywords:
+                sys.exit(f"meson.build: can't read the keyword {token[1]} of {text[:60]!r}")
             name, begin = token[1], token.end()
-            if name not in known or name in keywords:
-                sys.exit(f"meson.build: can't read the keyword {name} of {text[:60]!r}")
         else:
             value = text[begin:token.start()].strip()
             if name:

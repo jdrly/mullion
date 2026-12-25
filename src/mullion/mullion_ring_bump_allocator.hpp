@@ -116,7 +116,7 @@ struct StagingSlice {
   updateContents(uint64_t at, const void *data, uint64_t length) {
     if (likely(mapped != nullptr))
       memcpy(static_cast<char *>(mapped) + at, data, length);
-    else
+    else if (buffer)
       buffer.updateContents(offset + at, data, length);
   }
 };
@@ -212,7 +212,7 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate(
   std::lock_guard<mutex> lock(mutex_);
   while (!fifo.empty()) {
     auto &latest = fifo.back();
-    if ((align(latest.allocated_size, alignment) + size) > latest.total_size) {
+    if (!latest.total_size || (align(latest.allocated_size, alignment) + size) > latest.total_size) {
       break;
     }
     latest.last_used_seq_id = seq_id;
