@@ -55,6 +55,49 @@ namespace mullion {
 
 template<typename Object> Rc<Object> forward_rc(Rc<Object>& obj);
 
+// what a render pass has bound for its draws besides the shaders' own resources, so that a draw binds only what it
+// reads and the pass doesn't have. tests/host/pass_bindings.cpp compiles this class out of this file
+class PassBindings {
+public:
+  // the inputs. SM50_BINDING_INDEX_RASTER_SCALE: an ordinary pipeline's vertex stage reads it, any other's mesh stage
+  static constexpr uint32_t VertexRasterScale = 1 << 0;
+  static constexpr uint32_t MeshRasterScale = 1 << 1;
+  // SM50_BINDING_INDEX_DEPTH_RANGES
+  static constexpr uint32_t DepthRanges = 1 << 2;
+
+  // `inputs` have other values now. every input is out of date as a pass starts
+  void
+  Outdate(uint32_t inputs) {
+    outdated_ |= inputs;
+  }
+
+  // the inputs to bind for a draw that reads `inputs`. the others that are out of date stay so for the first draw that
+  // reads them, whatever changes until then
+  uint32_t
+  Take(uint32_t inputs) {
+    uint32_t taken = outdated_ & inputs;
+    outdated_ &= ~inputs;
+    return taken;
+  }
+
+  // whether a draw whose input layout reads `slots` needs a table of `buffers`. a table has the buffers of its layout's
+  // slots alone, in order, so it serves every vertex shader and every layout of the same slots. all of `buffers` are
+  // dirty as a pass starts and as the kind of pipeline changes, which moves the table to another stage
+  template <typename Buffers>
+  bool
+  TakeVertexTable(Buffers &buffers, uint32_t slots) {
+    if (slots == vertex_slots_ && !buffers.any_dirty_masked(uint64_t(slots)))
+      return false;
+    vertex_slots_ = slots;
+    buffers.clear_dirty_mask(slots);
+    return true;
+  }
+
+private:
+  uint32_t outdated_ = 0;
+  uint32_t vertex_slots_ = 0;
+};
+
 inline bool
 to_metal_primitive_type(D3D11_PRIMITIVE_TOPOLOGY topo, WMTPrimitiveType& primitive, uint32_t& control_point_num) {
   control_point_num = 0;
@@ -4691,7 +4734,7 @@ public:
       return;
 
     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
-    if (!VertexBuffers.any_dirty_masked((uint64_t)slot_mask))
+    if (!pass_bindings_.TakeVertexTable(VertexBuffers, slot_mask))
       return;
     if (pass_prelude_)
       for (const auto &[slot, entry] : VertexBuffers)
@@ -4709,8 +4752,6 @@ public:
     if (cmdbuf_state == CommandBufferState::RenderPipelineReady) {
       EmitST([=](ArgumentEncodingContext &enc) { enc.encodeVertexBuffers<PipelineKind::Ordinary>(slot_mask, offset); });
     }
-
-    VertexBuffers.clear_dirty_mask(slot_mask);
   }
 
   /**
@@ -4755,9 +4796,6 @@ public:
         ShaderStage.ConstantBuffers.set_dirty();
         ShaderStage.SRVs.set_dirty();
         ShaderStage.Samplers.set_dirty();
-        if constexpr (stage == PipelineStage::Vertex) {
-          state_.InputAssembler.VertexBuffers.set_dirty();
-        }
         if constexpr (stage == PipelineStage::Compute) {
           state_.ComputeStageUAV.UAVs.set_dirty();
         } else {
@@ -6001,6 +6039,9 @@ public:
   uint64_t visibility_result_segments_ = 0;
   // what the pass has of WMT::kPassRectangles
   uint32_t pass_scissors_ = 0, pass_viewports_ = 0;
+  PassBindings pass_bindings_;
+  // what positions are scaled by for the viewports Metal has (EnlargeViewports)
+  float raster_scale_ = 1;
   // the planes of the bound depth-stencil view that the open pass attaches, and those it doesn't: a draw that uses one
   // starts another pass
   uint32_t attached_planes_ = 0, omitted_planes_ = 0;
@@ -6340,7 +6381,6 @@ public:
             render_target_height, render_target_width, sample_count,
             render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size),
             prelude = std::move(prelude)](ArgumentEncodingContext &ctx) {
-        auto pool = WMT::MakeAutoreleasePool();
         if (prelude && !prelude->empty()) {
           ctx.startBlitPass();
           for (auto &hoisted : *prelude)
@@ -7096,7 +7136,20 @@ public:
     // has there. with no viewport set at all, Metal has its one, and takes one scissor
     const UINT viewport_count =
         state_.Rasterizer.NumViewports ? D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE : 1;
-    float scale = 1;
+    if (dirty_state.any(DirtyState::Viewport)) {
+      raster_scale_ = 1;
+      pass_bindings_.Outdate(
+          PassBindings::VertexRasterScale | PassBindings::MeshRasterScale | PassBindings::DepthRanges
+      );
+    }
+    if (shader_blend_ && dirty_state.any(DirtyState::BlendFactorAndStencilRef))
+      pass_bindings_.Outdate(PassBindings::DepthRanges);
+    auto PS = GetManagedShader<PipelineStage::Pixel>();
+    bool reads_ranges = shader_blend_ || (PS && PS->reflection().PixelShader.DepthOutput);
+    const uint32_t outdated = pass_bindings_.Take(
+        (status == DrawCallStatus::Ordinary ? PassBindings::VertexRasterScale : PassBindings::MeshRasterScale) |
+        (reads_ranges ? PassBindings::DepthRanges : 0)
+    );
     if (dirty_state.any(DirtyState::Viewport) && state_.Rasterizer.NumViewports) {
       double offset = diamond_lines_ || biased_triangles_ ? 0 : depth_bias_.offset;
       auto viewports = AllocateCommandData<WMTViewport>(viewport_count);
@@ -7106,7 +7159,7 @@ public:
                         d3dViewport.Height,   double(d3dViewport.MinDepth) + offset,
                         double(d3dViewport.MaxDepth) + offset};
       }
-      scale = EnlargeViewports(viewports.span(), D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+      raster_scale_ = EnlargeViewports(viewports.span(), D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
       pass_viewports_ += viewport_count;
       EmitST([viewports = std::move(viewports)](ArgumentEncodingContext& enc) {
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setviewports>();
@@ -7119,7 +7172,7 @@ public:
     static_assert(SM50_VIEWPORTS == D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
     // with no viewport set, Metal's own has the range 0 to 1. a pixel shader that blends itself reads the blend factor
     // after all the viewports' ranges (SM50_SHADER_BLEND)
-    if (dirty_state.any(DirtyState::Viewport) || (shader_blend_ && dirty_state.any(DirtyState::BlendFactorAndStencilRef))) {
+    if (outdated & PassBindings::DepthRanges) {
       auto &factor = state_.OutputMerger.BlendFactor;
       auto ranges = AllocateCommandData<float>(shader_blend_ ? 2 * SM50_VIEWPORTS + std::size(factor) : 2 * viewport_count);
       for (unsigned i = 0; i < viewport_count; i++) {
@@ -7137,23 +7190,23 @@ public:
         cmd.index = SM50_BINDING_INDEX_DEPTH_RANGES;
       });
     }
-    if (dirty_state.any(DirtyState::Viewport)) {
+    if (outdated & (PassBindings::VertexRasterScale | PassBindings::MeshRasterScale)) {
       auto raster_scale = AllocateCommandData<float>(1 + 2 * SM50_VIEWPORTS);
-      raster_scale[0] = scale;
+      raster_scale[0] = raster_scale_;
       for (unsigned i = 0; i < SM50_VIEWPORTS; i++) {
         auto &d3dViewport = state_.Rasterizer.viewports[i < state_.Rasterizer.NumViewports ? i : 0];
         // with no viewport set, Metal's covers the pass
         raster_scale[1 + 2 * i] = state_.Rasterizer.NumViewports ? d3dViewport.Width : render_pass_width_;
         raster_scale[2 + 2 * i] = state_.Rasterizer.NumViewports ? d3dViewport.Height : render_pass_height_;
       }
-      EmitST([raster_scale = std::move(raster_scale)](ArgumentEncodingContext &enc) {
-        for (auto stage : {WMTRenderCommandSetVertexBytes, WMTRenderCommandSetMeshBytes}) {
-          auto &bytes = enc.encodeRenderCommand<wmtcmd_render_setbytes>();
-          bytes.type = stage;
-          bytes.bytes.set(raster_scale.data());
-          bytes.length = raster_scale.span().size_bytes();
-          bytes.index = SM50_BINDING_INDEX_RASTER_SCALE;
-        }
+      auto stage = outdated & PassBindings::VertexRasterScale ? WMTRenderCommandSetVertexBytes
+                                                              : WMTRenderCommandSetMeshBytes;
+      EmitST([raster_scale = std::move(raster_scale), stage](ArgumentEncodingContext &enc) {
+        auto &bytes = enc.encodeRenderCommand<wmtcmd_render_setbytes>();
+        bytes.type = stage;
+        bytes.bytes.set(raster_scale.data());
+        bytes.length = raster_scale.span().size_bytes();
+        bytes.index = SM50_BINDING_INDEX_RASTER_SCALE;
       });
     }
     // a target-independent rasterizer's mesh stage grows primitives by pixels of the viewport each chooses, clipping

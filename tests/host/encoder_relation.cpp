@@ -243,8 +243,11 @@ void
 MTLCommandEncoder_endEncoding(obj_handle_t encoder) {
   encoders.at(encoder - 1).ended = true;
 }
+// only a diagnostic or a capture names the encoders, and none is on here
 void
-MTLCommandEncoder_setLabel(obj_handle_t, obj_handle_t) {}
+MTLCommandEncoder_setLabel(obj_handle_t, obj_handle_t) {
+  EXPECT(!"an encoder has a label");
+}
 
 // what flushCommands names and no encoder here calls
 obj_handle_t
