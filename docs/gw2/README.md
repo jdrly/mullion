@@ -17,8 +17,7 @@ My decisions are in [`adr/`](adr/README.md).
 - A Direct3D 11 timestamp query reads its command buffers' GPU time, below.
 - A Direct3D 11 device keeps its memory resident in one `MTLResidencySet`, below.
 - A Direct3D 11 render pass attaches only the depth and stencil planes its draws use, below.
-- A swap chain whose window is a click-through overlay (`WS_EX_LAYERED` and `WS_EX_TRANSPARENT`, as Blish HUD's) keeps
-  its Metal layer see-through. Upstream makes every layer opaque.
+- A swap chain's Metal layer keeps its own `opaque` value. Upstream makes every layer opaque.
 - Only `MULLION_*` variables and `mullion.conf` configure it. Upstream also reads the `DXMT_*` names and `dxmt.conf`.
 
 There are no switches of my own ([ADR 0002](adr/0002-no-gw2-switches.md)).
