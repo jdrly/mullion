@@ -228,7 +228,7 @@ struct HitchEvent {
 
   void
   Name(std::string_view name) {
-    name.copy(queue, sizeof(queue) - 1);
+    queue[name.copy(queue, sizeof(queue) - 1)] = '\0';
   }
 };
 

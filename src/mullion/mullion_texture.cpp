@@ -103,8 +103,6 @@ TextureAllocation::TextureAllocation(
 
 void
 TextureAllocation::free(){
-  // what other threads wrote before they dropped their references, as decRef only releases
-  std::atomic_thread_fence(std::memory_order_acquire);
   if (recycler && recycler->recycle(this))
     return;
   if (residency_)

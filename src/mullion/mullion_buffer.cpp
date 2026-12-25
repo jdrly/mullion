@@ -260,9 +260,6 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, uint32_t names, std::shared_
   if (flags.test(BufferAllocationFlag::CpuInvisible)) {
     options |= WMTResourceStorageModePrivate;
   }
-  if (flags.test(BufferAllocationFlag::GpuManaged)) {
-    options |= WMTResourceStorageModeManaged;
-  }
   WMTBufferInfo info;
   info.memory.set(memory.get());
   info.length = length_;
@@ -279,9 +276,6 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t hea
   }
   if (flags.test(BufferAllocationFlag::CpuInvisible)) {
     options |= WMTResourceStorageModePrivate;
-  }
-  if (flags.test(BufferAllocationFlag::GpuManaged)) {
-    options |= WMTResourceStorageModeManaged;
   }
   WMTBufferInfo info;
   info.memory.set(0);

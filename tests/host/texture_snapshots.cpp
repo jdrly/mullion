@@ -462,6 +462,25 @@ public:
       EmitOP(std::move(upload));
   }
 
+  // CopyTexture's choice for whole textures
+  void
+  Copy(ID3D11Resource &destination, ID3D11Resource &source) {
+    auto hoisted = HoistedCopy(&destination, &source);
+    if (!hoisted)
+      SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+    auto copy = [dst = destination.texture, src = source.texture](ArgumentEncodingContext &enc) {
+      auto from = enc.access(src, 0, 0, ResourceAccess::Read), to = enc.access(dst, 0, 0, ResourceAccess::Write);
+      auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_texture>();
+      cmd.type = WMTBlitCommandCopyTexture;
+      cmd.src = from;
+      cmd.dst = to;
+    };
+    if (hoisted)
+      AddPrelude(hoisted, std::move(copy));
+    else
+      EmitOP(std::move(copy));
+  }
+
   // BindUpscaledScene's read of the scene, between passes
   void
   Upscale(const Rc<Texture> &scene, const Contents &contents) {
@@ -655,6 +674,33 @@ Passes() {
   EXPECT(f.context.counts.renders == 2 * (1 + 4) && f.context.counts.full_copies == 2 * 3);
 }
 
+// a copy hoisted before a pass reads the texture whose uploads, with snapshots carried from the pass before, follow it
+static void
+CarriedCopy() {
+  Frame f;
+  f.context.apart = true;
+  f.context.render_pass_width_ = 1024;
+  f.context.render_pass_height_ = 768;
+  f.SetShader(0b1);
+  for (unsigned draw = 0; draw < 5; draw++) {
+    if (draw)
+      f.Update(0, draw, 0);
+    f.Draw();
+  }
+  EXPECT(f.context.uploads_ && f.context.uploads_->ready == 3 && f.context.pass_prelude_->empty());
+  f.context.Copy(*f.textures[1].resource, *f.textures[0].resource);
+  f.textures[1].contents = f.textures[0].contents;
+  EXPECT(f.context.pass_prelude_->size() == 1);
+  f.Update(0, 5, 0);
+  EXPECT(f.context.pass_prelude_->size() == 2);
+  f.Draw();
+  f.context.InvalidateCurrentPass(true);
+  f.SetShader(0b11);
+  f.Draw();
+  f.context.Finish();
+  EXPECT(f.context.counts.renders == 3 && f.context.counts.full_copies == 3 + 1);
+}
+
 static unsigned
 RendersOf(std::function<void(Frame &)> prepare, std::function<void(Frame &)> between) {
   Frame f;
@@ -830,6 +876,7 @@ int
 main() {
   StageOrder();
   Passes();
+  CarriedCopy();
   Eligibility();
   Pool();
   for (unsigned seed = 0; seed < 40; seed++)

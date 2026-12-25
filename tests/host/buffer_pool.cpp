@@ -2,8 +2,8 @@
 // options and capacity, without a call that makes a buffer or changes the set; the allocation has the length, names
 // and views it would have in a buffer of its own; memory of others is never kept; and what leaves the pool is in the
 // set until a commit takes it out (mullion_buffer_pool.hpp, mullion_residency.hpp). what the CPU writes to a buffer it
-// reaches, an allocation's or a staging block's (mullion_ring_bump_allocator.hpp), is copied there without a call to the
-// bridge. the bridge is a fake here
+// reaches, an allocation's, a counter's (mullion_counter.hpp) or a staging block's (mullion_ring_bump_allocator.hpp),
+// is copied there without a call to the bridge. the bridge is a fake here
 #include <windows.h>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +31,7 @@ GetCurrentThreadId() {
 }
 
 #include "../../src/mullion/mullion_buffer.cpp"
+#include "../../src/mullion/mullion_counter.cpp"
 #include "mullion_ring_bump_allocator.hpp"
 
 using namespace mullion;
@@ -254,7 +255,6 @@ SteadyState() {
       {526176, {Flag::CpuWriteCombined, Flag::SuballocateFromOnePage}},
       {256, {}},
       {64, {Flag::CpuWriteCombined, Flag::SuballocateFromOnePage}},
-      {8192, Flag::GpuManaged},
       {8192, Flag::GpuPrivate},
       {4096, Flag::CpuPlaced},
   };
@@ -283,12 +283,11 @@ Buckets() {
       handle(1024, {}),
       handle(1025, {}),
       handle(1024, Flag::CpuWriteCombined),
-      handle(1024, Flag::GpuManaged),
       handle(1024, Flag::GpuPrivate),
       handle(1024, Flag::CpuPlaced),
       handle(1024, {Flag::CpuPlaced, Flag::CpuWriteCombined}),
   };
-  EXPECT(apart.size() == 7);
+  EXPECT(apart.size() == 6);
   auto shared = handle(1024, {});
   EXPECT(apart.count(shared) && shared == handle(513, {}) && shared != handle(512, {}));
   // the one parked last, whose memory the caches may still have
@@ -384,7 +383,7 @@ Cap() {
   EXPECT(members.count(handles[0]) && objects.count(handles[0]));
   residency->Commit();
   EXPECT(commits == before + 1 && !objects.count(handles[0]) && members.size() == fit);
-  allocations.push_back(Allocate(residency, BufferPool::kMaxCapacity, Flag::GpuManaged));
+  allocations.push_back(Allocate(residency, BufferPool::kMaxCapacity, Flag::CpuWriteCombined));
   allocations.back() = nullptr;
   residency->Commit();
   EXPECT(!objects.count(handles[1]) && objects.count(handles[2]) && members.size() == fit);
@@ -449,10 +448,6 @@ Updates() {
   placed->updateContents(0, "placed", 6);
   EXPECT(Holds(placed->buffer(), 0, "placed"));
   EXPECT(!updates);
-  // Metal has to be told of a write to managed memory
-  auto managed = Allocate(residency, 1024, Flag::GpuManaged);
-  managed->updateContents(3, "managed", 7);
-  EXPECT(updates == 1 && Holds(managed->buffer(), 3, "managed"));
 
   for (bool own_memory : {false, true}) {
     updates = 0;
@@ -481,6 +476,37 @@ Updates() {
     b.updateContents(9, "bridge", 6);
     EXPECT(updates == 1 && Holds(b.buffer, 16 + 9, "bridge"));
   }
+}
+
+// a counter starts at its value in shared memory, in a set of them that is full or in the next, and one that takes a
+// freed one's place does too
+static void
+Counters() {
+  auto residency = Residency();
+  auto before = made;
+  updates = 0;
+  {
+    CounterPool pool(Device(), residency);
+    std::vector<Rc<Counter>> counters;
+    std::set<std::pair<obj_handle_t, uint32_t>> places;
+    auto starts = [&](const Rc<Counter> &counter, uint32_t value) {
+      pool.updateCounter(counter, value);
+      auto allocation = pool.getCurrentAllocation(counter);
+      auto buffer = allocation->buffer();
+      EXPECT(!(buffer->info().options & (WMTResourceStorageModeManaged | WMTResourceStorageModePrivate)));
+      EXPECT(Holds(buffer->buffer(), allocation->offset(), {reinterpret_cast<char *>(&value), sizeof(value)}));
+      return std::pair(buffer->buffer().handle, allocation->offset());
+    };
+    for (uint32_t i = 0; i < kCounterSetSize + 1; i++)
+      places.insert(starts(counters.emplace_back(new Counter), 1000 + i));
+    EXPECT(places.size() == counters.size() && made == before + 2);
+    counters.clear();
+    for (uint32_t i = 0; i < 2 * kCounterSetSize; i++)
+      places.insert(starts(counters.emplace_back(new Counter), 2000 + i));
+    EXPECT(places.size() == counters.size() && made == before + 2 && !updates);
+  }
+  residency.reset();
+  ExpectNothingLeft();
 }
 
 // a staging ring keeps the block it allocates from while allocations come, releases one that no allocation used for
@@ -629,6 +655,7 @@ main() {
   Teardown();
   Updates();
   ExpectNothingLeft();
+  Counters();
   Ring();
   ExpectNothingLeft();
   Threads();

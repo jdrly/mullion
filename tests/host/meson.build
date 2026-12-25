@@ -72,6 +72,7 @@ test('host_texture_snapshots', executable('host_texture_snapshots',
 # a compute shader that was not converted gives no pipeline (d3d11_pipeline.cpp), with the bridge faked
 test('host_compute_pipeline', executable('host_compute_pipeline', ['compute_pipeline.cpp', d3d11_parts],
      include_directories : [mullion_native_include_path, include_directories('../../src/winemetal', '../../src/util')],
+     cpp_args : ['-Wno-missing-field-initializers'],
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # a texture's first contents reach Metal also where an upload runs out of room (mullion_resource_initializer.hpp), with
 # the bridge faked as far as these call it: what else the sources need goes with their unused functions
