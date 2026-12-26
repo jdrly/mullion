@@ -1,27 +1,31 @@
 # SWTOR on arm64: the CI of my swtor-arm64 branch, for the arm64 engine (Mach9 $MACH9_VERSION).
-# docs/swtor-arm64/README.md says what the archive holds. This is gw2.yml with Direct3D 12 on, and uses its scripts and
-# its pins; docs/gw2/adr/0001 says why it is shaped this way. gw2.yml runs for gw2-on-mac alone.
+# docs/swtor-arm64/README.md says what the archive holds. It started as gw2-on-mac's gw2.yml with Direct3D 12 on, and
+# uses the scripts in .github/gw2; docs/gw2/adr/0001 says why it is shaped this way.
+#
+# A pull request and a push run lint and host-tests, which are free. The Mac is paid by the minute, so build and publish
+# run only when I start the workflow by hand:
+#   gh workflow run swtor-arm64.yml --repo jdrly/mullion --ref <branch> [-f publish=true]
 #
 # lint, on Linux: actionlint with shellcheck, the scripts' syntax and self-tests, and no bare [[ ]] or (( )) in the
 #   macOS job, whose bash is 3.2. It also says whether anything but documents changed: a change to *.md and docs/
-#   alone builds nothing.
+#   alone tests nothing.
 # host-tests, on Linux: the tests of tests/host that need no Mac, under ASan and UBSan, and the threaded ones once more
 #   under TSan (.github/gw2/host-tests.py). SWTOR's built-in profile is among them (app_profiles.cpp).
-# build, on one Mac: the ARM64X tree (build-arm64ec.txt, with the arm64 winemetal.so) with Direct3D 12, and the i386
-#   tree of the same commit without it, linked against the engine's own Wine files, NVAPI and NGX off.
+# build, on one Mac, by hand only and after the two above: the ARM64X tree (build-arm64ec.txt, with the arm64
+#   winemetal.so) with Direct3D 12, and the i386 tree of the same commit without it, linked against the engine's own
+#   Wine files, NVAPI and NGX off.
 #   Fails on a MULLION_* switch upstream doesn't have (docs/gw2/adr/0002).
 #   Artifact mullion-swtor-arm64-<commit>, kept 7 days.
-# publish, for a push to swtor-arm64 only: mullion-swtor-arm64-<commit>.tar.xz and its .sha256 on the
+# publish, by hand with publish=true on swtor-arm64 only: mullion-swtor-arm64-<commit>.tar.xz and its .sha256 on the
 #   pre-release swtor-arm64-builds, the one release this workflow makes, never marked latest, which keeps the 30
-#   newest builds. The only job with contents: write.
+#   newest builds and those .github/swtor-arm64/protected-pins.txt names. The only job with contents: write.
 #
 # The build runs on nomac, a clean Mac of NoMac's for each job, with Xcode $XCODE_VERSION, because my fork's jobs waited
 # too long for GitHub's. I don't use nomac-cache, whose disk only a run of the default branch updates: it would stay
 # empty here. actions/cache keeps the toolchains and the compiler cache. VERSION names the Xcode that built it.
 #
-# A pull request compiles through the newest ccache saved for its toolchain, and saves one when there is none, which
-# only that pull request can read. A push compiles through an empty one and saves it, so what is published was
-# compiled in its own run.
+# A build that isn't published compiles through the newest ccache saved for its toolchain, and saves one when there is
+# none. One to publish compiles through an empty one and saves it, so what is published was compiled in its own run.
 name: SWTOR ARM64
 
 on:
@@ -29,13 +33,19 @@ on:
     branches: [swtor-arm64]
   push:
     branches: [swtor-arm64]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the build on the pre-release swtor-arm64-builds (swtor-arm64 only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-# A pull request's newer run ends its older one. Each push has a group of its own: in a shared group
+# A pull request's newer run ends its older one. Every other run has a group of its own: in a shared group
 # GitHub keeps one run waiting and cancels it when the next arrives, whatever cancel-in-progress says,
-# and that push would never be published.
+# and that build would never be published.
 concurrency:
   group: swtor-arm64-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -52,7 +62,7 @@ env:
   LLVM_SHA256: 8b5fcb24b4128cf04df1b0b9410ce8b1a729cb3c544e6da885d234280dedeac6
   # raise it when toolchain.zsh builds LLVM differently, so the cache doesn't keep the old build
   LLVM_BUILD: 1
-  # the engine and its llvm-mingw, the same pins as gw2.yml
+  # the engine and its llvm-mingw, the same pins as gw2-on-mac's
   MACH9_VERSION: v0.8.1
   MACH9_SHA256: 7f54d2cf4fe665c07b5ed93a7cbeb1057517bff7c07b75627af0eda7bb4140a9
   LLVM_MINGW_VERSION: "20261117"
@@ -75,12 +85,18 @@ jobs:
     outputs:
       code: ${{ steps.changes.outputs.code }}
     steps:
+      # before the Mac is paid for: publish would only be skipped
+      - name: Only swtor-arm64 is published
+        if: inputs.publish && github.ref != 'refs/heads/swtor-arm64'
+        run: |
+          echo "::error::publish=true needs --ref swtor-arm64"
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.COMMIT }}
           fetch-depth: 0
           persist-credentials: false
-      # any doubt about what changed (a new branch, a forced push, an empty commit) builds
+      # any doubt about what changed (a new branch, a forced push, an empty commit, a run by hand) tests
       - name: What changed
         id: changes
         env:
@@ -93,7 +109,7 @@ jobs:
             grep -qvE '\.md$|^docs/' "$RUNNER_TEMP/changed" || code=false
           fi
           echo "code=$code" >>"$GITHUB_OUTPUT"
-          [[ $code == true ]] || echo "Only documents changed: nothing to build." | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ $code == true ]] || echo "Only documents changed: nothing to test." | tee -a "$GITHUB_STEP_SUMMARY"
       - name: actionlint and shellcheck
         env:
           ACTIONLINT_VERSION: 1.7.12
@@ -122,6 +138,15 @@ jobs:
           command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
           git ls-files -z '*.zsh' | xargs -0 -n1 zsh -n
           git ls-files -z '*.py' | xargs -0 python3 -I -m py_compile
+      # a line publish doesn't know would protect nothing
+      - name: Protected pins
+        run: |
+          pins=.github/swtor-arm64/protected-pins.txt
+          [[ -s $pins ]]
+          if grep -nvE '^(#.*|[0-9a-f]{40})?$' "$pins"; then
+            echo "::error file=$pins::a line is a full commit SHA, a # comment or empty"
+            exit 1
+          fi
       - name: Script self-tests
         run: |
           python3 -I tools/codegen_id.py --self-test
@@ -129,8 +154,8 @@ jobs:
 
   build:
     name: Build SWTOR ARM64
-    needs: lint
-    if: needs.lint.outputs.code == 'true'
+    needs: [lint, host-tests]
+    if: github.event_name == 'workflow_dispatch'
     runs-on: nomac
     timeout-minutes: 120
     steps:
@@ -221,8 +246,8 @@ jobs:
           key: gw2-llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
           path: toolchains/llvm-mingw
 
-      # a pull request's cache serves only that pull request, so the first push to swtor-arm64 after a
-      # toolchain change builds LLVM once more
+      # a branch's cache serves only that branch, so the first build of swtor-arm64 after a toolchain change
+      # builds LLVM once more
       - name: Restore LLVM
         id: llvm
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -249,7 +274,7 @@ jobs:
         run: PATH="$PATH:$PWD/toolchains/llvm-mingw/bin" .github/gw2/ccache.zsh setup build-arm64ec.txt build-win32.txt
       - name: Restore the compiler cache
         id: restore-ccache
-        if: github.event_name == 'pull_request'
+        if: ${{ !inputs.publish }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ steps.ccache.outputs.key }}
@@ -284,7 +309,7 @@ jobs:
         run: |
           { echo '```'; .github/gw2/ccache.zsh stats; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Save the compiler cache
-        if: github.event_name == 'push' || !steps.restore-ccache.outputs.cache-matched-key
+        if: inputs.publish || !steps.restore-ccache.outputs.cache-matched-key
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ steps.ccache.outputs.key }}
@@ -370,7 +395,7 @@ jobs:
   publish:
     name: Publish
     needs: [lint, host-tests, build]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/swtor-arm64'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/swtor-arm64'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -401,12 +426,12 @@ jobs:
           tar -xJf "$NAME" -C "$RUNNER_TEMP/unpacked"
           diff -r dist "$RUNNER_TEMP/unpacked"
           sha256sum "$NAME" | tee "$NAME.sha256" | tee -a "$GITHUB_STEP_SUMMARY"
-      # two pushes can be here at once: the other run may make the release or delete an old asset first
+      # two runs can be here at once: the other run may make the release or delete an old asset first
       - name: Upload to the pre-release ${{ env.RELEASE }}
         run: |
           if ! gh release view "$RELEASE" >/dev/null 2>&1; then
             gh release create "$RELEASE" --prerelease --latest=false --target "$COMMIT" --title "SWTOR ARM64 builds of my Mullion fork" \
-              --notes "CI output for SWTOR on the arm64 engine (athei's Mach9), not a release of Mullion: my fork's ARM64X Direct3D 11 and 12 build and its i386 Direct3D 11 one, made and checked by .github/workflows/swtor-arm64.yml for each push to swtor-arm64. One mullion-swtor-arm64-<full sha>.tar.xz and its .sha256 per commit; the 30 newest stay." ||
+              --notes "CI output for SWTOR on the arm64 engine (athei's Mach9), not a release of Mullion: my fork's ARM64X Direct3D 11 and 12 build and its i386 Direct3D 11 one, made and checked by .github/workflows/swtor-arm64.yml when I start it to publish. One mullion-swtor-arm64-<full sha>.tar.xz and its .sha256 per commit; the 30 newest and the ones my releases use stay." ||
               gh release view "$RELEASE" >/dev/null
           fi
           # a lightweight tag, which the git describe in VERSION skips, on a pre-release
@@ -424,9 +449,17 @@ jobs:
           gh release upload "$RELEASE" "$NAME" --clobber
           gh release upload "$RELEASE" "$NAME.sha256"
 
-          # the 30 newest archives stay, each with its .sha256
+          # the 30 newest archives stay, and the protected ones, each with its .sha256. the branch's own list, not this
+          # commit's: a pin may have come since. one that can't be read whole deletes nothing
+          gh api -H "Accept: application/vnd.github.raw+json" "repos/$GH_REPO/contents/.github/swtor-arm64/protected-pins.txt?ref=swtor-arm64" >"$RUNNER_TEMP/pins"
+          if [[ ! -s $RUNNER_TEMP/pins ]] || grep -nvE '^(#.*|[0-9a-f]{40})?$' "$RUNNER_TEMP/pins"; then
+            echo "::error::can't read protected-pins.txt: nothing is deleted"
+            exit 1
+          fi
+          sed -nE 's/^([0-9a-f]{40})$/mullion-swtor-arm64-\1.tar.xz/p' "$RUNNER_TEMP/pins" >"$RUNNER_TEMP/protected"
           list
-          { grep -E $'\tmullion-swtor-arm64-[0-9a-f]{40}\\.tar\\.xz$' "$RUNNER_TEMP/assets" || true; } | sort -r | tail -n +31 | cut -f3 >"$RUNNER_TEMP/old"
+          { grep -E $'\tmullion-swtor-arm64-[0-9a-f]{40}\\.tar\\.xz$' "$RUNNER_TEMP/assets" || true; } | sort -r | tail -n +31 | cut -f3 |
+            { grep -vxFf "$RUNNER_TEMP/protected" || true; } >"$RUNNER_TEMP/old"
           awk -F '\t' 'NR == FNR { old[$1]; old[$1 ".sha256"]; next } $3 in old { print $2, $3 }' "$RUNNER_TEMP/old" "$RUNNER_TEMP/assets" |
             while read -r asset name; do
               echo "deleting $name"

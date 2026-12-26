@@ -1,5 +1,5 @@
 #!/bin/zsh
-# ccache for the two trees of my GW2 CI (.github/workflows/gw2.yml), taken from jdrly/dxmt's
+# ccache for the two trees of my arm64 CI (.github/workflows/swtor-arm64.yml), taken from jdrly/dxmt's
 # .github/gw2/ccache.zsh (its ADR 0016 has the measurements).
 #
 #   ccache.zsh setup <cross file>...

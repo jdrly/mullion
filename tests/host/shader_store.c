@@ -6,9 +6,13 @@
 // of a store from before versions had their own, and keeps newer versions' and everything else. the pipeline archive's
 // files (d3d12_device.cpp, WMTRemoveOtherVersions) go the same way: those of older converter versions, and those named
 // before versions, go, and this version's, newer versions', another Metal version's and the store's stay.
+// a write lets SQLite borrow its key and value only until it ends, stored or failed.
+// Metal's own cache is another: it goes to the folder asked for (WMTSetMetalShaderCachePath) unless Metal has chosen
+// one, which the call then reports and leaves alone.
 // the keys and sizes differ per entry and every byte of a value follows from its key, so a lookup that returns
 // another entry's bytes, or part of its own, is told from a right one.
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <sqlite3.h>
@@ -22,7 +26,71 @@ int _CacheReader_get(void *obj);
 int _CacheWriter_alloc_init(void *obj);
 int _CacheWriter_set(void *obj);
 int _WMTRemoveOtherVersions(void *obj);
+int _WMTSetMetalShaderCachePath(void *obj);
 extern char **environ;
+
+// Metal's, which these stand in for: it takes a folder until the process makes a device
+static NSString *metal_folder;
+static bool metal_started;
+void
+MTLSetShaderCachePath(NSString *path) {
+  if (!metal_started)
+    metal_folder = [path copy];
+}
+NSString *
+MTLGetShaderCachePath(void) {
+  return metal_folder;
+}
+
+// SQLite's, which the writer's calls go through: what its set and its delete statement still borrow (SQLITE_STATIC),
+// and one call that fails instead. one thread at a time writes, and main looks only when it has nothing to write
+static struct {
+  sqlite3_stmt *stmt;
+  unsigned borrowed;
+} writes[2];
+static int failing_bind;
+static bool failing_step;
+
+static unsigned *
+borrowed_by(sqlite3_stmt *stmt) {
+  int i = writes[0].stmt && writes[0].stmt != stmt;
+  writes[i].stmt = stmt;
+  return &writes[i].borrowed;
+}
+
+int
+sqlite3_bind_blob64(sqlite3_stmt *stmt, int index, const void *bytes, sqlite3_uint64 size, void (*release)(void *)) {
+  int (*bind)(sqlite3_stmt *, int, const void *, sqlite3_uint64, void (*)(void *)) =
+      dlsym(RTLD_NEXT, "sqlite3_bind_blob64");
+  if (sqlite3_stmt_readonly(stmt))
+    return bind(stmt, index, bytes, size, release);
+  if (failing_bind == index) {
+    failing_bind = 0;
+    return SQLITE_NOMEM;
+  }
+  int rc = bind(stmt, index, bytes, size, release);
+  if (rc == SQLITE_OK && release == SQLITE_STATIC)
+    *borrowed_by(stmt) |= 1u << index;
+  return rc;
+}
+
+int
+sqlite3_clear_bindings(sqlite3_stmt *stmt) {
+  int (*clear)(sqlite3_stmt *) = dlsym(RTLD_NEXT, "sqlite3_clear_bindings");
+  if (!sqlite3_stmt_readonly(stmt))
+    *borrowed_by(stmt) = 0;
+  return clear(stmt);
+}
+
+int
+sqlite3_step(sqlite3_stmt *stmt) {
+  int (*step)(sqlite3_stmt *) = dlsym(RTLD_NEXT, "sqlite3_step");
+  if (failing_step && !sqlite3_stmt_readonly(stmt)) {
+    failing_step = false;
+    return SQLITE_FULL;
+  }
+  return step(stmt);
+}
 
 enum { kThreads = 12, kEach = 200, kQueued = 1000 };
 static obj_handle_t reader, writer;
@@ -88,6 +156,29 @@ stored_after(uint64_t key, uint8_t version) {
     usleep(500);
   }
   return false;
+}
+
+// stores it, or fails to, and returns once the value's memory is given back: whether a write still borrowed any then
+static bool
+borrowed_past_write(uint64_t key) {
+  dispatch_semaphore_t released = dispatch_semaphore_create(0);
+  static uint8_t bytes[64];
+  dispatch_data_t value = dispatch_data_create(bytes, sizeof(bytes), NULL, ^{
+    dispatch_semaphore_signal(released);
+  });
+  put(key, value);
+  dispatch_release(value);
+  dispatch_semaphore_wait(released, DISPATCH_TIME_FOREVER);
+  dispatch_release(released);
+  return writes[0].borrowed || writes[1].borrowed;
+}
+
+static bool
+is_stored(uint64_t key) {
+  dispatch_data_t value = get(key);
+  if (value)
+    dispatch_release(value);
+  return value != NULL;
 }
 
 static void *
@@ -178,6 +269,30 @@ main(int argc, char **argv) {
     printf("wrong: an entry set and then removed is still stored\n");
     wrong++;
   }
+  // a removal, an empty value, then a write that ends, and ones that fail at the key, at the value and at the store
+  put(9003, NULL);
+  put(9004, dispatch_data_empty);
+  if (borrowed_past_write(9005) || !is_stored(9005)) {
+    printf("wrong: a write is not stored, or it or a removal borrows its key or value past its end\n");
+    wrong++;
+  }
+  dispatch_data_t empty = get(9004);
+  if (!empty || dispatch_data_get_size(empty)) {
+    printf("wrong: an empty value is not stored as one\n");
+    wrong++;
+  }
+  for (int at = 1; at <= 3; at++) {
+    failing_bind = at < 3 ? at : 0;
+    failing_step = at == 3;
+    if (borrowed_past_write(9005 + at) || is_stored(9005 + at)) {
+      printf("wrong: a write that fails at step %d is stored, or borrows its key or value past its end\n", at);
+      wrong++;
+    }
+    if (borrowed_past_write(9010 + at) || !is_stored(9010 + at)) {
+      printf("wrong: the write after one that failed at step %d is not stored, or borrows past its end\n", at);
+      wrong++;
+    }
+  }
   for (uintptr_t t = 0; t < kThreads; t++)
     pthread_create(&threads[t], NULL, looking_thread, (void *)(t + 1));
   for (int t = 0; t < kThreads; t++)
@@ -241,6 +356,27 @@ main(int argc, char **argv) {
       printf("wrong: %s was %s\n", name.UTF8String, [stale containsObject:name] ? "kept" : "removed");
       wrong++;
     }
+  // Metal's folder, asked for before and after Metal has one: what an ended process left goes from the first only
+  NSString *taken = [folder stringByAppendingPathComponent:@"taken"];
+  NSString *late = [folder stringByAppendingPathComponent:@"late"];
+  for (NSString *cache in @[taken, late]) {
+    NSString *archiver = [cache stringByAppendingPathComponent:@"gpuarchiver-000001"];
+    [files createDirectoryAtPath:archiver withIntermediateDirectories:YES attributes:nil error:nil];
+    struct unixcall_setmetalcachepath cache_path = {{cache.UTF8String}, 2};
+    _WMTSetMetalShaderCachePath(&cache_path);
+    bool first = cache == taken;
+    if (cache_path.ret_success != first || ![metal_folder isEqualToString:taken]) {
+      printf("wrong: Metal's folder was reported %s\n", first ? "refused" : "taken after Metal had one");
+      wrong++;
+    }
+    for (int i = 0; first && i < 10000 && [files fileExistsAtPath:archiver]; i++)
+      usleep(1000);
+    if ([files fileExistsAtPath:archiver] == first) {
+      printf("wrong: an ended process's folder was %s\n", first ? "kept" : "removed from a folder Metal does not use");
+      wrong++;
+    }
+    metal_started = true;
+  }
   [files removeItemAtPath:folder error:nil];
   printf(wrong ? "failed: %d wrong\n" : "passed\n", atomic_load(&wrong));
   return wrong != 0;
