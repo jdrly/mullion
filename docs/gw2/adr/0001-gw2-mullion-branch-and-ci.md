@@ -25,7 +25,7 @@ required check still reports.
 
 **Only a run I start by hand builds** (added 2026-12-26, #687). Until then every pull request and push paid for a Mac.
 Now they get the lint and the host tests, on GitHub's free Linux runners, and the build waits for
-`gh workflow run gw2.yml --ref gw2-on-mac`. With `-f publish=true` the archive goes to `gw2-builds`. I start it for a
+`gh workflow run gw2.yml --repo jdrly/mullion --ref gw2-on-mac`. With `-f publish=true` the archive goes to `gw2-builds`. I start it for a
 build I release or pin. Day to day I build on my M5 Max, and those builds are never published.
 
 **A pinned build is never pruned** (added 2026-12-26, #687). `gw2-builds` keeps the 30 newest archives, and those of the
