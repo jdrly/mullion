@@ -23,27 +23,38 @@ on one Mac. They ship as a pair, so one job builds, checks and stages them toget
 documents only stops after the lint. The skip is a condition on the job, not a path filter on the workflow, so a
 required check still reports.
 
-**The build runs on NoMac** (added 2026-12-25, #668, in place of #634). Pull requests and pushes build on `nomac`, a
-clean Mac for each job, with the pinned Xcode 27.2, because my fork's jobs waited too long for GitHub's `xcode-27` and
-`macos-26`. The build runs none of the engine's macOS 27 binaries, so NoMac's macOS 26 is enough. Paths given to
-`actions/cache` are relative to the checkout, since its key covers the path and the runner's own directories differ.
+**Only a run I start by hand builds** (added 2026-12-26, #687). Until then every pull request and push paid for a Mac.
+Now they get the lint and the host tests, on GitHub's free Linux runners, and the build waits for
+`gh workflow run gw2.yml --ref gw2-on-mac`. With `-f publish=true` the archive goes to `gw2-builds`. I start it for a
+build I release or pin. Day to day I build on my M5 Max, and those builds are never published.
+
+**A pinned build is never pruned** (added 2026-12-26, #687). `gw2-builds` keeps the 30 newest archives, and those of the
+commits in `.github/gw2/protected-pins.txt` whatever their age, because the app downloads the commit its
+`prebuilt.lock` names.
+
+**Fixes cross between my branches by cherry-pick** (added 2026-12-26, #687). `gw2-on-mac`, `swtor-arm64` and `nw-on-mac`
+each have one game's driver and aren't merged into each other. A pull request that touches the code they share records
+in [`PORT-LEDGER.md`](../PORT-LEDGER.md) whether each sibling has the change, doesn't need it, or is owed it.
+
+**The build runs on NoMac** (added 2026-12-25, #668, in place of #634). It runs on `nomac`, a clean Mac for each job,
+with the pinned Xcode 27.2, because my fork's jobs waited too long for GitHub's `xcode-27` and `macos-26`. The build
+runs none of the engine's macOS 27 binaries, so NoMac's macOS 26 is enough. Paths given to `actions/cache` are
+relative to the checkout, since its key covers the path and the runner's own directories differ.
 
 **The host tests run on Linux** (added 2026-12-25, #646). The Mac's job builds no tests, so a job on Linux builds and
-runs the tests of `tests/host` that need no Mac, with g++, ASan, UBSan and TSan. A push whose host tests fail isn't
-published. The tests of the converter still run nowhere in CI, since they link its LLVM 15.
+runs the tests of `tests/host` that need no Mac, with g++, ASan, UBSan and TSan. If they fail, nothing is built. The
+tests of the converter still run nowhere in CI, since they link its LLVM 15.
 
 **The engine's own files.** Both trees link against Mach9 v0.8.1's `-dev` archive, at the URL and SHA-256 my DXMT
 fork uses, with the same llvm-mingw. When the engine moves, both forks move their pins.
 
-**A pull request's old run is cancelled, a push's never.** Pushes don't share a concurrency group. GitHub keeps only
+**A pull request's old run is cancelled, a run I start never.** Those don't share a concurrency group. GitHub keeps only
 one waiting run per group and cancels it when the next arrives, even with `cancel-in-progress: false`, and a cancelled
-push is a commit without a published build. So two pushes can publish at the same time, and the upload step expects
-that.
+run is a build I asked for and didn't get. So two runs can publish at the same time, and the upload step expects that.
 
-**A push compiles from nothing.** A pull request reads the newest ccache of its own toolchain, and saves one when there
-is none, which only that pull request can read. A push reads none, because a hit
-doesn't prove the object is what a fresh compile would make (`jdrly/dxmt`'s ADR 0016). LLVM is cached for both, under
-a key that names its version, target and build.
+**What is published compiles from nothing.** A run without `publish` reads the newest ccache of its own toolchain, and
+saves one when there is none. A run with it reads none, because a hit doesn't prove the object is what a fresh compile
+would make (`jdrly/dxmt`'s ADR 0016). LLVM is cached for both, under a key that names its version, target and build.
 
 **The shader cache is keyed on the converter.** `AIRCONV_VERSION` is raised by hand, and a change that forgets it
 serves stale shaders. I took `tools/codegen_id.py` from `swtor-on-mac`: the build hashes the converter's sources, LLVM's
@@ -60,9 +71,12 @@ bridge deletes every other store.
   Removing it needs a bridge call like `swtor-on-mac`'s `WMTCachePrepare`.
 - Two builds of one macOS version share a cache, since the bridge gives the version and not the build.
 - The i386 tree needs `native_llvm_path`, although it links no LLVM.
-- The first push after a toolchain change builds LLVM again, because GitHub keeps a pull request's caches from the
-  branch.
-- A pull request and a push of the same sources have the same codegen id, since the same Xcode builds both.
+- The first run on `gw2-on-mac` after a toolchain change builds LLVM again, because GitHub keeps other branches' caches
+  from it.
+- Two runs of the same sources have the same codegen id, since the same Xcode builds both.
+- A pull request can merge without ever having compiled for macOS or Windows. The next build finds it, on my Mac or in
+  the workflow. The switch check of ADR 0002 reads built files, so it too waits for that run, and review has to look
+  for a new switch before.
 - The runner has no game and no engine to run. CI says the files are whole and linked against the engine's, not that
   the game starts with them.
 

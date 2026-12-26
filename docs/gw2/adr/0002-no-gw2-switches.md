@@ -22,7 +22,7 @@ for my DXMT fork can no longer change what Mullion does, and the launcher doesn'
 
 ## Consequences
 
-- To compare a change with what was there before, I run two builds. `gw2-builds` keeps the 30 newest.
+- To compare a change with what was there before, I run two builds. `gw2-builds` keeps the 30 newest and the ones I pin.
 - To undo a change, I revert it.
 - Upstream's switches stay, and I may use them to investigate.
 - A merge from upstream that brings new switches fails the build until `UPSTREAM` in `switches.py` names the merged

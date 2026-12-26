@@ -3,23 +3,24 @@
 #
 # lint, on Linux: actionlint with shellcheck, the scripts' syntax and self-tests, and no bare [[ ]] or
 #   (( )) in the macOS job, whose bash is 3.2. It also says whether anything but documents changed:
-#   a change to *.md and docs/ alone builds nothing.
-# build, on one Mac: the ARM64X tree (build-arm64ec.txt, with the arm64 winemetal.so) and the i386 tree
-#   of the same commit, linked against the engine's own Wine files, Direct3D 12, NVAPI and NGX off.
+#   a change to *.md and docs/ alone runs no host tests.
+# build, on one Mac, only when I start the workflow by hand: the ARM64X tree (build-arm64ec.txt, with the
+#   arm64 winemetal.so) and the i386 tree of the same commit, linked against the engine's own Wine files, Direct3D 12, NVAPI and NGX off.
 #   Fails on a MULLION_* switch upstream doesn't have (docs/gw2/adr/0002).
 #   Artifact mullion-gw2-<commit>, kept 7 days.
 # host-tests, on Linux: the tests of tests/host that need no Mac, under ASan and UBSan, and the threaded
 #   ones under TSan (.github/gw2/host-tests.py).
-# publish, for a push to gw2-on-mac only: mullion-gw2-<commit>.tar.xz and its .sha256 on the
-#   pre-release gw2-builds, the one release this workflow makes, never marked latest, which keeps the 30
-#   newest builds. The only job with contents: write.
+# publish, only when I start it on gw2-on-mac with publish: mullion-gw2-<commit>.tar.xz and its .sha256 on
+#   the pre-release gw2-builds, the one release this workflow makes, never marked latest, which keeps the 30
+#   newest builds and those in .github/gw2/protected-pins.txt. The only job with contents: write.
 #
-# The build runs on nomac, a clean Mac of NoMac's for each job, with Xcode $XCODE_VERSION, because my fork's jobs waited
-# too long for GitHub's. VERSION names the Xcode that built it.
+#   gh workflow run gw2.yml --repo jdrly/mullion --ref gw2-on-mac -f publish=true
 #
-# A pull request compiles through the newest ccache saved for its toolchain, and saves one when there is none, which
-# only that pull request can read. A push compiles through an empty one and saves it, so what is published was
-# compiled in its own run.
+# The build runs on nomac, a clean Mac of NoMac's for each job, with Xcode $XCODE_VERSION. I pay for it by the minute, so
+# no pull request or push may start it, and it waits for the free host tests. VERSION names the Xcode that built it.
+#
+# A run without publish compiles through the newest ccache saved for its toolchain, and saves one when there is none. One
+# with publish compiles through an empty one and saves it, so what is published was compiled in its own run.
 name: GW2
 
 on:
@@ -27,13 +28,19 @@ on:
     branches: [gw2-on-mac]
   push:
     branches: [gw2-on-mac]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the build on gw2-builds (from gw2-on-mac only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-# A pull request's newer run ends its older one. Each push has a group of its own: in a shared group
+# A pull request's newer run ends its older one. Every other run has a group of its own: in a shared group
 # GitHub keeps one run waiting and cancels it when the next arrives, whatever cancel-in-progress says,
-# and that push would never be published.
+# and a build I started would never be published.
 concurrency:
   group: gw2-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -78,7 +85,7 @@ jobs:
           ref: ${{ env.COMMIT }}
           fetch-depth: 0
           persist-credentials: false
-      # any doubt about what changed (a new branch, a forced push, an empty commit) builds
+      # any doubt about what changed (a run by hand, a new branch, a forced push, an empty commit) runs the tests
       - name: What changed
         id: changes
         env:
@@ -91,7 +98,7 @@ jobs:
             grep -qvE '\.md$|^docs/' "$RUNNER_TEMP/changed" || code=false
           fi
           echo "code=$code" >>"$GITHUB_OUTPUT"
-          [[ $code == true ]] || echo "Only documents changed: nothing to build." | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ $code == true ]] || echo "Only documents changed: no host tests." | tee -a "$GITHUB_STEP_SUMMARY"
       - name: actionlint and shellcheck
         env:
           ACTIONLINT_VERSION: 1.7.12
@@ -124,11 +131,12 @@ jobs:
         run: |
           python3 -I tools/codegen_id.py --self-test
           python3 -I .github/gw2/switches.py --self-test
+          python3 -I .github/gw2/prune.py --self-test
 
   build:
     name: Build GW2
-    needs: lint
-    if: needs.lint.outputs.code == 'true'
+    needs: [lint, host-tests]
+    if: github.event_name == 'workflow_dispatch'
     runs-on: nomac
     timeout-minutes: 120
     steps:
@@ -219,8 +227,8 @@ jobs:
           key: gw2-llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
           path: toolchains/llvm-mingw
 
-      # a pull request's cache serves only that pull request, so the first push to gw2-on-mac after a
-      # toolchain change builds LLVM once more
+      # a cache serves only the branch it was saved on, so the first run on gw2-on-mac after a toolchain
+      # change builds LLVM once more
       - name: Restore LLVM
         id: llvm
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -247,7 +255,7 @@ jobs:
         run: PATH="$PATH:$PWD/toolchains/llvm-mingw/bin" .github/gw2/ccache.zsh setup build-arm64ec.txt build-win32.txt
       - name: Restore the compiler cache
         id: restore-ccache
-        if: github.event_name == 'pull_request'
+        if: ${{ !inputs.publish }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ steps.ccache.outputs.key }}
@@ -281,7 +289,7 @@ jobs:
         run: |
           { echo '```'; .github/gw2/ccache.zsh stats; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Save the compiler cache
-        if: github.event_name == 'push' || !steps.restore-ccache.outputs.cache-matched-key
+        if: inputs.publish || !steps.restore-ccache.outputs.cache-matched-key
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ steps.ccache.outputs.key }}
@@ -369,7 +377,7 @@ jobs:
   publish:
     name: Publish
     needs: [lint, build, host-tests]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/gw2-on-mac'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/gw2-on-mac'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -380,6 +388,11 @@ jobs:
       RELEASE: gw2-builds
       NAME: mullion-gw2-${{ github.sha }}.tar.xz
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          sparse-checkout: .github/gw2
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: mullion-gw2-${{ env.COMMIT }}
@@ -400,12 +413,12 @@ jobs:
           tar -xJf "$NAME" -C "$RUNNER_TEMP/unpacked"
           diff -r dist "$RUNNER_TEMP/unpacked"
           sha256sum "$NAME" | tee "$NAME.sha256" | tee -a "$GITHUB_STEP_SUMMARY"
-      # two pushes can be here at once: the other run may make the release or delete an old asset first
+      # two runs can be here at once: the other run may make the release or delete an old asset first
       - name: Upload to the pre-release ${{ env.RELEASE }}
         run: |
           if ! gh release view "$RELEASE" >/dev/null 2>&1; then
             gh release create "$RELEASE" --prerelease --latest=false --target "$COMMIT" --title "GW2 builds of my Mullion fork" \
-              --notes "CI output for GW2 on Mac's arm64 engine (athei's Mach9), not a release of Mullion: my fork's ARM64X and i386 Direct3D 11 build, made and checked by .github/workflows/gw2.yml for each push to gw2-on-mac. One mullion-gw2-<full sha>.tar.xz and its .sha256 per commit; the 30 newest stay." ||
+              --notes "CI output for GW2 on Mac's arm64 engine (athei's Mach9), not a release of Mullion: my fork's ARM64X and i386 Direct3D 11 build, made and checked by .github/workflows/gw2.yml when I start it. One mullion-gw2-<full sha>.tar.xz and its .sha256 per commit; the 30 newest and the ones I pin stay." ||
               gh release view "$RELEASE" >/dev/null
           fi
           # a lightweight tag, which the git describe in VERSION skips, on a pre-release
@@ -423,18 +436,16 @@ jobs:
           gh release upload "$RELEASE" "$NAME" --clobber
           gh release upload "$RELEASE" "$NAME.sha256"
 
-          # the 30 newest archives stay, each with its .sha256
           list
-          { grep -E $'\tmullion-gw2-[0-9a-f]{40}\\.tar\\.xz$' "$RUNNER_TEMP/assets" || true; } | sort -r | tail -n +31 | cut -f3 >"$RUNNER_TEMP/old"
-          awk -F '\t' 'NR == FNR { old[$1]; old[$1 ".sha256"]; next } $3 in old { print $2, $3 }' "$RUNNER_TEMP/old" "$RUNNER_TEMP/assets" |
-            while read -r asset name; do
-              echo "deleting $name"
-              if ! gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset" &&
-                gh api "repos/$GH_REPO/releases/assets/$asset" >/dev/null 2>&1; then
-                echo "::error::$name is still there"
-                exit 1
-              fi
-            done
+          python3 -I .github/gw2/prune.py "$RUNNER_TEMP/assets" >"$RUNNER_TEMP/old"
+          while read -r asset name; do
+            echo "deleting $name"
+            if ! gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset" &&
+              gh api "repos/$GH_REPO/releases/assets/$asset" >/dev/null 2>&1; then
+              echo "::error::$name is still there"
+              exit 1
+            fi
+          done <"$RUNNER_TEMP/old"
 
           # what anyone downloads is this archive; --retry-all-errors for a URL that lags behind the upload
           url="https://github.com/$GH_REPO/releases/download/$RELEASE/$NAME"
