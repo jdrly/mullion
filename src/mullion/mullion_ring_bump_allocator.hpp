@@ -190,7 +190,7 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate(
   std::lock_guard<mutex> lock(mutex_);
   while (!fifo.empty()) {
     auto &latest = fifo.back();
-    if ((align(latest.allocated_size, alignment) + size) > latest.total_size) {
+    if (!latest.total_size || (align(latest.allocated_size, alignment) + size) > latest.total_size) {
       break;
     }
     latest.last_used_seq_id = seq_id;

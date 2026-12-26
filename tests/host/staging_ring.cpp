@@ -79,11 +79,14 @@ main() {
     refused = true;
     auto [larger, larger_offset] = ring.allocate(1, 0, 100000, 16);
     auto [lost, lost_offset] = ring.allocate(1, 0, 16, 16);
+    auto [none, none_offset] = ring.allocate(1, 0, 0, 16);
     refused = false;
-    EXPECT(!larger.buffer && !lost.buffer && bool(lost.mapped_address) == own_memory);
+    EXPECT(!larger.buffer && !lost.buffer && !none.buffer && bool(lost.mapped_address) == own_memory);
+    // one of no bytes finds no room in a refused block of none either
+    auto [empty, empty_offset] = ring.allocate(1, 0, 0, 16);
     auto [block, offset] = ring.allocate(1, 0, 16, 16);
     auto [beside, beside_offset] = ring.allocate(1, 0, 16, 16);
-    EXPECT(block.buffer && !offset);
+    EXPECT(empty.buffer && block.buffer == empty.buffer && !offset);
     EXPECT(beside.buffer == block.buffer && beside_offset == 16);
     residency->Commit();
     EXPECT(members.count(block.buffer.handle) && members.size() == 1);
