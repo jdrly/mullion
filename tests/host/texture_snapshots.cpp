@@ -588,7 +588,6 @@ struct Frame {
   };
   std::array<Bound, 4> textures;
   BoundShader pixel = Reads(0b1111);
-  unsigned made_before = 0;
 
   Frame() {
     context.fixture = &fixture;

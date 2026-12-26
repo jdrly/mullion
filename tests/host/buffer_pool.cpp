@@ -14,25 +14,12 @@
 #include <string_view>
 #include <thread>
 
-// what mullion_diag.hpp calls only while profiling
-inline BOOL
-QueryPerformanceFrequency(LARGE_INTEGER *frequency) {
-  frequency->QuadPart = 1;
-  return true;
-}
-inline BOOL
-QueryPerformanceCounter(LARGE_INTEGER *ticks) {
-  ticks->QuadPart = 0;
-  return true;
-}
-inline DWORD
-GetCurrentThreadId() {
-  return 0;
-}
-
+#include "stub_clock.hpp"
 #include "../../src/mullion/mullion_buffer.cpp"
 #include "../../src/mullion/mullion_counter.cpp"
 #include "mullion_ring_bump_allocator.hpp"
+#include "stub_diag.hpp"
+#include "stub_strings.hpp"
 
 using namespace mullion;
 using Flag = BufferAllocationFlag;
@@ -172,40 +159,9 @@ MTLResidencySet_commit(obj_handle_t) {
 }
 void
 MTLResidencySet_requestResidency(obj_handle_t) {}
-obj_handle_t
-NSObject_description(obj_handle_t) {
-  return 0;
-}
-uint64_t
-NSString_lengthOfBytesUsingEncoding(obj_handle_t, WMTStringEncoding) {
-  return 0;
-}
-uint32_t
-NSString_getCString(obj_handle_t, char *, uint64_t, WMTStringEncoding) {
-  return false;
-}
-void
-WMTDiagTimeCalls() {}
 uint32_t
 WMTDiagWrite(const char *, const char *, uint64_t) {
   return true;
-}
-void
-mullion::Logger::err(const std::string &) {}
-void
-mullion::Logger::warn(const std::string &) {}
-std::string
-mullion::env::getEnvVar(const char *) {
-  return {};
-}
-const trace::Mask &
-mullion::trace::Get() {
-  static const Mask none;
-  return none;
-}
-std::string
-mullion::trace::Directory() {
-  return {};
 }
 uint32_t
 mullion::MTLGetTexelSize(WMTPixelFormat) {

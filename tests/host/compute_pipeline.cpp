@@ -2,6 +2,7 @@
 // function (MTLCompiledComputePipelineImpl::RunThreadpoolWork, d3d11_pipeline.cpp). the bridge is a fake here
 #include <windows.h>
 #include "Metal.hpp"
+#include "stub_strings.hpp"
 #include <cstdio>
 #include <cstdlib>
 
@@ -22,18 +23,6 @@ void
 NSObject_retain(obj_handle_t) {}
 void
 NSObject_release(obj_handle_t) {}
-obj_handle_t
-NSObject_description(obj_handle_t) {
-  return 0;
-}
-uint64_t
-NSString_lengthOfBytesUsingEncoding(obj_handle_t, WMTStringEncoding) {
-  return 0;
-}
-uint32_t
-NSString_getCString(obj_handle_t, char *, uint64_t, WMTStringEncoding) {
-  return false;
-}
 
 #define TRACE(...)
 #define ERR(...) errors++
