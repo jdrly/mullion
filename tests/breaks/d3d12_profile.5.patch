@@ -1,12 +1,12 @@
 # a frame's record leaves out the bridge's call totals
 --- a/src/mullion/mullion_diag.hpp
 +++ b/src/mullion/mullion_diag.hpp
-@@ -276,7 +276,7 @@
-   auto now = Now();
+@@ -570,7 +570,7 @@
    uint64_t host, gpu;
    device.sampleTimestamps(host, gpu);
--  Write(Line("frame", queue, number, now, host) + Statistics(device) + Calls());
-+  Write(Line("frame", queue, number, now, host) + Statistics(device));
- }
- 
- template <typename Head, typename Name>
+   HitchEvent event{.kind = HitchEvent::Frame, .number = number, .ended = now, .offset = int64_t(now - host)};
+-  Write(Line("frame", queue, number, now, host) + Calls(event.calls));
++  Write(Line("frame", queue, number, now, host));
+   auto &background = Background::Get();
+   background.Watch(device);
+   event.Name(str::format(queue));
