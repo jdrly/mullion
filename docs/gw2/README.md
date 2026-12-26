@@ -43,6 +43,10 @@ the commands into Metal 4 encoders as it does for Direct3D 12.
   waits right after that present.
 - **A present that fails can't block the queue.** Without a drawable its command buffer still signals. After a GPU
   error the thread that finishes chunks signals what is missing.
+- **First contents of resources go to a Metal 4 queue of their own**, so the GPU writes them beside a frame and no
+  upload waits for a present. The frame that uses them waits for the uploads' event. What an upload uses stays in the
+  residency set until the GPU is done with it, and an upload that fails still gets its event signalled. Without Metal 4
+  this queue is a Metal 3 one (`src/mullion/mullion_resource_initializer.hpp`).
 - **MetalFX's spatial scaler is a Metal 4 one** and runs in the frame's own command buffer, between two passes that
   order it with a fence. Where MetalFX makes no Metal 4 one, a Metal 3 one runs in a Metal 3 command buffer and the
   queue waits for it. The temporal scaler (DLSS) is always run that way.
