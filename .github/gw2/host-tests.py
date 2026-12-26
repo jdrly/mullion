@@ -127,7 +127,8 @@ def run(name, commands):
 
 def compiled(test, sanitizer, build, name):
     sources, flags, link = test
-    flags = ["-O1", "-g", "-fno-omit-frame-pointer", f"-fsanitize={SANITIZERS[sanitizer]}", *WARNINGS, *flags]
+    flags = ["-O1", "-g", "-fno-omit-frame-pointer", f"-fsanitize={SANITIZERS[sanitizer]}", *WARNINGS, *flags,
+             "-I" + build]
     if "-Wl,-dead_strip" in link:
         flags += ["-ffunction-sections", "-fdata-sections"]
         link = ["-Wl,--gc-sections" if a == "-Wl,-dead_strip" else a for a in link]
@@ -154,6 +155,9 @@ def main():
         sys.exit("no tests to run")
     print(f"not run: {' '.join(sorted(set(tests) - set(chosen)))}", flush=True)
     with tempfile.TemporaryDirectory(prefix="host-tests-") as build:
+        subprocess.run([sys.executable, "-I", os.path.join(HOST, "d3d11_parts.py"),
+                        os.path.join(ROOT, "src/d3d11/d3d11_context_impl.cpp"), os.path.join(build, "d3d11_parts.hpp")],
+                       check=True)
         for command in "sysctl", "sw_vers", "footprint":
             with open(os.path.join(build, command), "w", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o755)) as f:
                 f.write(MACOS)

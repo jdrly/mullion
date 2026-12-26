@@ -64,6 +64,13 @@ test('host_residency', executable('host_residency', ['residency.cpp', '../../src
      # log.hpp's, which only a Windows compiler knows
      cpp_args : ['-D__cdecl=', '-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# parts of Direct3D 11's context, which only a Windows compiler takes whole
+d3d11_parts = custom_target(input : ['d3d11_parts.py', '../../src/d3d11/d3d11_context_impl.cpp'],
+                            output : 'd3d11_parts.hpp',
+                            command : [find_program('python3', native : true), '-I', '@INPUT0@', '@INPUT1@', '@OUTPUT@'])
+# which copies go before the open render pass (d3d11_context_impl.cpp)
+test('host_hoisted_copies', executable('host_hoisted_copies', ['hoisted_copies.cpp', d3d11_parts],
+                                       override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # a texture's first contents reach Metal also where an upload runs out of room (mullion_resource_initializer.hpp), with
 # the bridge faked as far as these call it: what else the sources need goes with their unused functions
 test('host_resource_initializer', executable('host_resource_initializer',
