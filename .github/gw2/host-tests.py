@@ -38,6 +38,7 @@ host_metal_target
 """.split())
 THREADED = set("""
 host_residency host_metal4 host_display_cache host_window_occlusion host_outstanding_waits host_heat_prof host_cache_write
+host_encoder_relation
 """.split())
 
 # macOS's commands that tests/run.py asks for the machine: free memory, the pressure's level (1 is normal), names.
@@ -127,6 +128,9 @@ def run(name, commands):
 def compiled(test, sanitizer, build, name):
     sources, flags, link = test
     flags = ["-O1", "-g", "-fno-omit-frame-pointer", f"-fsanitize={SANITIZERS[sanitizer]}", *WARNINGS, *flags]
+    if "-Wl,-dead_strip" in link:
+        flags += ["-ffunction-sections", "-fdata-sections"]
+        link = ["-Wl,--gc-sections" if a == "-Wl,-dead_strip" else a for a in link]
     program = os.path.join(build, f"{name}-{sanitizer}")
     commands, objects = [], []
     for i, source in enumerate(sources):
