@@ -65,6 +65,11 @@ struct ResidentBufferBlock {
     if (residency)
       residency->Remove(buffer, memory);
   }
+
+  explicit
+  operator bool() const {
+    return bool(buffer);
+  }
 };
 
 class GpuPrivateBufferBlockAllocator {
@@ -86,8 +91,10 @@ public:
     buffer_info_.length = block_size;
     block.buffer = device_.newBuffer(buffer_info_);
     block.gpu_address = buffer_info_.gpu_address;
-    residency_->Add(block.buffer);
-    block.residency = residency_;
+    if (block.buffer) {
+      residency_->Add(block.buffer);
+      block.residency = residency_;
+    }
     return block;
   };
 
@@ -126,7 +133,7 @@ public:
     info.length = block_size;
     block.buffer = device_.newBuffer(info);
     block.gpu_address = info.gpu_address;
-    if (residency_) {
+    if (residency_ && block.buffer) {
       residency_->Add(block.buffer);
       block.residency = residency_;
     }
@@ -160,6 +167,11 @@ public:
         ptr = nullptr;
       }
     };
+
+    explicit
+    operator bool() const {
+      return ptr;
+    }
   };
 
   Block
@@ -236,12 +248,16 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
     }
     break;
   }
+  auto block = allocator_.allocate(block_size);
+  // one Metal made no buffer for has no room for a later allocation, but stays until the GPU is done with seq_id: the
+  // caller may write to its host memory
+  auto total_size = block ? block_size : 0;
   fifo.push({
       .allocated_size = 0,
-      .total_size = block_size,
+      .total_size = total_size,
       .last_used_seq_id = seq_id,
       .inc_time_to_live = 0,
-      .block = allocator_.allocate(block_size),
+      .block = std::move(block),
   });
   return fifo.back();
 };

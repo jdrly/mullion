@@ -87,6 +87,13 @@ test('host_allocation_refs', executable('host_allocation_refs',
      ['allocation_refs.cpp', '../../src/mullion/mullion_allocation.cpp'],
      include_directories : include_directories('../../src/util'), dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# a block Metal refused a staging ring leaves room for nothing (mullion_ring_bump_allocator.hpp), with the bridge faked
+test('host_staging_ring', executable('host_staging_ring', ['staging_ring.cpp', '../../src/mullion/mullion_residency.cpp'],
+     include_directories : [mullion_native_include_path,
+                            include_directories('../../src/mullion', '../../src/winemetal', '../../src/util')],
+     # log.hpp's, which only a Windows compiler knows
+     cpp_args : ['-D__cdecl=', '-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # D3D11's Metal 4 queue and the presents it hands to Metal 3 (mullion_metal4.hpp), with the bridge faked
 test('host_metal4', executable('host_metal4',
      ['metal4.cpp', '../../src/mullion/mullion_metal4.cpp', '../../src/mullion/mullion_residency.cpp'],
