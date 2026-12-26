@@ -82,6 +82,11 @@ test('host_resource_initializer', executable('host_resource_initializer',
      cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers', '-fno-sanitize=vptr'],
      link_args : ['-Wl,-dead_strip'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# the last reference to an allocation sees what other threads wrote before they dropped theirs (mullion_allocation.hpp)
+test('host_allocation_refs', executable('host_allocation_refs',
+     ['allocation_refs.cpp', '../../src/mullion/mullion_allocation.cpp'],
+     include_directories : include_directories('../../src/util'), dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # D3D11's Metal 4 queue and the presents it hands to Metal 3 (mullion_metal4.hpp), with the bridge faked
 test('host_metal4', executable('host_metal4',
      ['metal4.cpp', '../../src/mullion/mullion_metal4.cpp', '../../src/mullion/mullion_residency.cpp'],
