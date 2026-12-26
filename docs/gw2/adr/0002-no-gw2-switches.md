@@ -10,7 +10,8 @@ reset the branch to ADR 0001's state and start again under two rules.
 
 **No switches of my own.** The built files read no `MULLION_*` variable that upstream's `f75e0684` doesn't have.
 `.github/gw2/switches.py` enforces it: it takes the allowed names from that commit's sources and fails the build on
-any other. There is no list a change could add a name to.
+any other. `Lint` runs the same check on every pull request, on the names in `src/`. There is no list
+a change could add a name to.
 
 **Out with the old, in with the new.** A change replaces the path it improves and deletes it. It is written in
 Mullion's own classes, not as a wrapper from my DXMT fork and not as a second path beside the first. If a change isn't
@@ -25,10 +26,10 @@ for my DXMT fork can no longer change what Mullion does, and the launcher doesn'
 - To compare a change with what was there before, I run two builds. `gw2-builds` keeps the 30 newest and the ones I pin.
 - To undo a change, I revert it.
 - Upstream's switches stay, and I may use them to investigate.
-- A merge from upstream that brings new switches fails the build until `UPSTREAM` in `switches.py` names the merged
-  commit. Such a merge can also bring `DXMT_` reads back, and no check looks for them.
-- The check reads whole names in the built files. It doesn't see a name put together at run time, as upstream does for
-  `MULLION_TRACE_<channel>`, or a switch only Direct3D 12 reads, which I don't build. Review has to.
+- A merge from upstream that brings new switches fails `Lint` and the build until `UPSTREAM` in `switches.py`
+  names the merged commit. Such a merge can also bring `DXMT_` reads back, and no check looks for them.
+- The check reads whole names. It doesn't see a name put together at run time, as upstream does for
+  `MULLION_TRACE_<channel>`. Review has to. `Lint` also covers what I don't build, such as Direct3D 12.
 
 ## Rejected
 

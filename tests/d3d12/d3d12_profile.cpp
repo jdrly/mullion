@@ -5,12 +5,12 @@
 // that the GPU is finished with all the preceding workload." (D3D11.3 20.4.3). the record follows the profile contract.
 // vertex and index counts include instances: "same set repeated for each Instance" (D3D11.3 8.4 and 8.6).
 #include "d3d12_test.hpp"
+#include "../profile_record.hpp"
 #include "../../src/winemetal/winemetal.h"
 #include <dxgi1_4.h>
 #include <wincrypt.h>
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <climits>
 #include <filesystem>
@@ -19,7 +19,6 @@
 #include <limits>
 #include <map>
 #include <set>
-#include <sstream>
 #include <tuple>
 // the system counter mach_absolute_time reads on Apple silicon runs at 24 MHz (CNTFRQ_EL0, which a Windows program
 // cannot read)
@@ -384,24 +383,6 @@ child(char **argv, const ComPtr<ID3D12Device> &device, const std::string &vs, co
   return verdict();
 }
 
-static std::vector<std::string>
-fields(const std::string &line, char separator = '\t') {
-  std::vector<std::string> result;
-  std::istringstream stream(line);
-  std::string field;
-  while (std::getline(stream, field, separator))
-    result.push_back(field);
-  return result;
-}
-
-static UINT64
-number(const std::string &field) {
-  UINT64 value = 0;
-  auto parsed = std::from_chars(field.data(), field.data() + field.size(), value);
-  expect(parsed.ec == std::errc{} && parsed.ptr == field.data() + field.size(), "bad number: %s", field.c_str());
-  return value;
-}
-
 int
 main(int argc, char **argv) {
   Compiler compiler;
@@ -521,6 +502,7 @@ main(int argc, char **argv) {
     std::set<UINT64> named;
     std::map<UINT64, UINT> list_counts;
     UINT64 last_frame = 0, last_statistics = 0, held_began = ~UINT64(0), held_took = 0;
+    HitchRows hitches;
     for (auto &entry : std::filesystem::directory_iterator(directory)) {
       if (entry.path().extension() != ".diag")
         continue;
@@ -597,7 +579,7 @@ main(int argc, char **argv) {
             held_began = number(row[4]), held_took = number(row[5]);
         } else if (row[0] == "buffer" && expect(row.size() == 4, "malformed buffer creation")) {
           expect(number(row[1]) && number(row[2]) && number(row[3]), "empty buffer creation");
-        } else {
+        } else if (!hitches.Check(row, presents)) {
           expect(false, "unexpected record kind %s (stale record was not truncated)", row[0].c_str());
         }
       }
