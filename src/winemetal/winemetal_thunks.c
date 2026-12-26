@@ -957,11 +957,14 @@ MTLDevice_newTemporalScaler(obj_handle_t device, const struct WMTFXTemporalScale
 }
 
 WINEMETAL_API obj_handle_t
-MTLDevice_newSpatialScaler(obj_handle_t device, const struct WMTFXSpatialScalerInfo *info) {
+MTLDevice_newSpatialScaler(
+    obj_handle_t device, const struct WMTFXSpatialScalerInfo *info, struct WMTFXSpatialScalerUsage *usage
+) {
   struct unixcall_mtldevice_newfxspatialscaler params;
   params.device = device;
   WMT_MEMPTR_SET(params.info, info);
   UNIX_CALL(57, &params);
+  *usage = params.usage;
   return params.ret;
 }
 
@@ -2313,12 +2316,15 @@ MTL4CommandBuffer_orderAliases(obj_handle_t buffer, bool inside) {
 }
 
 WINEMETAL_API obj_handle_t
-MTLDevice_newSpatialScaler4(obj_handle_t device, const struct WMTFXSpatialScalerInfo *info) {
+MTLDevice_newSpatialScaler4(
+    obj_handle_t device, const struct WMTFXSpatialScalerInfo *info, struct WMTFXSpatialScalerUsage *usage
+) {
   struct unixcall_mtldevice_newfxspatialscaler params;
   params.device = device;
   WMT_MEMPTR_SET(params.info, info);
   params.ret = NULL_OBJECT_HANDLE;
   UNIX_CALL(WMTUnixDeviceNewSpatialScaler4, &params);
+  *usage = params.usage;
   return params.ret;
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Metal.hpp"
+#include "rc/util_rc_ptr.hpp"
 #include <atomic>
 
 namespace mullion {
@@ -11,10 +12,31 @@ public:
   void decRef();
 
   // metal4: a scaler for Metal 4 command buffers (MTL4FXSpatialScaler)
-  SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info, bool metal4 = false);
+  SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info, bool metal4);
+
+  // for D3D11, whose Metal 4 queue can hand work to Metal 3 (flushCommands): with `metal4` a Metal 4 one, or a Metal 3
+  // one where MetalFX makes none. null where it makes neither
+  static Rc<SpatialScaler> Create(WMT::Device device, const WMTFXSpatialScalerInfo &info, bool metal4);
 
   WMT::FXSpatialScaler scaler() {
     return scaler_;
+  }
+
+  // the command buffers that take it: only Metal 4 ones, or only Metal 3 ones
+  bool
+  metal4() const {
+    return metal4_;
+  }
+
+  // what its textures have to be made with, at least
+  WMTTextureUsage
+  colorUsage() const {
+    return usage_.color;
+  }
+
+  WMTTextureUsage
+  outputUsage() const {
+    return usage_.output;
   }
 
   WMT::Fence fence() {
@@ -22,6 +44,8 @@ public:
   }
 
 private:
+  const bool metal4_;
+  WMTFXSpatialScalerUsage usage_{};
   WMT::Reference<WMT::FXSpatialScaler> scaler_;
   WMT::Reference<WMT::Fence> fence_;
   std::atomic<uint32_t> refcount_;

@@ -218,6 +218,12 @@ public:
     return Open().blitCommandEncoderWithSampleBuffers(samples, count);
   }
 
+  // `scaler` is a Metal 4 one, which waits for `fence` and updates it
+  void
+  encodeSpatialScale(WMT::FXSpatialScaler scaler, WMT::Texture color, WMT::Texture output, WMT::Fence fence) {
+    Open().encodeSpatialScale(scaler, color, output, fence);
+  }
+
 private:
   WMT::Metal4CommandBuffer Open();
   void Commit();

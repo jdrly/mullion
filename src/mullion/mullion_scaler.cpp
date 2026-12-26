@@ -15,10 +15,24 @@ SpatialScaler::decRef() {
     delete this;
 }
 
-SpatialScaler::SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info, bool metal4) {
-  scaler_ = metal4 ? device.newSpatialScaler4(info) : device.newSpatialScaler(info);
+SpatialScaler::SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info, bool metal4) : metal4_(metal4) {
+  scaler_ = metal4 ? device.newSpatialScaler4(info, usage_) : device.newSpatialScaler(info, usage_);
   fence_ = device.newFence();
 };
+
+Rc<SpatialScaler>
+SpatialScaler::Create(WMT::Device device, const WMTFXSpatialScalerInfo &info, bool metal4) {
+  if (metal4) {
+    Rc<SpatialScaler> made = new SpatialScaler(device, info, true);
+    if (made->scaler_ && made->fence_)
+      return made;
+    WARN("MetalFX made no Metal 4 spatial scaler: trying a Metal 3 one");
+  }
+  if (!device.supportsFXSpatialScaler())
+    return nullptr;
+  Rc<SpatialScaler> made = new SpatialScaler(device, info, false);
+  return made->scaler_ && made->fence_ ? made : nullptr;
+}
 
 void
 TemporalScaler::incRef() {

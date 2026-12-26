@@ -4205,7 +4205,7 @@ public:
           return MakeSceneUpscaler(format, source->width(view), source->height(view), width, height);
         }
     );
-    if (!upscaler.scaler)
+    if (!upscaler.scaler || upscaler.scaler->colorUsage() & ~source->usage())
       return -1;
 
     PrepareTextureUse({source});
@@ -4248,8 +4248,8 @@ public:
     info.input_height = height;
     info.output_width = to_width;
     info.output_height = to_height;
-    Rc<SpatialScaler> scaler = new SpatialScaler(device->GetMTLDevice(), info);
-    if (!scaler->scaler()) {
+    auto scaler = SpatialScaler::Create(device->GetMTLDevice(), info, device->GetMullionDevice().queue().UsesMetal4());
+    if (!scaler) {
       WARN("MetalFX made no scaler from ", width, "x", height, " to ", to_width, "x", to_height,
            ": the game's own stretch stays");
       return {};
@@ -4264,8 +4264,8 @@ public:
     texture.pixel_format = format;
     texture.sample_count = 1;
     texture.type = WMTTextureType2D;
-    texture.usage =
-        WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite | WMTTextureUsageRenderTarget);
+    // read by the game's draw
+    texture.usage = WMTTextureUsage(scaler->outputUsage() | WMTTextureUsageShaderRead);
     texture.options = WMTResourceStorageModePrivate;
     Rc<Texture> output = new Texture(texture, device->GetMTLDevice(), device->GetMullionDevice().residency());
     Flags<TextureAllocationFlag> flags;

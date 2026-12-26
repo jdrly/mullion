@@ -43,8 +43,9 @@ the commands into Metal 4 encoders as it does for Direct3D 12.
   waits right after that present.
 - **A present that fails can't block the queue.** Without a drawable its command buffer still signals. After a GPU
   error the thread that finishes chunks signals what is missing.
-- **MetalFX runs in Metal 3 command buffers too**, and the queue waits for each. The spatial and temporal scalers are
-  made for Metal 3.
+- **MetalFX's spatial scaler is a Metal 4 one** and runs in the frame's own command buffer, between two passes that
+  order it with a fence. Where MetalFX makes no Metal 4 one, a Metal 3 one runs in a Metal 3 command buffer and the
+  queue waits for it. The temporal scaler (DLSS) is always run that way.
 - **Render, clear and resolve passes wait before all stages and update their fences after all of them.** With the fences
   of single stages, Metal 4 hung an M2 in my DXMT fork. Vertex work can overlap the previous pass less than on Metal 3.
 - A Metal 4 command buffer can't signal or wait for an event inside, so a chunk has one more command buffer for each.
@@ -154,7 +155,7 @@ All of it is Direct3D 11 work, and none of it has a switch:
 | 1.3 | name every resource of every pass with `useResource` |
 | 1.4 | load and store depth and stencil planes no draw uses, or add staging memory to command buffers one by one |
 | 1.5, 1.6 | look up more than a pass number to see what a pass used, or walk unchanged views and samplers |
-| 1.7 | encode through Metal 3, except presents and MetalFX |
+| 1.7 | encode through Metal 3, except presents and MetalFX's temporal scaler |
 
 ## The build
 

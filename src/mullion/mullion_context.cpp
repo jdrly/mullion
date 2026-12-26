@@ -1377,11 +1377,16 @@ ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, ui
       commands.encodeTo(encoder);
       encoder.endEncoding();
     };
-    // the scalers are Metal 3 ones, so on Metal 4 a Metal 3 command buffer runs them between the queue's work: events
-    // order it, and no fence passes from one queue to the other
+    // a Metal 4 queue runs a Metal 4 scaler in its own command buffer, ordered by the scaler's fence as on Metal 3. a
+    // Metal 3 one, as the temporal scaler always is here, runs in a Metal 3 command buffer between the queue's work:
+    // events order it, and no fence passes from one queue to the other
     auto upscale = [&](auto *data, auto &&encode) {
+      constexpr bool spatial = std::is_same_v<decltype(data), SpatialUpscaleData *>;
+      bool handoff = Metal4;
+      if constexpr (Metal4 && spatial)
+        handoff = !data->scaler->metal4();
       WMT::Fence fence;
-      if constexpr (!Metal4)
+      if (!handoff)
         fence = data->scaler->fence();
 
       scaler_boundary(false, "BeginScaler", [&](BlitChain &commands) {
@@ -1390,16 +1395,19 @@ ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, ui
           commands.updateFence(fence);
       });
 
+      if constexpr (!Metal4 || spatial)
+        if (!handoff)
+          encode(cmdbuf, fence);
       if constexpr (Metal4) {
-        if (auto metal3 = queue_.Metal3CommandBuffer()) {
-          cmdbuf.BeginMetal3(metal3);
-          encode(metal3, fence);
-          cmdbuf.WaitShown(cmdbuf.CommitMetal3(metal3));
-        } else {
-          ERR("Metal gave no Metal 3 command buffer: a frame goes without its upscale");
+        if (handoff) {
+          if (auto metal3 = queue_.Metal3CommandBuffer()) {
+            cmdbuf.BeginMetal3(metal3);
+            encode(metal3, fence);
+            cmdbuf.WaitShown(cmdbuf.CommitMetal3(metal3));
+          } else {
+            ERR("Metal gave no Metal 3 command buffer: a frame goes without its upscale");
+          }
         }
-      } else {
-        encode(cmdbuf, fence);
       }
 
       scaler_boundary(true, "EndScaler", [&](BlitChain &commands) {
@@ -1815,7 +1823,7 @@ ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, ui
     }
     case EncoderType::SpatialUpscale: {
       auto data = static_cast<SpatialUpscaleData *>(current);
-      upscale(data, [&](WMT::CommandBuffer target, WMT::Fence fence) {
+      upscale(data, [&](auto &target, WMT::Fence fence) {
         target.encodeSpatialScale(data->scaler->scaler(), data->backbuffer, data->upscaled, fence);
       });
       data->~SpatialUpscaleData();

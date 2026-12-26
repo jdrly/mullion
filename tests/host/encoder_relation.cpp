@@ -1,8 +1,9 @@
 // contract: a clear that a render pass doesn't take whole stays an encoder of its own, before every pass that waits for
 // it, whichever of its planes the pass took (ArgumentEncodingContext::checkEncoderRelation); and an encoder's commands
 // go to Metal in one call: its waits, its bindings, its marshals, what the pass recorded and its updates, in that order
-// (ArgumentEncodingContext::flushCommands). the functions are the library's, and only the bridge and what they and the
-// context's constructor call are fakes here: the linker drops the rest
+// (ArgumentEncodingContext::flushCommands); and a MetalFX scaler comes between the passes that order it, in a command
+// buffer of its own kind: on a Metal 4 queue only a Metal 3 one is handed to Metal 3. the functions are the library's,
+// and only the bridge and what they and the context's constructor call are fakes here: the linker drops the rest
 #include <windows.h>
 // mullion_diag.hpp's, which only a Windows compiler knows
 BOOL QueryPerformanceFrequency(LARGE_INTEGER *);
@@ -19,6 +20,12 @@ DWORD GetCurrentThreadId();
   std::printf("failed: line %d: %s\n", __LINE__, #what), std::exit(1)
 
 static constexpr obj_handle_t kFences = 1000;
+// a scaler's, and its fence
+static constexpr obj_handle_t kScaler = 50, kScalerFence = 51, kMetal3Buffer = 60;
+// what the queues get in order: "[" and "]" around an encoder's commands, each command buffer's commit, the events and
+// the scaler with its fence
+static std::string events;
+static bool metal3_buffers = false;
 
 void
 NSObject_retain(obj_handle_t) {}
@@ -62,7 +69,9 @@ static constexpr uint32_t kRecordedVertices = 7;
 static std::string
 Commands(unsigned stream, const wmtcmd_base *head) {
   std::string line;
-  auto fence = [&](const char *name, obj_handle_t fence) { line += name + std::to_string(fence - kFences) + ' '; };
+  auto fence = [&](const char *name, obj_handle_t fence) {
+    line += name + (fence == kScalerFence ? "Scaler" : std::to_string(fence - kFences)) + ' ';
+  };
   for (auto cmd = head; cmd; cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
     if (stream == WMTMetal4Render)
       switch (WMTRenderCommandType(cmd->type)) {
@@ -151,6 +160,7 @@ Record(obj_handle_t encoder, bool metal4, unsigned stream, const wmtcmd_base *he
   auto &open = encoders.at(encoder - 1);
   EXPECT(open.metal4 == metal4 && !open.ended);
   open.calls.push_back({stream, head, Commands(stream, head)});
+  events += "[" + open.calls.back().commands + "] ";
 }
 
 obj_handle_t
@@ -185,14 +195,19 @@ MTLResidencySet_commit(obj_handle_t) {}
 void
 MTLResidencySet_requestResidency(obj_handle_t) {}
 void
-MTL4CommandQueue_event(obj_handle_t, obj_handle_t, uint64_t, bool) {}
-// no Metal 3 command buffer, so a present ends with the encoder that passes its fences on
+MTL4CommandQueue_event(obj_handle_t, obj_handle_t, uint64_t, bool wait) {
+  events += wait ? "queue-wait " : "queue-signal ";
+}
+// but for the scalers', no Metal 3 command buffer, so a present ends with the encoder that passes its fences on
 obj_handle_t
 MTLCommandQueue_commandBuffer(obj_handle_t) {
-  return 0;
+  return metal3_buffers ? kMetal3Buffer : 0;
 }
 void
-MTLCommandBuffer_encodeSignalEvent(obj_handle_t, obj_handle_t, uint64_t) {}
+MTLCommandBuffer_encodeSignalEvent(obj_handle_t buffer, obj_handle_t, uint64_t) {
+  if (buffer == kMetal3Buffer)
+    events += "metal3-signal ";
+}
 obj_handle_t
 MTL4CommandBuffer_new(
     obj_handle_t, obj_handle_t, obj_handle_t, uint64_t, obj_handle_t, struct WMTMetal4BindingCounts
@@ -200,7 +215,9 @@ MTL4CommandBuffer_new(
   return 1;
 }
 void
-MTL4CommandBuffer_commit(obj_handle_t) {}
+MTL4CommandBuffer_commit(obj_handle_t) {
+  events += "commit ";
+}
 obj_handle_t
 MTL4CommandBuffer_encoder(
     obj_handle_t, enum WMTMetal4Stream, const struct WMTRenderPassInfo *, struct WMTSampleBufferAttachmentInfo *
@@ -273,8 +290,9 @@ MTLCommandBuffer_sampledCommandEncoder(
   std::abort();
 }
 void
-MTLCommandBuffer_commit(obj_handle_t) {
-  std::abort();
+MTLCommandBuffer_commit(obj_handle_t buffer) {
+  EXPECT(buffer == kMetal3Buffer);
+  events += "metal3-commit ";
 }
 void
 MTLCommandBuffer_presentDrawable(obj_handle_t, obj_handle_t) {
@@ -293,8 +311,9 @@ MTLTexture_height(obj_handle_t) {
   std::abort();
 }
 void
-MTLCommandBuffer_encodeWaitForEvent(obj_handle_t, obj_handle_t, uint64_t) {
-  std::abort();
+MTLCommandBuffer_encodeWaitForEvent(obj_handle_t buffer, obj_handle_t, uint64_t) {
+  EXPECT(buffer == kMetal3Buffer);
+  events += "metal3-wait ";
 }
 void
 MTLCommandBuffer_pushDebugGroup(obj_handle_t, obj_handle_t) {
@@ -305,15 +324,25 @@ MTLCommandBuffer_popDebugGroup(obj_handle_t) {
   std::abort();
 }
 void
-MTLCommandBuffer_encodeSpatialScale(obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t) {
-  std::abort();
+MTLCommandBuffer_encodeSpatialScale(
+    obj_handle_t, obj_handle_t scaler, obj_handle_t, obj_handle_t, obj_handle_t fence
+) {
+  EXPECT(scaler == kScaler && (!fence || fence == kScalerFence));
+  events += fence ? "scale3-fenced " : "scale3 ";
+}
+void
+MTL4CommandBuffer_encodeSpatialScale(
+    obj_handle_t, obj_handle_t scaler, obj_handle_t, obj_handle_t, obj_handle_t fence
+) {
+  EXPECT(scaler == kScaler && fence == kScalerFence);
+  events += "scale4-fenced ";
 }
 void
 MTLCommandBuffer_encodeTemporalScale(
     obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t,
-    obj_handle_t, const struct WMTFXTemporalScalerProps *
+    obj_handle_t fence, const struct WMTFXTemporalScalerProps *
 ) {
-  std::abort();
+  events += fence ? "temporal3-fenced " : "temporal3 ";
 }
 
 namespace mullion {
@@ -361,10 +390,22 @@ void
 Texture::incRef() {}
 void
 Texture::decRef() {}
+// on the test's stack
+void
+SpatialScaler::incRef() {}
 void
 SpatialScaler::decRef() {}
+SpatialScaler::SpatialScaler(WMT::Device, const WMTFXSpatialScalerInfo &, bool metal4) :
+    metal4_(metal4),
+    scaler_(kScaler),
+    fence_(kScalerFence) {}
+void
+TemporalScaler::incRef() {}
 void
 TemporalScaler::decRef() {}
+TemporalScaler::TemporalScaler(WMT::Device, const WMTFXTemporalScalerInfo &, bool) :
+    scaler_(kScaler),
+    fence_(kScalerFence) {}
 void
 CommandQueue::Retain(uint64_t, Allocation *) {
   std::abort();
@@ -634,10 +675,10 @@ struct Chunk {
     return waits;
   }
 
-  // the commands of the one encoder it takes, on either queue
-  std::string
-  Flush(bool on_metal4) {
+  void
+  Encode(bool on_metal4) {
     encoders.clear();
+    events.clear();
     Submissions submissions;
     if (on_metal4) {
       Metal4Encoding encoding(*metal4, submissions);
@@ -646,6 +687,12 @@ struct Chunk {
       WMT::CommandBuffer cmdbuf{1};
       ctx.flushCommands(cmdbuf, 1, 1);
     }
+  }
+
+  // the commands of the one encoder it takes, on either queue
+  std::string
+  Flush(bool on_metal4) {
+    Encode(on_metal4);
     EXPECT(encoders.size() == 1 && encoders[0].ended && encoders[0].calls.size() == 1);
     auto &call = encoders[0].calls[0];
     // the links are in the chunk's memory, which is there until the next chunk is encoded
@@ -769,12 +816,55 @@ Streams(bool metal4) {
   }
 }
 
+// what a chunk of one upscale gives the queues
+static void
+Scalers() {
+  Chunk chunk;
+  metal3_buffers = true;
+  const std::string handed = "commit queue-signal metal3-wait ", back = "metal3-signal metal3-commit queue-wait ";
+  auto expect = [&](int line, bool on_metal4, FenceSet waits, EncoderId id, const std::string &fence,
+                    const std::string &scale) {
+    chunk.Encode(on_metal4);
+    Expect(
+        line, events,
+        "[" + Waits(waits) + (fence.empty() ? "" : "update" + fence) + "] " + scale + "[" +
+            (fence.empty() ? "" : "wait" + fence) + Fence("update", id) + "] " +
+            (on_metal4 ? "commit queue-signal " : "")
+    );
+    chunk.ctx.$$setEncodingContext(1, 0);
+  };
+  auto spatial = [&](int line, bool on_metal4, bool metal4, const std::string &fence, const std::string &scale) {
+    SpatialScaler scaler({1}, {}, metal4);
+    auto data = chunk.Begin<SpatialUpscaleData>(EncoderType::SpatialUpscale);
+    data->scaler = &scaler;
+    auto id = data->id;
+    auto waits = chunk.End();
+    expect(line, on_metal4, waits, id, fence, scale);
+  };
+  // one queue has all of it, in one command buffer
+  spatial(__LINE__, true, true, "Scaler ", "scale4-fenced ");
+  spatial(__LINE__, false, false, "Scaler ", "scale3-fenced ");
+  // two queues, with events and no fence between them
+  spatial(__LINE__, true, false, "", handed + "scale3 " + back);
+  for (bool on_metal4 : {true, false}) {
+    TemporalScaler scaler({1}, {});
+    auto data = chunk.Begin<TemporalUpscaleData>(EncoderType::TemporalUpscale);
+    data->scaler = &scaler;
+    auto id = data->id;
+    auto waits = chunk.End();
+    expect(__LINE__, on_metal4, waits, id, on_metal4 ? "" : "Scaler ",
+           on_metal4 ? handed + "temporal3 " + back : "temporal3-fenced ");
+  }
+  metal3_buffers = false;
+}
+
 int
 main() {
   auto &queue = reinterpret_cast<CommandQueue &>(queue_storage);
   auto arguments = new (&Arguments(queue)) ArgumentBuffers({{1}, WMTResourceStorageModeShared, true, nullptr});
   for (bool metal4 : {true, false})
     Streams(metal4);
+  Scalers();
   std::destroy_at(arguments);
   for (unsigned plane : {kDepth, kStencil}) {
     {
