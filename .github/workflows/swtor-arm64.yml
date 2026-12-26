@@ -449,9 +449,14 @@ jobs:
           gh release upload "$RELEASE" "$NAME" --clobber
           gh release upload "$RELEASE" "$NAME.sha256"
 
-          # the 30 newest archives stay, and the protected ones, each with its .sha256
-          gh api -H "Accept: application/vnd.github.raw+json" "repos/$GH_REPO/contents/.github/swtor-arm64/protected-pins.txt?ref=$COMMIT" |
-            sed -nE 's/^([0-9a-f]{40})$/mullion-swtor-arm64-\1.tar.xz/p' >"$RUNNER_TEMP/protected"
+          # the 30 newest archives stay, and the protected ones, each with its .sha256. the branch's own list, not this
+          # commit's: a pin may have come since. one that can't be read whole deletes nothing
+          gh api -H "Accept: application/vnd.github.raw+json" "repos/$GH_REPO/contents/.github/swtor-arm64/protected-pins.txt?ref=swtor-arm64" >"$RUNNER_TEMP/pins"
+          if [[ ! -s $RUNNER_TEMP/pins ]] || grep -nvE '^(#.*|[0-9a-f]{40})?$' "$RUNNER_TEMP/pins"; then
+            echo "::error::can't read protected-pins.txt: nothing is deleted"
+            exit 1
+          fi
+          sed -nE 's/^([0-9a-f]{40})$/mullion-swtor-arm64-\1.tar.xz/p' "$RUNNER_TEMP/pins" >"$RUNNER_TEMP/protected"
           list
           { grep -E $'\tmullion-swtor-arm64-[0-9a-f]{40}\\.tar\\.xz$' "$RUNNER_TEMP/assets" || true; } | sort -r | tail -n +31 | cut -f3 |
             { grep -vxFf "$RUNNER_TEMP/protected" || true; } >"$RUNNER_TEMP/old"
