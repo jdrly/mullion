@@ -1497,14 +1497,14 @@ public:
   }
 
   Reference<FXSpatialScaler>
-  newSpatialScaler(const WMTFXSpatialScalerInfo &info) {
-    return Reference<FXSpatialScaler>(MTLDevice_newSpatialScaler(handle, &info));
+  newSpatialScaler(const WMTFXSpatialScalerInfo &info, WMTFXSpatialScalerUsage &usage) {
+    return Reference<FXSpatialScaler>(MTLDevice_newSpatialScaler(handle, &info, &usage));
   }
 
   // a scaler Metal 4 command buffers encode (MTL4FXSpatialScaler); empty where the device has none
   Reference<FXSpatialScaler>
-  newSpatialScaler4(const WMTFXSpatialScalerInfo &info) {
-    return Reference<FXSpatialScaler>(MTLDevice_newSpatialScaler4(handle, &info));
+  newSpatialScaler4(const WMTFXSpatialScalerInfo &info, WMTFXSpatialScalerUsage &usage) {
+    return Reference<FXSpatialScaler>(MTLDevice_newSpatialScaler4(handle, &info, &usage));
   }
 
   Reference<FXTemporalScaler>

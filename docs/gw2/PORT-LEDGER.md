@@ -41,3 +41,4 @@ git log --oneline 08d5d969..ab376dd6 -- src/mullion src/winemetal src/airconv sr
 
 | Change | `swtor-arm64` | `nw-on-mac` |
 |---|---|---|
+| [#705](https://github.com/jdrly/gw2-on-mac/issues/705) Mullion: Move D3D11 spatial MetalFX scaling onto native MTL4CommandQueue | not needed: D3D12 uses its own scaler path | not needed: D3D12 uses its own scaler path |

@@ -1912,7 +1912,15 @@ struct WMTFXSpatialScalerInfo {
 
 WINEMETAL_API obj_handle_t MTLDevice_newTemporalScaler(obj_handle_t device, const struct WMTFXTemporalScalerInfo *info);
 
-WINEMETAL_API obj_handle_t MTLDevice_newSpatialScaler(obj_handle_t device, const struct WMTFXSpatialScalerInfo *info);
+// what a spatial scaler needs its textures made with (MTLFXSpatialScalerBase colorTextureUsage, outputTextureUsage)
+struct WMTFXSpatialScalerUsage {
+  enum WMTTextureUsage color;
+  enum WMTTextureUsage output;
+};
+
+WINEMETAL_API obj_handle_t MTLDevice_newSpatialScaler(
+    obj_handle_t device, const struct WMTFXSpatialScalerInfo *info, struct WMTFXSpatialScalerUsage *usage
+);
 
 struct WMTFXTemporalScalerProps {
   uint32_t input_content_width;
@@ -2065,7 +2073,9 @@ MTLCommandBuffer_encodeFrameInterpolation(
 );
 
 /* MetalFX for Metal 4 command buffers (MTL4FXSpatialScaler): 0 where the device has none */
-WINEMETAL_API obj_handle_t MTLDevice_newSpatialScaler4(obj_handle_t device, const struct WMTFXSpatialScalerInfo *info);
+WINEMETAL_API obj_handle_t MTLDevice_newSpatialScaler4(
+    obj_handle_t device, const struct WMTFXSpatialScalerInfo *info, struct WMTFXSpatialScalerUsage *usage
+);
 
 WINEMETAL_API void MTL4CommandBuffer_encodeSpatialScale(
     obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence

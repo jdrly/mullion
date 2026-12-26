@@ -1,10 +1,13 @@
 // contract: a D3D11 chunk's work on the Metal 4 queue and its presents on the Metal 3 one run in the order the
 // application gave them, whichever of them fails; no command buffer goes before the GPU is done with it; and the queue
-// waits for a present only before it writes what the present reads (mullion_metal4.hpp). the bridge is a fake here: two
-// queues that run command buffers, signals and waits one at a time, each only once what it waits for has come
+// waits for a present only before it writes what the present reads (mullion_metal4.hpp). a spatial scaler for that
+// queue is a Metal 4 one, or a Metal 3 one that says so where MetalFX makes none, and lives as long as a chunk holds it
+// (mullion_scaler.hpp). the bridge is a fake here: two queues that run command buffers, signals and waits one at a
+// time, each only once what it waits for has come
 #include "../../src/mullion/mullion_metal4.hpp"
 #include "log/log.hpp"
 #include "mullion_heartbeat.hpp"
+#include "mullion_scaler.hpp"
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -54,7 +57,10 @@ static obj_handle_t watched = 0;
 static std::vector<uint64_t> signals;
 // what this Metal has
 static bool family = true, queue = true, sets_on_queue = false;
-static int events_left = 1000;
+static int events_left = 1000, fences_left = 1000;
+// what its MetalFX makes: scalers of Metal 3 and of Metal 4
+static bool scalers3 = true, scalers4 = true;
+static std::string asked;
 
 static obj_handle_t
 Make() {
@@ -155,7 +161,35 @@ MTLDevice_newSharedEvent(obj_handle_t) {
 }
 obj_handle_t
 MTLDevice_newFence(obj_handle_t) {
-  return Make();
+  return fences_left-- > 0 ? Make() : 0;
+}
+bool
+MTLDevice_supportsFXSpatialScaler(obj_handle_t) {
+  return scalers3;
+}
+obj_handle_t
+MTLDevice_newSpatialScaler(
+    obj_handle_t, const struct WMTFXSpatialScalerInfo *, struct WMTFXSpatialScalerUsage *usage
+) {
+  asked += '3';
+  *usage = {WMTTextureUsageShaderRead, WMTTextureUsageShaderWrite};
+  return scalers3 ? Make() : 0;
+}
+obj_handle_t
+MTLDevice_newSpatialScaler4(
+    obj_handle_t, const struct WMTFXSpatialScalerInfo *, struct WMTFXSpatialScalerUsage *usage
+) {
+  asked += '4';
+  *usage = {WMTTextureUsageShaderRead, WMTTextureUsageRenderTarget};
+  return scalers4 ? Make() : 0;
+}
+void
+MTL4CommandBuffer_encodeSpatialScale(
+    obj_handle_t handle, obj_handle_t scaler, obj_handle_t, obj_handle_t, obj_handle_t fence
+) {
+  std::lock_guard lock(fake);
+  EXPECT(Lives(scaler) && Lives(fence) && !buffers.at(handle).committed);
+  buffers.at(handle).work += "x";
 }
 uint64_t
 MTLDevice_queryTimestampFrequency(obj_handle_t) {
@@ -606,11 +640,62 @@ Threads() {
   finish.join();
 }
 
+static void
+Scalers() {
+  auto make = [](bool metal4) { return asked.clear(), SpatialScaler::Create({kDevice}, {}, metal4); };
+  auto live = references.size();
+  {
+    auto native = make(true);
+    EXPECT(native && native->metal4() && native->scaler() && native->fence() && asked == "4");
+    EXPECT(native->colorUsage() == WMTTextureUsageShaderRead && native->outputUsage() == WMTTextureUsageRenderTarget);
+    // a Metal 3 queue never gets a Metal 4 one
+    auto legacy = make(false);
+    EXPECT(legacy && !legacy->metal4() && asked == "3" && legacy->outputUsage() == WMTTextureUsageShaderWrite);
+    // Metal 3's scalers aren't asked about where Metal 4 has one
+    scalers3 = false;
+    EXPECT(make(true)->metal4() && asked == "4");
+    EXPECT(!make(false) && asked.empty());
+    scalers3 = true, scalers4 = false;
+    auto fallback = make(true);
+    EXPECT(fallback && !fallback->metal4() && asked == "43" && fallback->outputUsage() == WMTTextureUsageShaderWrite);
+    scalers3 = false;
+    EXPECT(!make(true) && asked == "4");
+    scalers3 = scalers4 = true;
+    // a scaler without its fence is none
+    fences_left = 0;
+    EXPECT(!make(false) && !make(true) && asked == "43");
+    fences_left = 1000;
+  }
+  EXPECT(references.size() == live);
+
+  // the cache drops a scaler that a chunk still holds, as its commands do until the GPU is done with it
+  Queue queue;
+  Submissions chunk;
+  auto cached = make(true);
+  auto held = cached;
+  auto scaler = held->scaler().handle, fence = held->fence().handle;
+  ran.clear();
+  {
+    Metal4Encoding encoding(*queue.metal4, chunk);
+    Encode(encoding, "a");
+    encoding.encodeSpatialScale(held->scaler(), {}, {}, held->fence());
+    Encode(encoding, "b");
+    cached = nullptr;
+    queue.Finish(encoding);
+  }
+  EXPECT(chunk.cmdbufs.size() == 1 && !chunk.cmdbufs[0].handoff && Lives(scaler) && Lives(fence));
+  queue.Wait(chunk, 1);
+  EXPECT(ran == "axb");
+  held = nullptr;
+  EXPECT(!Lives(scaler) && !Lives(fence));
+}
+
 int
 main() {
   Slots();
   Times();
   FallsBack();
+  Scalers();
   Groups();
   for (bool first : {false, true}) {
     metal4_first = first;

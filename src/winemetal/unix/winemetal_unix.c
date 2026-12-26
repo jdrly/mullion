@@ -2220,6 +2220,16 @@ CREATES(_MTLDevice_newTemporalScaler)(void *obj) {
   return STATUS_SUCCESS;
 }
 
+// of a Metal 3 or a Metal 4 one, which both have these
+static struct WMTFXSpatialScalerUsage
+spatial_scaler_usage(id scaler) {
+  struct WMTFXSpatialScalerUsage usage = {
+      .color = (enum WMTTextureUsage)[(id<MTLFXSpatialScaler>)scaler colorTextureUsage],
+      .output = (enum WMTTextureUsage)[(id<MTLFXSpatialScaler>)scaler outputTextureUsage],
+  };
+  return usage;
+}
+
 static NTSTATUS
 CREATES(_MTLDevice_newSpatialScaler)(void *obj) {
   struct unixcall_mtldevice_newfxspatialscaler *params = obj;
@@ -2234,6 +2244,7 @@ CREATES(_MTLDevice_newSpatialScaler)(void *obj) {
   if (info->hdr)
     desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
   params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:(id<MTLDevice>)params->device];
+  params->usage = spatial_scaler_usage((id)params->ret);
   [desc release];
   return STATUS_SUCCESS;
 }
@@ -2301,6 +2312,7 @@ static NTSTATUS
 CREATES(_MTLDevice_newSpatialScaler4)(void *obj) {
   struct unixcall_mtldevice_newfxspatialscaler *params = obj;
   params->ret = NULL_OBJECT_HANDLE;
+  params->usage = spatial_scaler_usage(nil);
   if (@available(macOS 26.0, *)) {
     id<MTLDevice> device = (id<MTLDevice>)params->device;
     const struct WMTFXSpatialScalerInfo *info = params->info.ptr;
@@ -2325,6 +2337,7 @@ CREATES(_MTLDevice_newSpatialScaler4)(void *obj) {
     if (info->hdr)
       desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
     params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:device compiler:compiler];
+    params->usage = spatial_scaler_usage((id)params->ret);
     [desc release];
     [compiler release];
   }

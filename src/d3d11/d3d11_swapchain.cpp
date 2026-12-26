@@ -549,12 +549,14 @@ public:
       presenter->upscaleOutputSize(desc.Width, desc.Height, width, height);
       Com<D3D11ResourceCommon> upscaled;
       Rc<SpatialScaler> scaler;
-      if (HRESULT hr = MakeUpscaler(backbuffer_desc, backbuffers[0]->texture()->pixelFormat(), width, height, upscaled,
-                                    scaler);
-          FAILED(hr))
+      // without a scaler, which MetalFX may refuse for the size of a minimized window, the presenter
+      // stretches the frame
+      if (HRESULT hr = MakeUpscaler(backbuffer_desc, *backbuffers[0]->texture(), width, height, upscaled, scaler);
+          FAILED(hr) && scaler)
         return hr;
       upscaled_backbuffer_ = std::move(upscaled);
       metalfx_scaler = std::move(scaler);
+      refused_width_ = refused_height_ = 0;
     }
 
     desc_ = desc;
@@ -620,31 +622,34 @@ public:
     return S_OK;
   };
 
-  // the MetalFX scaler of buffers of `desc` to `width` x `height`, and the texture it upscales into
+  // the MetalFX scaler of `input`, a buffer of `desc`, to `width` x `height`, and the texture it upscales into.
+  // `scaler` stays null where MetalFX makes none
   HRESULT
   MakeUpscaler(
-      const D3D11_TEXTURE2D_DESC1 &desc, WMTPixelFormat format, UINT width, UINT height,
+      const D3D11_TEXTURE2D_DESC1 &desc, const Texture &input, UINT width, UINT height,
       Com<D3D11ResourceCommon> &upscaled, Rc<SpatialScaler> &scaler
   ) {
-    D3D11_TEXTURE2D_DESC1 upscaled_desc = desc;
-    upscaled_desc.Width = width;
-    upscaled_desc.Height = height;
-    upscaled_desc.ArraySize = 1;
-    if (HRESULT hr = mullion::CreateDeviceTexture2D(
-            device_, &upscaled_desc, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&upscaled)
-        );
-        FAILED(hr))
-      return hr;
     WMTFXSpatialScalerInfo info{};
     info.input_height = desc.Height;
     info.input_width = desc.Width;
     info.output_height = height;
     info.output_width = width;
-    info.color_format = format;
-    info.output_format = upscaled->texture()->pixelFormat();
-    scaler = new SpatialScaler(device_->GetMTLDevice(), info);
-    D3D11_ASSERT(scaler && "otherwise metalfx failed to initialize");
-    return S_OK;
+    info.color_format = input.pixelFormat();
+    info.output_format = input.pixelFormat();
+    scaler =
+        SpatialScaler::Create(device_->GetMTLDevice(), info, device_->GetMullionDevice().queue().UsesMetal4());
+    if (!scaler || scaler->colorUsage() & ~input.usage()) {
+      WARN("MetalFX made no scaler for the frame from ", desc.Width, "x", desc.Height, " to ", width, "x", height);
+      scaler = nullptr;
+      return E_FAIL;
+    }
+    D3D11_TEXTURE2D_DESC1 upscaled_desc = desc;
+    upscaled_desc.Width = width;
+    upscaled_desc.Height = height;
+    upscaled_desc.ArraySize = 1;
+    return mullion::CreateDeviceTexture2D(
+        device_, &upscaled_desc, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&upscaled), scaler->outputUsage()
+    );
   }
 
   // the refresh rate of a monitor's current mode as Wine reports it, which a sync interval counts (as the screen has it:
@@ -702,13 +707,16 @@ public:
         return;
       UINT width = upscaled_backbuffer_->texture()->width(), height = upscaled_backbuffer_->texture()->height();
       if (!presenter->upscaleOutputSize(desc_.Width, desc_.Height, width, height) ||
-          (width == upscaled_backbuffer_->texture()->width() && height == upscaled_backbuffer_->texture()->height()))
+          (width == upscaled_backbuffer_->texture()->width() && height == upscaled_backbuffer_->texture()->height()) ||
+          (width == refused_width_ && height == refused_height_))
         return;
       Com<D3D11ResourceCommon> upscaled;
       Rc<SpatialScaler> scaler;
-      if (FAILED(MakeUpscaler(backbuffer_desc_, backbuffers_[0]->texture()->pixelFormat(), width, height, upscaled,
-                              scaler)))
+      if (FAILED(MakeUpscaler(backbuffer_desc_, *backbuffers_[0]->texture(), width, height, upscaled, scaler))) {
+        if (!scaler)
+          refused_width_ = width, refused_height_ = height;
         return;
+      }
       upscaled_backbuffer_ = std::move(upscaled);
       metalfx_scaler = std::move(scaler);
       ApplyLayerProps();
@@ -983,11 +991,13 @@ public:
       chunk->emitcc([
         this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
         sync_state = SyncFrame(++presentation_count_),
-        upscaled = upscaled_backbuffer_->texture(),
+        upscaled = upscaled_backbuffer_ ? upscaled_backbuffer_->texture() : Rc<Texture>(),
         scaler = this->metalfx_scaler, state = presenter->synchronizeLayerProperties(),
         occluded = window_occluded
       ](ArgumentEncodingContext &ctx) mutable {
-        if (!occluded) {
+        if (!occluded && !scaler) {
+          ctx.present(backbuffer, eye, presenter, vsync_duration, std::move(state));
+        } else if (!occluded) {
           auto &scaler_info = ctx.currentFrameStatistics().last_scaler_info;
           scaler_info.type = ScalerType::Spatial;
           scaler_info.input_width = backbuffer->width();
@@ -1289,6 +1299,8 @@ private:
 
   std::conditional<EnableMetalFX, Rc<SpatialScaler>, std::monostate>::type metalfx_scaler;
   std::conditional<EnableMetalFX, Com<D3D11ResourceCommon>, std::monostate>::type upscaled_backbuffer_;
+  // the last size of the layer MetalFX made no scaler to, which isn't asked for again every frame
+  UINT refused_width_ = 0, refused_height_ = 0;
   float scale_factor = 1.0;
 };
 
@@ -1329,7 +1341,9 @@ CreateSwapChain(
   bool upscales_frame = hWnd && env::getEnvVar("MULLION_METALFX_SPATIAL_SWAPCHAIN") == "1";
   bool upscales_scene =
       hWnd && !upscales_frame && Config::getInstance().getOption<bool>("d3d11.metalSpatialUpscale", false);
-  if ((upscales_frame || upscales_scene) && !pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
+  // that says what MetalFX has for Metal 3: a Metal 4 queue's scaler is asked for when it is made
+  if ((upscales_frame || upscales_scene) && !pDevice->GetMullionDevice().queue().UsesMetal4() &&
+      !pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
     WARN("MetalFX spatial scaler is not supported on this device");
     upscales_frame = upscales_scene = false;
   }

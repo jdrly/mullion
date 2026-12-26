@@ -300,6 +300,12 @@ public:
   */
   void CommitCurrentChunk();
 
+  // whether the chunks go to a Metal 4 queue, for as long as this lives
+  bool
+  UsesMetal4() const {
+    return metal4_ != nullptr;
+  }
+
   // of the encode thread
   WMT::CommandBuffer
   Metal3CommandBuffer() {

@@ -282,6 +282,7 @@ struct unixcall_mtldevice_newfxspatialscaler {
   obj_handle_t device;
   struct WMTConstMemoryPointer info;
   obj_handle_t ret;
+  struct WMTFXSpatialScalerUsage usage;
 };
 
 struct unixcall_mtlcommandbuffer_temporal_scale {
