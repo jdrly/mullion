@@ -34,7 +34,7 @@ TextureView::incRef() {
 
 void
 TextureView::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+  if (refcount_.fetch_sub(1u, std::memory_order_acq_rel) == 1u)
     delete this;
 };
 
@@ -471,7 +471,7 @@ void Texture::incRef(){
 };
 
 void Texture::decRef(){
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+  if (refcount_.fetch_sub(1u, std::memory_order_acq_rel) == 1u)
     delete this;
 };
 
@@ -490,7 +490,7 @@ RenamableTexturePool::incRef() {
 
 void
 RenamableTexturePool::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+  if (refcount_.fetch_sub(1u, std::memory_order_acq_rel) == 1u)
     delete this;
 };
 

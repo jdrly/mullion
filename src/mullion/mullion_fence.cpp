@@ -33,7 +33,7 @@ Fence::incRef() {
 
 void
 Fence::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+  if (refcount_.fetch_sub(1u, std::memory_order_acq_rel) == 1u)
     delete this;
 };
 

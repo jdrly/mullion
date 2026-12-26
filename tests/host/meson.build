@@ -64,6 +64,36 @@ test('host_residency', executable('host_residency', ['residency.cpp', '../../src
      # log.hpp's, which only a Windows compiler knows
      cpp_args : ['-D__cdecl=', '-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# parts of Direct3D 11's context, which only a Windows compiler takes whole
+d3d11_parts = custom_target(input : ['d3d11_parts.py', '../../src/d3d11/d3d11_context_impl.cpp'],
+                            output : 'd3d11_parts.hpp',
+                            command : [find_program('python3', native : true), '-I', '@INPUT0@', '@INPUT1@', '@OUTPUT@'])
+# which copies go before the open render pass (d3d11_context_impl.cpp)
+test('host_hoisted_copies', executable('host_hoisted_copies', ['hoisted_copies.cpp', d3d11_parts],
+                                       override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# a texture's first contents reach Metal also where an upload runs out of room (mullion_resource_initializer.hpp), with
+# the bridge faked as far as these call it: what else the sources need goes with their unused functions
+test('host_resource_initializer', executable('host_resource_initializer',
+     ['resource_initializer.cpp', '../../src/mullion/mullion_format.cpp', '../../src/mullion/mullion_allocation.cpp',
+      '../../src/mullion/mullion_residency.cpp'],
+     include_directories : [mullion_include_path, mullion_native_include_path,
+                            include_directories('../../src/mullion', '../../src/winemetal', '../../src/util')],
+     # log.hpp's, which only a Windows compiler knows; vptr checks would name types of the functions that go
+     cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers', '-fno-sanitize=vptr'],
+     link_args : ['-Wl,-dead_strip'], dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# the last reference to an allocation sees what other threads wrote before they dropped theirs (mullion_allocation.hpp)
+test('host_allocation_refs', executable('host_allocation_refs',
+     ['allocation_refs.cpp', '../../src/mullion/mullion_allocation.cpp'],
+     include_directories : include_directories('../../src/util'), dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# a block Metal refused a staging ring leaves room for nothing (mullion_ring_bump_allocator.hpp), with the bridge faked
+test('host_staging_ring', executable('host_staging_ring', ['staging_ring.cpp', '../../src/mullion/mullion_residency.cpp'],
+     include_directories : [mullion_native_include_path,
+                            include_directories('../../src/mullion', '../../src/winemetal', '../../src/util')],
+     # log.hpp's, which only a Windows compiler knows
+     cpp_args : ['-D__cdecl=', '-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # D3D11's Metal 4 queue and the presents it hands to Metal 3 (mullion_metal4.hpp), with the bridge faked
 test('host_metal4', executable('host_metal4',
      ['metal4.cpp', '../../src/mullion/mullion_metal4.cpp', '../../src/mullion/mullion_residency.cpp'],
@@ -211,6 +241,14 @@ test('host_sha1', executable('host_sha1', 'sha1.cpp', '../../src/util/sha1/sha1.
                            include_directories : include_directories('../../src/util'), override_options : ['cpp_std=c++20'],
                            native : true), suite : 'host')
 test('host_diag_profile', find_program('python3', native : true), args : files('diag.py'), suite : 'host')
+test('host_diag_statistics', find_program('python3', native : true), args : files('diag_statistics.py'), suite : 'host')
+# a profile's snapshots of the GPU driver's statistics, read once a second on a thread of its own (mullion_diag.hpp),
+# with the bridge faked
+test('host_diag_background', executable('host_diag_background', 'diag_background.cpp',
+     include_directories : [mullion_native_include_path, include_directories('../../src/winemetal', '../../src/util')],
+     # log.hpp's, which only a Windows compiler knows
+     cpp_args : ['-D__cdecl=', '-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_mutate', find_program('python3', native : true), args : files('mutate.py'), suite : 'host')
 test('host_install', find_program('python3', native : true),
      args : files('install.py') + [meson.project_source_root() / 'install.sh'], suite : 'host')

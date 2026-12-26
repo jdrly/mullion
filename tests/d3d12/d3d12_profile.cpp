@@ -516,11 +516,11 @@ main(int argc, char **argv) {
     std::map<Key, std::array<UINT64, 4>> calibrations;
     std::vector<std::vector<std::string>> passes, presents, targets;
     std::map<std::string, UINT> frame_counts;
-    UINT files = 0, clocks = 0, spans = 0, statistics = 0, totals = 0, made = 0;
+    UINT files = 0, clocks = 0, spans = 0, totals = 0, made = 0;
     // the bridge's calls a 'unix' record counts, each named once before (mullion_diag.hpp's Calls)
     std::set<UINT64> named;
     std::map<UINT64, UINT> list_counts;
-    UINT64 last_frame = 0, held_began = ~UINT64(0), held_took = 0;
+    UINT64 last_frame = 0, last_statistics = 0, held_began = ~UINT64(0), held_took = 0;
     for (auto &entry : std::filesystem::directory_iterator(directory)) {
       if (entry.path().extension() != ".diag")
         continue;
@@ -555,12 +555,18 @@ main(int argc, char **argv) {
           passes.push_back(row);
         } else if (row[0] == "target") {
           targets.push_back(row);
-        } else if (row[0] == "gpu") {
-          // the driver's statistics at the frame's end, name=value each
-          statistics++;
-          for (size_t i = 1; i < row.size(); i++)
+        } else if (row[0] == "gpu" && expect(row.size() >= 4, "malformed statistics")) {
+          // a snapshot of the driver's statistics, about once a second and not at each frame: when it was taken, how long
+          // that took and whether the driver answered, then name=value each. a short run may have none
+          expect(row[1].starts_with("at=") && row[2].starts_with("took=") && row[3].starts_with("valid="),
+                 "statistics without their time");
+          auto taken = number(row[1].substr(3));
+          expect(!last_statistics || taken > last_statistics + 900'000'000, "statistics read more than once a second");
+          last_statistics = taken;
+          for (size_t i = 4; i < row.size(); i++)
             if (auto at = row[i].find('='); expect(at && at != row[i].npos, "malformed statistic %s", row[i].c_str()))
-              number(row[i].substr(at + 1));
+              // the driver may give a fraction
+              expect(at + 1 < row[i].size(), "statistic %s without a value", row[i].c_str());
         } else if (row[0] == "call" && expect(row.size() == 3 && !row[2].empty(), "malformed call")) {
           expect(named.insert(number(row[1])).second, "call %s named twice", row[1].c_str());
         } else if (row[0] == "unix") {
@@ -620,7 +626,7 @@ main(int argc, char **argv) {
         expect(number(row[3]) < held_began || number(row[3]) >= signaled,
                "command buffer committed ahead of a Wait's fence");
       expect(presents.size() == frames + 2 * concurrent_frames && frame_counts.size() == 2, "presents missing");
-      expect(statistics == presents.size() && totals == presents.size(), "frames without GPU statistics or call totals");
+      expect(totals == presents.size(), "frames without call totals");
       if (!presents.empty()) {
         const auto queue = presents.front()[1];
         expect(frame_counts[queue] == frames + concurrent_frames, "main queue presents misattributed");

@@ -4254,7 +4254,9 @@ CREATES(_MTLDevice_newEvent)(void *obj) {
 static NTSTATUS
 _MTLBuffer_updateContents(void *obj) {
   struct unixcall_mtlbuffer_updatecontents *params = obj;
-  memcpy((void *)((char *)[(id<MTLBuffer>)params->buffer contents] + params->offset), params->data.ptr, params->length);
+  void *dst = [(id<MTLBuffer>)params->buffer contents];
+  if (dst)
+    memcpy((char *)dst + params->offset, params->data.ptr, params->length);
   if ([(id<MTLBuffer>)params->buffer storageMode] == MTLStorageModeManaged)
     [(id<MTLBuffer>)params->buffer didModifyRange:NSMakeRange(params->offset, params->length)];
   return STATUS_SUCCESS;
@@ -5901,23 +5903,34 @@ _WMTFlightWrite(void *obj) {
 static NTSTATUS
 _WMTGPUStatistics(void *obj) {
   struct unixcall_wmtgpu_statistics *params = obj;
-  io_service_t entry = IOServiceGetMatchingService(
-      kIOMainPortDefault, IORegistryEntryIDMatching([(id<MTLDevice>)params->device registryID])
-  );
-  NSDictionary *statistics =
-      entry ? (NSDictionary *)IORegistryEntryCreateCFProperty(entry, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0)
-            : nil;
-  NSMutableString *text = [[NSMutableString alloc] init];
-  for (NSString *name in statistics)
-    if ([statistics[name] isKindOfClass:[NSNumber class]])
-      [text appendFormat:@"\t%@=%lld", name, [statistics[name] longLongValue]];
-  params->ret = strlen(text.UTF8String);
-  if (params->buffer.ptr && params->size >= params->ret)
-    memcpy(params->buffer.ptr, text.UTF8String, params->ret);
-  [text release];
-  [statistics release];
-  if (entry)
-    IOObjectRelease(entry);
+  @autoreleasepool {
+    io_service_t entry = IOServiceGetMatchingService(
+        kIOMainPortDefault, IORegistryEntryIDMatching([(id<MTLDevice>)params->device registryID])
+    );
+    CFTypeRef statistics =
+        entry ? IORegistryEntryCreateCFProperty(entry, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0) : NULL;
+    NSMutableString *text = [NSMutableString string];
+    if (statistics && CFGetTypeID(statistics) == CFDictionaryGetTypeID())
+      for (NSString *name in (NSDictionary *)statistics) {
+        NSNumber *value = ((NSDictionary *)statistics)[name];
+        if (![value isKindOfClass:[NSNumber class]])
+          continue;
+        // a fraction keeps its digits: as an integer, one below 1 would read as an idle GPU's 0
+        if (!strcmp(value.objCType, @encode(double)) || !strcmp(value.objCType, @encode(float))) {
+          if (isfinite(value.doubleValue))
+            [text appendFormat:@"\t%@=%.17g", name, value.doubleValue];
+        } else
+          [text appendFormat:@"\t%@=%lld", name, value.longLongValue];
+      }
+    const char *bytes = text.UTF8String;
+    params->ret = strlen(bytes);
+    if (params->buffer.ptr && params->size >= params->ret)
+      memcpy(params->buffer.ptr, bytes, params->ret);
+    if (statistics)
+      CFRelease(statistics);
+    if (entry)
+      IOObjectRelease(entry);
+  }
   return STATUS_SUCCESS;
 }
 
