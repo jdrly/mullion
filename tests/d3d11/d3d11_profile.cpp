@@ -320,11 +320,10 @@ int main(int argc, char **argv) {
     std::map<Key, std::vector<std::string>> buffers;
     std::map<Key, std::array<UINT64, 4>> calibrations;
     std::vector<std::vector<std::string>> passes, targets, presented;
-    UINT files = 0, presents = 0, submits = 0, present_spans = 0, encodes = 0, resource_buffers = 0, statistics = 0,
-         totals = 0;
+    UINT files = 0, presents = 0, submits = 0, present_spans = 0, encodes = 0, resource_buffers = 0, totals = 0;
     // the bridge's calls a 'unix' record counts, each named once before (mullion_diag.hpp's Calls)
     std::set<UINT64> named;
-    UINT64 last_frame = 0;
+    UINT64 last_frame = 0, last_statistics = 0;
     for (auto &entry : std::filesystem::directory_iterator(directory)) {
       if (entry.path().extension() != ".diag")
         continue;
@@ -360,12 +359,23 @@ int main(int argc, char **argv) {
           presented.push_back(row);
           expect(number(row[3]) > last_frame, "frame times reversed");
           last_frame = number(row[3]);
-        } else if (row[0] == "gpu") {
-          // the driver's statistics at the frame's end, name=value each
-          statistics++;
-          for (size_t i = 1; i < row.size(); i++)
-            if (auto at = row[i].find('='); expect(at && at != row[i].npos, "malformed statistic %s", row[i].c_str()))
-              number(row[i].substr(at + 1));
+        } else if (row[0] == "gpu" && expect(row.size() >= 4 && row[1].starts_with("at=") &&
+                                                 row[2].starts_with("took=") && row[3].starts_with("valid="),
+                                             "bad gpu row")) {
+          // a snapshot of the driver's statistics about once a second, so a short run may have none: when it was asked
+          // for, how long that took and whether the driver answered, then name=value each, which may be a fraction
+          auto asked = number(row[1].substr(3));
+          expect(!last_statistics || asked >= last_statistics + 900'000'000, "GPU statistics read too often");
+          last_statistics = asked;
+          number(row[2].substr(5));
+          expect(row[3] == (row.size() > 4 ? "valid=1" : "valid=0"), "%s with %zu statistics", row[3].c_str(),
+                 row.size() - 4);
+          for (size_t i = 4; i < row.size(); i++)
+            if (auto at = row[i].find('='); expect(at && at != row[i].npos, "malformed statistic %s", row[i].c_str())) {
+              char *end;
+              strtod(row[i].c_str() + at + 1, &end);
+              expect(at + 1 < row[i].size() && !*end, "statistic %s is not a number", row[i].c_str());
+            }
         } else if (row[0] == "call" && expect(row.size() == 3 && !row[2].empty(), "bad call row")) {
           expect(named.insert(number(row[1])).second, "call %s named twice", row[1].c_str());
         } else if (row[0] == "unix") {
@@ -410,7 +420,7 @@ int main(int argc, char **argv) {
       expect(resource_buffers > 0, "resource buffer creations missing");
       expect(presents == frames && present_spans == frames && submits == buffers.size() && encodes == buffers.size(),
              "missing or extra frames/submissions");
-      expect(statistics == presents && totals == presents, "frames without GPU statistics or call totals");
+      expect(totals == presents, "frames without call totals");
       for (auto &present : presented) {
         Key key{present[1], number(present[2])};
         if (expect(buffers.count(key), "present has no command buffer"))
