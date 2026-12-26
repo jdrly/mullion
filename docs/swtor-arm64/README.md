@@ -4,8 +4,10 @@
 started from `gw2-on-mac` at `08d5d969`, whose Direct3D 11 work it has, and not from `swtor-on-mac`, my x86_64 branch
 with switches of its own. AI agents write the changes, and nothing from here goes to upstream Mullion or DXMT.
 
-A change that isn't about SWTOR or Direct3D 12 goes to `gw2-on-mac` and comes here with a merge.
-[`docs/gw2/README.md`](../gw2/README.md) describes what both have, and its decisions hold here too.
+I never merge `gw2-on-mac` into this branch. A change of it that SWTOR needs comes here on its own, with
+`git cherry-pick -x`, and [`PORT-LEDGER.md`](PORT-LEDGER.md) says for each of its commits to the shared code whether it
+came, isn't needed or is still owed. [`docs/gw2/README.md`](../gw2/README.md) describes what both had at `08d5d969`, and
+its decisions hold here too.
 
 ## What differs from gw2-on-mac
 
@@ -55,16 +57,23 @@ its variables too. The three options above are lines of the configuration, not v
 
 ## The build
 
-`.github/workflows/swtor-arm64.yml` is `gw2.yml` with Direct3D 12 on, for pull requests into `swtor-arm64` and pushes
-to it. It uses the scripts in `.github/gw2/` and the same pins. `gw2.yml` is unchanged and never runs here.
+`.github/workflows/swtor-arm64.yml` started as `gw2-on-mac`'s `gw2.yml` with Direct3D 12 on, and uses the scripts in
+`.github/gw2/`. A pull request into `swtor-arm64` and a push to it run `Lint` and `Host tests`, both on Linux and free.
+The Mac costs money, so I start the build by hand, once those two pass in the same run:
+
+```
+gh workflow run swtor-arm64.yml --repo jdrly/mullion --ref <branch>
+gh workflow run swtor-arm64.yml --repo jdrly/mullion --ref swtor-arm64 -f publish=true
+```
 
 The build runs on `nomac`, a clean Mac of NoMac's for each job, with Xcode 27.2, because my fork's jobs waited too long
 for GitHub's. The `toolchain:` line of `VERSION` names the Xcode that built it.
 
-A run keeps its build for 7 days as the artifact `mullion-swtor-arm64-<commit>`. A push also publishes
-`mullion-swtor-arm64-<commit>.tar.xz` and its `.sha256` on the pre-release `swtor-arm64-builds`, which keeps the 30
-newest and is never marked latest. The archive has the layout of `gw2-on-mac`'s, with `d3d12.dll` and `d3d12core.dll`
-added to `aarch64-windows/`. `.github/swtor-arm64/check-build.py` has the exact list.
+A build is kept for 7 days as the artifact `mullion-swtor-arm64-<commit>`. With `publish=true`, on `swtor-arm64` alone,
+`mullion-swtor-arm64-<commit>.tar.xz` and its `.sha256` also go to the pre-release `swtor-arm64-builds`, which is never
+marked latest. It keeps the 30 newest and every build named in `.github/swtor-arm64/protected-pins.txt`: a build goes in
+that file before a release of mine uses it. The archive has the layout of `gw2-on-mac`'s, with `d3d12.dll` and
+`d3d12core.dll` added to `aarch64-windows/`. `.github/swtor-arm64/check-build.py` has the exact list.
 
 Its `Host tests` job runs the tests of `tests/host/` that need no Mac on Linux, under ASan and UBSan, and the threaded
 ones once more under TSan. Nothing is published unless they pass. `python3 -I .github/gw2/host-tests.py` does the same
