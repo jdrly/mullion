@@ -1,0 +1,4 @@
+# Commits whose archives on the pre-release swtor-arm64-builds are never deleted, however many newer ones there are.
+# One full SHA a line. A build goes in here before a release uses it, and out once none does.
+# jdrly/swtor-on-mac's prebuilt.lock
+21cb435eb398e516c493df9f74bbef663b85dac7

@@ -1,5 +1,5 @@
 #!/bin/zsh
-# The toolchains of my GW2 CI (.github/workflows/gw2.yml), taken from jdrly/dxmt's
+# The toolchains of my arm64 CI (.github/workflows/swtor-arm64.yml), taken from jdrly/dxmt's
 # .github/gw2/toolchain.zsh. The workflow caches each one under its version, so this runs only on a
 # cache miss.
 #
