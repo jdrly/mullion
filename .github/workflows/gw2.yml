@@ -1,8 +1,9 @@
 # GW2: the CI of my gw2-on-mac branch, for GW2 on Mac's arm64 engine (Mach9 $MACH9_VERSION).
 # docs/gw2/README.md says what the archive holds, docs/gw2/adr/0001 why the workflow is shaped this way.
 #
-# lint, on Linux: actionlint with shellcheck, the scripts' syntax and self-tests, and no bare [[ ]] or
-#   (( )) in the macOS job, whose bash is 3.2. It also says whether anything but documents changed:
+# lint, on Linux: actionlint with shellcheck, the scripts' syntax and self-tests, no bare [[ ]] or
+#   (( )) in the macOS job, whose bash is 3.2, and no MULLION_* switch in src/ that upstream doesn't have
+#   (docs/gw2/adr/0002). It also says whether anything but documents changed:
 #   a change to *.md and docs/ alone runs no host tests.
 # build, on one Mac, only when I start the workflow by hand: the ARM64X tree (build-arm64ec.txt, with the
 #   arm64 winemetal.so) and the i386 tree of the same commit, linked against the engine's own Wine files, Direct3D 12, NVAPI and NGX off.
@@ -132,6 +133,8 @@ jobs:
           python3 -I tools/codegen_id.py --self-test
           python3 -I .github/gw2/switches.py --self-test
           python3 -I .github/gw2/prune.py --self-test
+      - name: No MULLION_* switch upstream doesn't have
+        run: python3 -I .github/gw2/switches.py --source .
 
   build:
     name: Build GW2

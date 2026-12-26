@@ -10,17 +10,16 @@
 // "Check this value after the waitUntilCompleted() method returns" (Apple, MTLCommandBuffer.gpuStartTime).
 // event-only chunks have no GPU encoder; their clocks may be zero, but every chunk with GPU work must be timed.
 #include "d3d11_test.hpp"
+#include "../profile_record.hpp"
 #include "../../src/winemetal/winemetal.h"
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <limits>
 #include <fstream>
 #include <map>
 #include <set>
-#include <sstream>
 #include <tuple>
 // the system counter mach_absolute_time reads on Apple silicon runs at 24 MHz (CNTFRQ_EL0, which a Windows program
 // cannot read)
@@ -36,21 +35,6 @@ uint ps() : SV_Target { return VALUE; }
 RWBuffer<uint> result : register(u0);
 [numthreads(1, 1, 1)] void cs() { result[0] = VALUE; }
 )hlsl";
-
-static std::vector<std::string> fields(const std::string &line, char separator = '\t') {
-  std::vector<std::string> out;
-  std::istringstream stream(line);
-  for (std::string field; std::getline(stream, field, separator);)
-    out.push_back(field);
-  return out;
-}
-
-static UINT64 number(const std::string &text) {
-  UINT64 value = 0;
-  auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-  expect(parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size(), "invalid number %s", text.c_str());
-  return value;
-}
 
 static int child(const char *directory, ComPtr<ID3DBlob> vs_code, const ComPtr<ID3DBlob> (&codes)[2],
                  ComPtr<ID3DBlob> cs_code, ComPtr<ID3D11Device> device, ComPtr<ID3D11DeviceContext> context) {
@@ -324,6 +308,7 @@ int main(int argc, char **argv) {
     // the bridge's calls a 'unix' record counts, each named once before (mullion_diag.hpp's Calls)
     std::set<UINT64> named;
     UINT64 last_frame = 0, last_statistics = 0;
+    HitchRows hitches;
     for (auto &entry : std::filesystem::directory_iterator(directory)) {
       if (entry.path().extension() != ".diag")
         continue;
@@ -397,7 +382,7 @@ int main(int argc, char **argv) {
         } else if (row[0] == "buffer" && expect(row.size() == 4, "bad buffer row")) {
           resource_buffers++;
           expect(number(row[1]) && number(row[2]) && number(row[3]), "empty buffer creation");
-        } else if (row[0] != "clock")
+        } else if (row[0] != "clock" && !hitches.Check(row, presented))
           expect(false, "unexpected record %s", row[0].c_str());
       }
     }

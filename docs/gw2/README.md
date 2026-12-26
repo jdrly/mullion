@@ -250,6 +250,7 @@ Checks that need no Mac:
 ```
 python3 -I tools/codegen_id.py --self-test
 python3 -I .github/gw2/switches.py --self-test
+python3 -I .github/gw2/switches.py --source .
 python3 -I .github/gw2/prune.py --self-test
 actionlint
 python3 -I .github/gw2/host-tests.py

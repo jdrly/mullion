@@ -28,7 +28,7 @@ and how it differs from upstream, [`docs/gw2/adr/`](docs/gw2/adr/README.md) hold
 
 My reasons are in [ADR 0002](docs/gw2/adr/0002-no-gw2-switches.md).
 
-1. **No `MULLION_*` switches beyond upstream's `f75e0684`.** The paid build fails on one, but no pull request
-   builds, so review has to catch it first.
+1. **No `MULLION_*` switches beyond upstream's `f75e0684`.** `Lint` fails on one named by a whole string in `src/`.
+   Review has to catch a name put together at run time.
 2. **Out with the old, in with the new.** A change deletes the path it replaces and is written in Mullion's own
    classes: no wrappers ported from DXMT, no second path beside the first.

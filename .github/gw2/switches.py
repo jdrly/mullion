@@ -3,6 +3,7 @@
 the form of my Wine and FEX forks' archives, so that the app can tell which switches a build has.
 
   switches.py <source root> <built file>...
+  switches.py --source <source root>
   switches.py --self-test
 
 A name counts when it is a whole string literal in src/ and a whole string in one of the built files. So one that
@@ -13,6 +14,8 @@ listed.
 
 A name that is no string literal in src/ of UPSTREAM fails the build too: I add no switches of my own
 (docs/gw2/adr/0002). The names come from that commit in the checkout's history, so there is no list to add one to.
+--source checks that alone, on every whole string literal in src/, the parts I don't build included, and needs no
+build.
 """
 import os
 import re
@@ -39,27 +42,44 @@ def upstream(root):
     return set(LITERAL.findall(subprocess.run(grep, check=True, stdout=subprocess.PIPE).stdout))
 
 
-def switches(root, built, allowed):
-    literals = set()
+def literals(root):
+    names = set()
     for directory, _, files in os.walk(os.path.join(root, 'src')):
         for name in files:
             if name.endswith(('.c', '.cpp', '.h', '.hpp', '.m', '.mm')):
-                literals.update(LITERAL.findall(read(os.path.join(directory, name))))
+                names.update(LITERAL.findall(read(os.path.join(directory, name))))
+    return names
+
+
+def check_added(names, allowed):
+    added = sorted(n.decode() for n in names - allowed)
+    if added:
+        raise SystemExit(f"switches.py: not in upstream's {UPSTREAM[:8]}, and I add no switches: {' '.join(added)}")
+
+
+def check_source(root, allowed):
+    names = literals(root)
+    if not names:
+        raise SystemExit('switches.py: src/ names no MULLION_* variable')
+    check_added(names, allowed)
+    return f"switches.py: all {len(names)} names in src/ are upstream's"
+
+
+def switches(root, built, allowed):
+    known = literals(root)
     strings, whole = set(), set()
     for path in built:
         data = read(path)
         # the byte before a string can be anything, printable too, so only the names src/ doesn't know have to
         # start one
-        strings.update(literals.intersection(STRING.findall(data)))
+        strings.update(known.intersection(STRING.findall(data)))
         whole.update(WHOLE_STRING.findall(data))
-    unknown = sorted(n.decode() for n in whole - literals)
+    unknown = sorted(n.decode() for n in whole - known)
     if unknown:
         raise SystemExit(f'switches.py: in the built files but no string literal in src/: {" ".join(unknown)}')
     if not strings:
         raise SystemExit('switches.py: the built files name no MULLION_* variable')
-    added = sorted(n.decode() for n in strings - allowed)
-    if added:
-        raise SystemExit(f"switches.py: not in upstream's {UPSTREAM[:8]}, and I add no switches: {' '.join(added)}")
+    check_added(strings, allowed)
     return 'switches: ' + ' '.join(sorted(n.decode() for n in strings))
 
 
@@ -72,13 +92,18 @@ def self_test():
                     'WARN("MULLION_B: no such value"); out = "MULLION_TRACE_";\n')
         built = os.path.join(root, 'd3d11.dll')
 
+        def result(check, *arguments):
+            try:
+                return check(*arguments)
+            except SystemExit as e:
+                return e.code
+
         def of(data):
             with open(built, 'wb') as f:
                 f.write(data)
-            try:
-                return switches(root, [built], {b'MULLION_A_1', b'MULLION_B'})
-            except SystemExit as e:
-                return e.code
+            return result(switches, root, [built], allowed)
+
+        allowed = {b'MULLION_A_1', b'MULLION_B'}
 
         good = b'\0\0MULLION_B\0\x01aMULLION_A_1\0MULLION_B: no such value\0MULLION_TRACE_\0unset MULLION_C\0'
         cases = (
@@ -89,6 +114,11 @@ def self_test():
              "switches.py: not in upstream's f75e0684, and I add no switches: MULLION_MINE"),
             (b'MULLION_CONFIG' in upstream(os.path.dirname(os.path.abspath(__file__))), True),
             (of(b'nothing\0'), 'switches.py: the built files name no MULLION_* variable'),
+            (result(check_source, root, allowed | {b'MULLION_UNBUILT'}),
+             "switches.py: not in upstream's f75e0684, and I add no switches: MULLION_MINE"),
+            (result(check_source, root, allowed | {b'MULLION_UNBUILT', b'MULLION_MINE'}),
+             "switches.py: all 4 names in src/ are upstream's"),
+            (result(check_source, os.path.join(root, 'src'), allowed), 'switches.py: src/ names no MULLION_* variable'),
         )
     failed = [f'got {got!r}, want {want!r}' for got, want in cases if got != want]
     print('\n'.join(failed + [f'switches self-test: {len(failed)} of {len(cases)} failed']))
@@ -98,6 +128,9 @@ def self_test():
 if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
         sys.exit(self_test())
+    if len(sys.argv) == 3 and sys.argv[1] == '--source':
+        print(check_source(sys.argv[2], upstream(sys.argv[2])))
+        sys.exit()
     if len(sys.argv) < 3:
-        sys.exit('usage: switches.py <source root> <built file>... | --self-test')
+        sys.exit('usage: switches.py <source root> <built file>... | --source <source root> | --self-test')
     print(switches(sys.argv[1], sys.argv[2:], upstream(sys.argv[1])))
