@@ -7,7 +7,11 @@
 #include "log/trace.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <mutex>
+#include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 #include <type_traits>
 #include <unordered_map>
@@ -155,13 +159,50 @@ Calls() {
   return lines + totals + '\n';
 }
 
-// the GPU's driver statistics at a frame's end, as the device's IORegistry entry has them
+// a snapshot of the GPU's driver statistics, as the device's IORegistry entry has them: when it was asked for, how
+// long that took, and whether the driver answered
 inline std::string
 Statistics(WMT::Device device) {
-  std::string text;
-  for (uint64_t length = 0; text.size() != (length = WMTGPUStatistics(device.handle, text.data(), text.size()));)
-    text.resize(length);
-  return "gpu" + text + '\n';
+  std::string text(4096, '\0');
+  auto began = Now();
+  uint64_t length = 0;
+  // the statistics can grow between two calls
+  for (int tries = 0; tries < 4; tries++) {
+    length = WMTGPUStatistics(device.handle, text.data(), text.size());
+    if (length <= text.size())
+      break;
+    text.assign(length * 2, '\0');
+    length = 0;
+  }
+  text.resize(length);
+  return str::format("gpu\tat=", began, "\ttook=", Now() - began, "\tvalid=", int(length != 0), text, '\n');
+}
+
+// writes a snapshot of the first device's statistics about once a second, on a thread of its own: one takes about a
+// third of a millisecond. the thread runs until the process ends
+inline void
+WatchStatistics(WMT::Device device) {
+  static std::once_flag watched;
+  std::call_once(watched, [&] {
+#ifdef _WIN32
+    // the thread runs this module's code, so the module stays when a program unloads it (FreeLibrary)
+    HMODULE module;
+    static const char here = 0;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(&here), &module)) {
+      WARN("Mullion profile: no GPU statistics, as its module cannot be kept loaded: ", GetLastError());
+      return;
+    }
+#endif
+    NSObject_retain(device.handle);
+    mullion::thread([device] {
+      env::setThreadName("mullion-diag");
+      for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        Write(Statistics(device));
+      }
+    }).detach();
+  });
 }
 
 // MULLION_DIAG=profile, or Metal's capture: the application's debug events name the passes recorded in them
@@ -299,7 +340,8 @@ Frame(WMT::Device device, const Queue &queue, uint64_t number) {
   auto now = Now();
   uint64_t host, gpu;
   device.sampleTimestamps(host, gpu);
-  Write(Line("frame", queue, number, now, host) + Statistics(device) + Calls());
+  Write(Line("frame", queue, number, now, host) + Calls());
+  WatchStatistics(device);
 }
 
 template <typename Head, typename Name>
