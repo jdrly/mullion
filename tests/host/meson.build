@@ -80,7 +80,7 @@ test('host_compute_pipeline', executable('host_compute_pipeline', ['compute_pipe
 # the bridge faked as far as these call it: what else the sources need goes with their unused functions
 test('host_resource_initializer', executable('host_resource_initializer',
      ['resource_initializer.cpp', '../../src/mullion/mullion_format.cpp', '../../src/mullion/mullion_allocation.cpp',
-      '../../src/mullion/mullion_residency.cpp'],
+      '../../src/mullion/mullion_metal4.cpp', '../../src/mullion/mullion_residency.cpp'],
      include_directories : [mullion_include_path, mullion_native_include_path,
                             include_directories('../../src/mullion', '../../src/winemetal', '../../src/util')],
      # log.hpp's, which only a Windows compiler knows; vptr checks would name types of the functions that go

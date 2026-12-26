@@ -151,7 +151,7 @@ CommandQueue::CommandQueue(WMT::Device device, std::shared_ptr<DeviceResidency> 
     reftracker_storage_allocator({}),
     cmd_library(device),
     argument_encoding_ctx(*this, device, residency_, cmd_library),
-    initializer(device),
+    initializer(device, residency_),
     counter_pool(device, residency_) {
   commandQueue.addResidencySet(residency_->set());
   for (unsigned i = 0; i < kCommandChunkCount; i++) {
@@ -315,6 +315,7 @@ CommandQueue::WaitForFinishThread() {
     if (stopped.load())
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
+    initializer.complete(chunk.resource_initializer_event_id);
     if (metal4_)
       metal4_->Wait(chunk.submissions, event, chunk.chunk_event_id);
     else

@@ -59,18 +59,15 @@ namespace mullion {
     continue;                                                                                                          \
   }
 
-#define RETAIN(allocation)                                                                                             \
-  if (!retainAllocation(allocation)) {                                                                                 \
-    flushInternal();                                                                                                   \
-    continue;                                                                                                          \
-  }
-
-ResourceInitializer::ResourceInitializer(WMT::Device device) :
+ResourceInitializer::ResourceInitializer(WMT::Device device, std::shared_ptr<DeviceResidency> residency) :
     device_(device),
+    metal4_(Metal4Queue::Create(device, residency)),
+    residency_(metal4_ ? std::move(residency) : nullptr),
     gpu_command_heap_allocator(StagingBufferBlockAllocator(
-        device, WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked, false, nullptr
+        device, WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked, false, residency_
     )) {
-  upload_queue_ = device.newCommandQueue(kResourceInitializerChunks);
+  if (!metal4_)
+    upload_queue_ = device.newCommandQueue(kResourceInitializerChunks);
   upload_queue_event_ = device.newSharedEvent();
 
   cpu_command_heap_size = kResourceInitializerCpuCommandHeapSize;
@@ -79,6 +76,7 @@ ResourceInitializer::ResourceInitializer(WMT::Device device) :
 }
 
 ResourceInitializer::~ResourceInitializer() {
+  complete(current_seq_id_ - 1);
   free(cpu_command_heap);
 }
 
@@ -87,7 +85,7 @@ ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uin
   std::lock_guard<mullion::mutex> lock(mutex_);
 
   WITH_ROOM {
-    RETAIN(buffer);
+    retain(buffer);
     ALLOC_BLIT(wmtcmd_blit_fillbuffer, fill);
     fill->type = WMTBlitCommandFillBuffer;
     fill->buffer = buffer->buffer();
@@ -109,7 +107,7 @@ ResourceInitializer::initDepthStencilWithZero(
 
   std::lock_guard<mullion::mutex> lock(mutex_);
   WITH_ROOM {
-    RETAIN(allocation);
+    retain(allocation);
     ALLOC_CLEAR(info);
 
     info->render_target_array_length = 0;
@@ -146,7 +144,7 @@ ResourceInitializer::initRenderTargetWithZero(
 
   std::lock_guard<mullion::mutex> lock(mutex_);
   WITH_ROOM {
-    RETAIN(allocation);
+    retain(allocation);
     ALLOC_CLEAR(info);
 
     info->render_target_array_length = texture->textureType() == WMTTextureType3D ? (texture->depth() >> level) : 0;
@@ -213,7 +211,7 @@ ResourceInitializer::initWithZero(
 
   WITH_ROOM {
     ALLOC_ZERO(zero, total_bytes_needed);
-    RETAIN(allocation);
+    retain(allocation);
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
 
     copy->type = WMTBlitCommandCopyFromBufferToTexture;
@@ -281,7 +279,7 @@ ResourceInitializer::initWithData(
 
   std::lock_guard<mullion::mutex> lock(mutex_);
   WITH_ROOM {
-    RETAIN(allocation);
+    retain(allocation);
     ALLOC_GPU(temp, total_bytes_needed);
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
 
@@ -343,7 +341,7 @@ ResourceInitializer::initDepthStencilWithData(
 
   std::lock_guard<mullion::mutex> lock(mutex_);
   WITH_ROOM {
-    RETAIN(allocation);
+    retain(allocation);
     ALLOC_GPU(depth_buf, depth_bytes_per_image);
     ALLOC_GPU(stencil_buf, stencil_bytes_per_image);
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, depth_copy);
@@ -409,14 +407,56 @@ ResourceInitializer::flushInternal() {
   auto pool = WMT::MakeAutoreleasePool();
 
   auto seq_id = current_seq_id_++;
-  auto cmdbuf = upload_queue_.commandBuffer();
-  encode(cmdbuf);
-  cmdbuf.encodeSignalEvent(upload_queue_event_, seq_id);
-  cmdbuf.commit();
+  if (metal4_) {
+    auto &upload = uploads_.emplace_back();
+    upload.seq_id = seq_id;
+    Metal4Encoding encoding(*metal4_, upload.submissions);
+    encode(encoding);
+    encoding.Finish(upload_queue_event_, seq_id);
+    upload.allocations = std::move(retained_);
+    upload.zeros = zero_buffer_;
+  } else {
+    auto cmdbuf = upload_queue_.commandBuffer();
+    encode(cmdbuf);
+    cmdbuf.encodeSignalEvent(upload_queue_event_, seq_id);
+    cmdbuf.commit();
+  }
   reset();
   cached_coherent_seq_id = upload_queue_event_.signaledValue();
   gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+  retireUploads();
   return seq_id;
+}
+
+void
+ResourceInitializer::retireUploads() {
+  // never waits for a thread in complete(), which takes the locks in the other order and retires them itself
+  std::unique_lock<mullion::mutex> completing(completion_mutex_, std::try_to_lock);
+  while (completing && !uploads_.empty() && uploads_.front().seq_id <= cached_coherent_seq_id) {
+    metal4_->Wait(uploads_.front().submissions, upload_queue_event_, uploads_.front().seq_id);
+    uploads_.pop_front();
+  }
+}
+
+void
+ResourceInitializer::complete(uint64_t seq_id) {
+  for (;;) {
+    // goes after the locks, as its allocations' frees change the texture pool and the residency set
+    Upload done;
+    std::lock_guard<mullion::mutex> completing(completion_mutex_);
+    Upload *upload;
+    {
+      std::lock_guard<mullion::mutex> lock(mutex_);
+      if (uploads_.empty() || uploads_.front().seq_id > seq_id)
+        return;
+      upload = &uploads_.front();
+    }
+    // stays where it is without mutex_: only a holder of completion_mutex_ removes one
+    metal4_->Wait(upload->submissions, upload_queue_event_, upload->seq_id);
+    std::lock_guard<mullion::mutex> lock(mutex_);
+    done = std::move(*upload);
+    uploads_.pop_front();
+  }
 }
 
 uint64_t
@@ -425,10 +465,10 @@ ResourceInitializer::flushToWait() {
 
   if (idle()) {
     gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
-    if (cached_coherent_seq_id == current_seq_id_ - 1)
-      return 0;
-    cached_coherent_seq_id = upload_queue_event_.signaledValue();
-    if (cached_coherent_seq_id == current_seq_id_ - 1)
+    if (cached_coherent_seq_id != current_seq_id_ - 1)
+      cached_coherent_seq_id = upload_queue_event_.signaledValue();
+    retireUploads();
+    if (cached_coherent_seq_id == current_seq_id_ - 1 && uploads_.empty())
       return 0;
     return current_seq_id_ - 1;
   }
@@ -447,11 +487,12 @@ ResourceInitializer::reset() {
   blit_cmd_head.next.set(nullptr);
   blit_cmd_tail = (wmtcmd_base *)&blit_cmd_head;
 
-  ref_tracker.clear();
+  retained_.clear();
 }
 
+template <typename CommandBuffer>
 void
-ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
+ResourceInitializer::encode(CommandBuffer &cmdbuf) {
 
   auto clear_pass = clear_render_pass_head.next;
   while (clear_pass) {
@@ -475,25 +516,19 @@ ResourceInitializer::allocateGpuHeap(size_t size) {
   return block.slice(offset);
 }
 
-bool
-ResourceInitializer::retainAllocation(Allocation *allocation) {
-  constexpr size_t block_size = 0x20;
-  while (unlikely(!ref_tracker.track(allocation))) {
-    auto temp = allocateCpuHeap<intptr_t[block_size]>();
-    if (!temp)
-      return false;
-    ref_tracker.addStorage(temp, block_size * sizeof(intptr_t));
-  }
-  return true;
+void
+ResourceInitializer::retain(Allocation *allocation) {
+  // a texture's levels follow each other
+  if (retained_.empty() || retained_.back().ptr() != allocation)
+    retained_.emplace_back(allocation);
 }
 
 WMT::Buffer
 ResourceInitializer::allocateZeroBuffer(size_t size) {
-  if (zero_buffer_size_ < size) {
-    if (zero_buffer_size_) {
+  if (!zero_buffer_ || zero_buffer_size_ < size) {
+    if (zero_buffer_) {
       flushInternal(); // keep a reference of old zero buffer
-      zero_buffer_size_ = 0;
-      return {};
+      zero_buffer_ = nullptr;
     }
 
     WMTBufferInfo buffer_info;
@@ -501,21 +536,27 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
     buffer_info.length = size;
     buffer_info.memory.set(nullptr);
     buffer_info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
-    zero_buffer_ = device_.newBuffer(buffer_info);
+    auto zeros = std::make_shared<ResidentBufferBlock>();
+    zeros->buffer = device_.newBuffer(buffer_info);
 
     wmtcmd_blit_fillbuffer *fill = nullptr;
-    if (!zero_buffer_ || !allocateBlit(&fill)) {
+    if (!zeros->buffer || !allocateBlit(&fill)) {
       return {};
     }
+    if (residency_) {
+      residency_->Add(zeros->buffer);
+      zeros->residency = residency_;
+    }
+    zero_buffer_ = std::move(zeros);
     zero_buffer_size_ = size;
 
     fill->type = WMTBlitCommandFillBuffer;
-    fill->buffer = zero_buffer_;
+    fill->buffer = zero_buffer_->buffer;
     fill->length = size;
     fill->offset = 0;
     fill->value = 0;
   }
-  return zero_buffer_;
+  return zero_buffer_->buffer;
 }
 
 } // namespace mullion
