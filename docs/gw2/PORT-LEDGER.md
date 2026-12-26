@@ -1,0 +1,43 @@
+# Port ledger
+
+Three branches of my Mullion fork each carry one game's driver:
+
+| Branch | Owns |
+|---|---|
+| `gw2-on-mac` | Guild Wars 2, Direct3D 11 |
+| `swtor-arm64` | SWTOR, Direct3D 12 |
+| `nw-on-mac` | New World, Direct3D 12 |
+
+They share code, and I don't merge them into each other: [ADR 0002](adr/0002-no-gw2-switches.md) rules out switches,
+so a branch can't carry another game's changes turned off. A fix crosses as a cherry-pick, and this ledger says which
+have crossed, so that none is forgotten. `swtor-on-mac` isn't part of the split and has no column.
+
+## The rules
+
+1. **Every pull request into this branch that touches a shared path adds a row here.** The shared paths are
+   `src/mullion`, `src/winemetal`, `src/airconv` and `src/util`.
+2. **The row has a disposition for each sibling**, one of three:
+   - `ported <sha>`: the commit on the sibling that has it.
+   - `not needed: <reason>`: why that game can do without it.
+   - `owed: <issue>`: it should cross and hasn't. The issue is where the port is tracked.
+3. **A port is `git cherry-pick -x`**, one commit for one commit, so its message names where it came from.
+4. **The first port of an upstream fix wins.** The first branch to port it settles how. The others cherry-pick that
+   port and don't make their own from upstream.
+5. **Each branch's owner lands the ports on it.** From here I record what is owed and don't push to a sibling. When a
+   port lands, `owed` becomes `ported <sha>` with the next pull request into this branch.
+
+A row names its change by the issue and the title, because the commit has no SHA before the merge. A change ported
+from a sibling or from upstream names that commit too.
+
+## The ledger
+
+Newest first. It starts with #687. `swtor-arm64` left this branch at `08d5d969`, and `nw-on-mac` shares only upstream's
+history with it. What either side changed before the ledger has no row, so a missing row for it says nothing. This lists
+what this branch has changed in the shared paths since `swtor-arm64` left:
+
+```
+git log --oneline 08d5d969..ab376dd6 -- src/mullion src/winemetal src/airconv src/util
+```
+
+| Change | `swtor-arm64` | `nw-on-mac` |
+|---|---|---|

@@ -1,0 +1,4 @@
+# The builds on gw2-builds that .github/gw2/prune.py never deletes, however old they get: one full commit of
+# gw2-on-mac a line, with what pins it after a #. A pin goes when nothing I ship or could roll back to uses it.
+ddbfa92021227c852e1d50eb627ad699f7753a1d  # GW2 on Mac 0.3, prebuilt.lock on its branch arm64
+ab376dd66d855604426962723975da2b313aa4c8  # GW2 on Mac 0.3.0-dev.16 and dev.17, without the Blish HUD opacity check

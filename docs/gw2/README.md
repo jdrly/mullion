@@ -1,9 +1,10 @@
 # Mullion for GW2 on Mac
 
 `gw2-on-mac` is the branch of my Mullion fork that carries my work for Guild Wars 2 on Apple Silicon
-(`jdrly/gw2-on-mac`): Direct3D 11 for the arm64 engine, athei's Mach9. It started at upstream's `main`,
-`f75e0684`. My other branches (`swtor-on-mac`, `nw-on-mac`) get nothing from it, and `main` mirrors upstream.
-AI agents write the changes. Nothing from it goes to upstream Mullion or DXMT, in any form.
+(`jdrly/gw2-on-mac`): Direct3D 11 for the arm64 engine, athei's Mach9. It started at upstream's `main`, `f75e0684`.
+`swtor-arm64` and `nw-on-mac` carry the other games' drivers. Fixes cross between the three as cherry-picks, and
+[`PORT-LEDGER.md`](PORT-LEDGER.md) records which. `main` mirrors upstream. AI agents write the changes. Nothing from
+it goes to upstream Mullion or DXMT, in any form.
 
 My decisions are in [`adr/`](adr/README.md).
 
@@ -157,10 +158,16 @@ All of it is Direct3D 11 work, and none of it has a switch:
 
 ## The build
 
-`.github/workflows/gw2.yml` builds every pull request into `gw2-on-mac` and every push to it, unless the change
-touches only `*.md` files and `docs/`. One Mac builds both trees of one commit against the Wine files of the
-engine's `-dev` archive (`MACH9_VERSION` and `MACH9_SHA256` in the workflow, the same pin as `jdrly/dxmt`'s
-`gw2-on-mac`):
+`.github/workflows/gw2.yml` lints every pull request into `gw2-on-mac` and every push to it, and runs the host tests
+unless the change touches only `*.md` files and `docs/`. Both jobs run on GitHub's free Linux runners. It builds only
+when I start it by hand, for a build I release or pin:
+
+```
+gh workflow run gw2.yml --repo jdrly/mullion --ref gw2-on-mac -f publish=true
+```
+
+Then one Mac builds both trees of one commit, once the host tests have passed, against the Wine files of the engine's
+`-dev` archive (`MACH9_VERSION` and `MACH9_SHA256` in the workflow, the same pin as `jdrly/dxmt`'s `gw2-on-mac`):
 
 | In the archive | What it is |
 |---|---|
@@ -174,12 +181,15 @@ The files of one archive belong together: the bridge's calls are numbered, so a 
 `winemetal.so` of its own build. Direct3D 12, NVAPI and NGX are off (`-Denable_d3d12=false`,
 `-Denable_nvapi=false`, `-Denable_nvngx=false`).
 
-Pull requests and pushes build on `nomac`, a clean Mac of NoMac's for each job, with Xcode 27.2, because my fork's jobs
-waited too long for GitHub's. The `toolchain:` line of `VERSION` names the Xcode that built it.
+The build runs on `nomac`, a clean Mac of NoMac's for each job, with Xcode 27.2. I pay for it by the minute, so what I
+try out in between I build on my own Mac, below. The `toolchain:` line of `VERSION` names the Xcode that built it.
 
-A run keeps its build for 7 days as the artifact `mullion-gw2-<commit>`. A push also publishes
-`mullion-gw2-<commit>.tar.xz` and its `.sha256` on the pre-release `gw2-builds`, which keeps the 30 newest and is
-never marked latest. A published archive is never replaced.
+A run keeps its build for 7 days as the artifact `mullion-gw2-<commit>`. With `publish=true` on `gw2-on-mac` it also
+publishes `mullion-gw2-<commit>.tar.xz` and its `.sha256` on the pre-release `gw2-builds`, which is never marked latest.
+Without it, or on another branch, nothing is published. A published archive is never replaced.
+
+`gw2-builds` keeps the 30 newest archives, and those of the commits in `.github/gw2/protected-pins.txt` however old they
+get. A commit that a `prebuilt.lock` or a build I could roll back to names goes into that file, by a pull request.
 
 ### VERSION
 
@@ -231,11 +241,16 @@ What it doesn't do:
 It links no LLVM, but its codegen id has LLVM's version in it. The workflow's Build step has the two `meson setup`
 lines I use.
 
+Day to day I build on my M5 Max, with the versions the workflow pins. `meson compile -C <build>` again compiles only
+what changed. Such a build is unsigned and for trying out: it is never published, and no `prebuilt.lock` names it. An
+agent builds or tests there only when I have said it may, and never while a game or Wine runs.
+
 Checks that need no Mac:
 
 ```
 python3 -I tools/codegen_id.py --self-test
 python3 -I .github/gw2/switches.py --self-test
+python3 -I .github/gw2/prune.py --self-test
 actionlint
 python3 -I .github/gw2/host-tests.py
 ```
