@@ -11,21 +11,7 @@
 #include <set>
 #include <thread>
 
-// what mullion_diag.hpp calls only while profiling
-inline BOOL
-QueryPerformanceFrequency(LARGE_INTEGER *frequency) {
-  frequency->QuadPart = 1;
-  return true;
-}
-inline BOOL
-QueryPerformanceCounter(LARGE_INTEGER *ticks) {
-  ticks->QuadPart = 0;
-  return true;
-}
-inline DWORD
-GetCurrentThreadId() {
-  return 0;
-}
+#include "stub_clock.hpp"
 static std::atomic<uint64_t> ticks{1000};
 inline uint64_t
 GetTickCount64() {
@@ -33,6 +19,7 @@ GetTickCount64() {
 }
 
 #include "../../src/mullion/mullion_texture.cpp"
+#include "stub_strings.hpp"
 
 using namespace mullion;
 using Flag = TextureAllocationFlag;
@@ -156,18 +143,6 @@ MTLResidencySet_commit(obj_handle_t) {
 }
 void
 MTLResidencySet_requestResidency(obj_handle_t) {}
-obj_handle_t
-NSObject_description(obj_handle_t) {
-  return 0;
-}
-uint64_t
-NSString_lengthOfBytesUsingEncoding(obj_handle_t, WMTStringEncoding) {
-  return 0;
-}
-uint32_t
-NSString_getCString(obj_handle_t, char *, uint64_t, WMTStringEncoding) {
-  return false;
-}
 // what mullion_texture.cpp calls for buffers, heaps, shared textures and format views, which the tests have none of
 obj_handle_t
 MTLDevice_newBuffer(obj_handle_t, WMTBufferInfo *) {

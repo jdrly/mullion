@@ -26,7 +26,9 @@ GetCurrentThreadId() {
 }
 
 #include "../../src/mullion/mullion_diag.hpp"
+#include "stub_diag.hpp"
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -49,13 +51,19 @@ static std::string written;
 static std::set<std::thread::id> writers, readers;
 static std::vector<std::chrono::steady_clock::time_point> reads;
 static int references = 0;
+// the statistics are read and their line isn't written yet
+static bool unwritten = false;
+static std::condition_variable wrote;
 
 uint32_t
 WMTDiagWrite(const char *, const char *lines, uint64_t length) {
   std::lock_guard lock(fake);
   written.append(lines, length);
-  if (std::string_view(lines, length).starts_with("gpu"))
+  if (std::string_view(lines, length).starts_with("gpu")) {
     writers.insert(std::this_thread::get_id());
+    unwritten = false;
+    wrote.notify_all();
+  }
   return 1;
 }
 void
@@ -77,6 +85,7 @@ WMTGPUStatistics(obj_handle_t device, char *buffer, uint64_t size) {
   std::lock_guard lock(fake);
   EXPECT(device == kDevice && references == 1);
   readers.insert(std::this_thread::get_id());
+  unwritten = true;
   static bool answered = false;
   if (answered) {
     reads.push_back(std::chrono::steady_clock::now());
@@ -97,26 +106,7 @@ NSObject_retain(obj_handle_t) {
 void
 NSObject_release(obj_handle_t) {}
 void
-WMTDiagTimeCalls() {}
-std::string
-env::getEnvVar(const char *) {
-  return {};
-}
-void
 env::setThreadName(const std::string &) {}
-void
-mullion::Logger::err(const std::string &) {}
-void
-mullion::Logger::warn(const std::string &) {}
-const trace::Mask &
-mullion::trace::Get() {
-  static const Mask off{};
-  return off;
-}
-std::string
-mullion::trace::Directory() {
-  return {};
-}
 
 static HitchEvent
 Present(const char *queue, uint64_t number, uint64_t at, uint64_t dropped = 0) {
@@ -259,7 +249,8 @@ Profiled() {
     frame(1000);
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  std::lock_guard lock(fake);
+  std::unique_lock lock(fake);
+  EXPECT(wrote.wait_for(lock, std::chrono::seconds(10), [] { return !unwritten; }));
   EXPECT(number > 300);
   EXPECT(reads.size() >= 2 && reads.size() <= 3);
   for (size_t i = 1; i < reads.size(); i++)
