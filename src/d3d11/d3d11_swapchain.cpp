@@ -640,7 +640,7 @@ public:
         );
         FAILED(hr))
       return hr;
-    WMTFXSpatialScalerInfo info;
+    WMTFXSpatialScalerInfo info{};
     info.input_height = desc.Height;
     info.input_width = desc.Width;
     info.output_height = height;
