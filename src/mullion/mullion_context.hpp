@@ -980,6 +980,8 @@ private:
   uint32_t statistics_offset_ = 0;
   WMT::Reference<WMT::ComputePipelineState> dispatch_statistics_pso_;
   uint64_t visibility_result_size_;
+  // whether a Metal 4 render pass can wait for a fence before its fragment stage alone
+  bool metal4_fragment_waits_;
   std::vector<uint64_t> visibility_result_offsets_;
   TimestampMarks timestamp_marks_;
   // the last timestamp a query got, which only the thread that finishes chunks touches
