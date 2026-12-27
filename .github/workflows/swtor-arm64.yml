@@ -6,8 +6,8 @@
 # run only when I start the workflow by hand:
 #   gh workflow run swtor-arm64.yml --repo jdrly/mullion --ref <branch> [-f publish=true]
 #
-# lint, on Linux: actionlint with shellcheck, the scripts' syntax and self-tests, and no bare [[ ]] or (( )) in the
-#   macOS job, whose bash is 3.2. It also says whether anything but documents changed: a change to *.md and docs/
+# lint, on Linux: actionlint with shellcheck, the scripts' syntax and self-tests, no Objective-C class in the bridge
+#   without a prefix of Mullion's, and no bare [[ ]] or (( )) in the macOS job, whose bash is 3.2. It also says whether anything but documents changed: a change to *.md and docs/
 #   alone tests nothing.
 # host-tests, on Linux: the tests of tests/host that need no Mac, under ASan and UBSan, and the threaded ones once more
 #   under TSan (.github/gw2/host-tests.py). SWTOR's built-in profile is among them (app_profiles.cpp).
@@ -151,6 +151,10 @@ jobs:
         run: |
           python3 -I tools/codegen_id.py --self-test
           python3 -I .github/gw2/switches.py --self-test
+          python3 -I .github/swtor-arm64/check-build.py --self-test
+      # the build job checks winemetal.so itself, but runs by hand only
+      - name: Objective-C class names
+        run: python3 -I .github/swtor-arm64/check-build.py --classes .
 
   build:
     name: Build SWTOR ARM64
