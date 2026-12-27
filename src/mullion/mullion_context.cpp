@@ -682,7 +682,6 @@ ArgumentEncodingContext::present(
 
   encoder_current = encoder_info;
   encoder_info->backbuffer = access(texture, view, ResourceAccess::Read).texture;
-  encoder_info->shown = shown_waits_.Presented(texture->current());
   endPass();
 }
 
@@ -1351,9 +1350,6 @@ ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, ui
   diag::DebugGroups groups;
   while (encoder_index) {
     auto current = encoders[encoder_count - encoder_index];
-    if constexpr (Metal4)
-      if (auto value = current->type != EncoderType::Null ? shown_waits_.WaitBefore(current->shown_wait) : 0)
-        cmdbuf.WaitShown(value);
     if (diag::events)
       groups.Enter(cmdbuf, current->event_path ? current->event_path : "");
     diag::ProfileBuffer *profiled = nullptr;
@@ -1407,7 +1403,7 @@ ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, ui
           if (auto metal3 = queue_.Metal3CommandBuffer()) {
             cmdbuf.BeginMetal3(metal3);
             encode(metal3, fence);
-            cmdbuf.WaitShown(cmdbuf.CommitMetal3(metal3));
+            cmdbuf.CommitMetal3(metal3);
           } else {
             ERR("Metal gave no Metal 3 command buffer: a frame goes without its upscale");
           }
@@ -1686,13 +1682,34 @@ ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, ui
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
       data->state.layer_props.display_sync_enabled = data->after > 0;
-      auto present = [&](WMT::CommandBuffer target, auto &&wait_fences, auto &&update_fences) {
+      auto present = [&](auto target) {
+        const auto encoders_before = metal_encoder_count;
         auto t0 = clock::now();
         auto drawable = data->presenter->encodeCommands(
-            target, data->backbuffer, data->state, wait_fences, update_fences, seqId, &metal_encoder_count
+            target, data->backbuffer, data->state,
+            [&](auto encoder) {
+              data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], kAttachmentWaitStages); });
+            },
+            [&](auto encoder) {
+              data->fence_update.forEach([&](auto id) {
+                encoder.updateFence(fence_pool_[id], kAttachmentUpdateStages);
+              });
+            },
+            seqId, &metal_encoder_count
         );
         auto t1 = clock::now();
         currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
+        if (metal_encoder_count == encoders_before) {
+          // a frame without a drawable, or without a window. later passes wait for the present's fences in place of
+          // those it waits for (FenceLocalityCheck)
+          auto relay = target.blitCommandEncoder();
+          metal_encoder_count++;
+          BlitChain commands(*this);
+          data->fence_wait.forEach([&](auto id) { commands.waitForFence(fence_pool_[id]); });
+          data->fence_update.forEach([&](auto id) { commands.updateFence(fence_pool_[id]); });
+          commands.encodeTo(relay);
+          relay.endEncoding();
+        }
         // without a layer, the frame goes to the window through GDI once the command buffer completes
         if (drawable && data->after > 0)
           target.presentDrawableAfterMinimumDuration(drawable, data->after);
@@ -1700,40 +1717,10 @@ ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, ui
           target.presentDrawable(drawable);
       };
       if constexpr (Metal4) {
-        // later passes wait for the present's fences in place of those it waits for, and the Metal 3 queue can't
-        // update them
-        auto relay = cmdbuf.blitCommandEncoder();
-        metal_encoder_count++;
-        BlitChain commands(*this);
-        data->fence_wait.forEach([&](auto id) { commands.waitForFence(fence_pool_[id]); });
-        data->fence_update.forEach([&](auto id) { commands.updateFence(fence_pool_[id]); });
-        commands.encodeTo(relay);
-        relay.endEncoding();
-        if (auto metal3 = queue_.Metal3CommandBuffer()) {
-          // commits the frame's work, before the wait for a drawable
-          cmdbuf.BeginMetal3(metal3);
-          auto none = [](WMT::RenderCommandEncoder) {};
-          present(metal3, none, none);
-          // without a drawable too: the queue will wait for the value
-          shown_waits_.Flushed(data->shown, cmdbuf.CommitMetal3(metal3));
-        } else {
-          ERR("Metal gave no Metal 3 command buffer: a frame is not shown");
-        }
-        if (data->shown.now)
-          if (auto value = shown_waits_.WaitBefore(~ShownWaits::Mask(0)))
-            cmdbuf.WaitShown(value);
+        present(cmdbuf.BeginPresent());
+        cmdbuf.CommitPresent();
       } else {
-        present(
-            cmdbuf,
-            [&](WMT::RenderCommandEncoder encoder) {
-              data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
-            },
-            [&](WMT::RenderCommandEncoder encoder) {
-              data->fence_update.forEach([&](auto id) {
-                encoder.updateFence(fence_pool_[id], WMTRenderStageFragment);
-              });
-            }
-        );
+        present(cmdbuf);
       }
       data->~PresentData();
       break;
@@ -1983,7 +1970,6 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
           if (clear->clear_dsv == 0) {
             take_fences();
             currentFrameStatistics().clear_pass_optimized++;
-            render->shown_wait |= clear->shown_wait;
             clear->~ClearEncoderData();
             clear->next = nullptr;
             clear->type = EncoderType::Null;
@@ -1997,7 +1983,6 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
             }
             take_fences();
             currentFrameStatistics().clear_pass_optimized++;
-            render->shown_wait |= clear->shown_wait;
             clear->~ClearEncoderData();
             clear->next = nullptr;
             clear->type = EncoderType::Null;
@@ -2041,7 +2026,6 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         render->fence_wait.subtract(resolve->fence_update);
 
         currentFrameStatistics().resolve_pass_optimized++;
-        render->shown_wait |= resolve->shown_wait;
         resolve->~ResolveEncoderData();
         resolve->next = nullptr;
         resolve->type = EncoderType::Null;
@@ -2062,7 +2046,6 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         c1->fence_wait.merge(c0->fence_wait);
         c1->fence_wait.subtract(c0->fence_update);
         currentFrameStatistics().clear_pass_optimized++;
-        c1->shown_wait |= c0->shown_wait;
         c0->~ClearEncoderData();
         c0->next = nullptr;
         c0->type = EncoderType::Null;
@@ -2075,7 +2058,6 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
           c1->fence_wait.merge(c0->fence_wait);
           c1->fence_wait.subtract(c0->fence_update);
           currentFrameStatistics().clear_pass_optimized++;
-          c1->shown_wait |= c0->shown_wait;
           c0->~ClearEncoderData();
           c0->next = nullptr;
           c0->type = EncoderType::Null;
@@ -2176,7 +2158,6 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       */
 
       currentFrameStatistics().render_pass_optimized++;
-      r1->shown_wait |= r0->shown_wait;
       r0->~RenderEncoderData();
       r0->next = nullptr;
       r0->type = EncoderType::Null;

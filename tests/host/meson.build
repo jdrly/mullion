@@ -87,8 +87,8 @@ test('host_resource_initializer', executable('host_resource_initializer',
      cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers', '-fno-sanitize=vptr'],
      link_args : ['-Wl,-dead_strip'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
-# D3D11's Metal 4 queue, the presents it hands to Metal 3 (mullion_metal4.hpp) and its spatial scaler, with the
-# bridge faked
+# D3D11's Metal 4 queue, its presents and what it hands to Metal 3 (mullion_metal4.hpp), and its spatial scaler, with
+# the bridge faked
 test('host_metal4', executable('host_metal4',
      ['metal4.cpp', '../../src/mullion/mullion_metal4.cpp', '../../src/mullion/mullion_residency.cpp',
       '../../src/mullion/mullion_scaler.cpp'],

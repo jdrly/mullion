@@ -72,8 +72,9 @@ public:
       if (!expect(row.size() == 7, "bad hitch-wait row"))
         return true;
       expect(row[1] == queue_ && row[2] == number_ && ++waits_ <= 8, "a wait without its hitch, or too many");
-      expect(row[3] == "latency" || row[3] == "cpu" || row[3] == "query" || row[3] == "fence", "unknown wait %s",
-             row[3].c_str());
+      expect(row[3] == "latency" || row[3] == "cpu" || row[3] == "query" || row[3] == "fence" ||
+                 row[3] == "drawable",
+             "unknown wait %s", row[3].c_str());
       const auto began = number(row[5]);
       expect(number(row[4]) && began <= ended_ && began + number(row[6]) > began_, "a wait outside its hitch");
     } else if (row[0] == "hitch-dropped") {

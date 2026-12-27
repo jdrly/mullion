@@ -13,8 +13,7 @@ My decisions are in [`adr/`](adr/README.md).
 - The build and its workflow, and the shader cache's version, both below.
 - A swap chain on another process's window, as Steam's web helper makes one, gets no Metal view and presents through
   GDI. `winemac.drv` returns no data for such a window, and upstream reads through that `NULL`.
-- Direct3D 11 runs on a Metal 4 command queue and presents through a Metal 3 one, below. Upstream uses Metal 3 for
-  both.
+- Direct3D 11 runs on a Metal 4 command queue and presents through it, below. Upstream uses Metal 3 for both.
 - A Direct3D 11 timestamp query reads its command buffers' GPU time, below.
 - A Direct3D 11 device keeps its memory resident in one `MTLResidencySet`, below.
 - A Direct3D 11 render pass attaches only the depth and stencil planes its draws use, below.
@@ -37,24 +36,29 @@ Nothing turns it on or off. Without Metal 4, or if Metal makes no queue or event
 stays on Metal 3. Both record through the same code (`ArgumentEncodingContext::flushCommands`), and the bridge replays
 the commands into Metal 4 encoders as it does for Direct3D 12.
 
-- **Presents go through Metal 3.** macOS shows frames unevenly, and the pointer over them, when a Metal 4 command
-  buffer presents them. So the present pass is in a Metal 3 command buffer that waits for the frame's Metal 4 work.
-- **The next frame doesn't wait for the present.** The Metal 4 queue waits only before the first pass that writes a back
-  buffer a present may still read, for up to 8 back buffers. A ninth takes the first one's place, and the queue then
-  waits right after that present.
-- **A present that fails can't block the queue.** Without a drawable its command buffer still signals. After a GPU
-  error the thread that finishes chunks signals what is missing.
+- **A present is a Metal 4 command buffer of its own.** The frame's work is committed before the present asks for a
+  drawable, so the GPU draws the frame while the present waits. The present is committed before anything else is
+  encoded, as a command buffer has one drawable. With a sync interval or a frame cap it uses
+  `presentDrawable:afterMinimumDuration:`, and otherwise `presentDrawable:`.
+- **The queue waits for the drawable, and the work after the present with it.** A pass that overwrites the back buffer
+  the present read waits for the present's fence, like any other pass. When the presents went through Metal 3, the next
+  frame could start before the drawable was free.
+- **A frame without a drawable still passes its fences on**, in an empty pass, because later passes wait for those
+  only. A window without a Metal layer gets its frame through GDI: a fence orders the pass and the copy to memory.
+- **A present's command buffer has a residency set of its own** for what the device's set doesn't have: the gamma ramp,
+  and the texture and buffer of a GDI frame. The drawable is resident through its layer's set.
 - **First contents of resources go to a Metal 4 queue of their own**, so the GPU writes them beside a frame and no
   upload waits for a present. The frame that uses them waits for the uploads' event. What an upload uses stays in the
   residency set until the GPU is done with it, and an upload that fails still gets its event signalled. Without Metal 4
   this queue is a Metal 3 one (`src/mullion/mullion_resource_initializer.hpp`).
 - **MetalFX's spatial scaler is a Metal 4 one** and runs in the frame's own command buffer, between two passes that
   order it with a fence. Where MetalFX makes no Metal 4 one, a Metal 3 one runs in a Metal 3 command buffer and the
-  queue waits for it. The temporal scaler (DLSS) is always run that way.
-- **Render, clear and resolve passes update their fences after all stages, and up to Apple9 they wait before all of
-  them.** With the fences of single stages, Metal 4 hung an M2 in my DXMT fork. Vertex work can overlap the previous
-  pass less than on Metal 3. From Apple10 (M5) what only the fragment stage or the attachments need is waited for before
-  the fragment stage alone, so vertex work overlaps again. My M5 Max gained nothing from narrower updates.
+  queue waits for it. The temporal scaler (DLSS) is always run that way. After a GPU error the thread that finishes
+  chunks signals what is missing.
+- **Render, clear, resolve and present passes update their fences after all stages, and up to Apple9 they wait before
+  all of them.** With the fences of single stages, Metal 4 hung an M2 in my DXMT fork. Vertex work can overlap the
+  previous pass less than on Metal 3. From Apple10 (M5) what only the fragment stage or the attachments need is waited
+  for before the fragment stage alone, so vertex work overlaps again. My M5 Max gained nothing from narrower updates.
 - A Metal 4 command buffer can't signal or wait for an event inside, so a chunk has one more command buffer for each.
   All of them are kept until the GPU is done with the chunk.
 
@@ -144,6 +148,8 @@ Metal libraries and pipelines, or used the shader cache, with their count and ti
 <directory>` lists the longest ones.
 
 - A hitch keeps the 16 chunks and 8 waits that lasted longest, and says how many it left out.
+- A thread's wait for a drawable is one of the waits, named `drawable`. The profile has every one of them, also those of
+  frames that weren't a hitch.
 - Events go through a buffer of 4096 to a thread of their own, which writes the hitches about once a second. When the
   buffer is full, events are dropped and counted.
 - A hitch in about the last two seconds before the game exits isn't written.
@@ -181,7 +187,7 @@ All of it is Direct3D 11 work, and none of it has a switch:
 | 1.3 | name every resource of every pass with `useResource` |
 | 1.4 | load and store depth and stencil planes no draw uses, or add staging memory to command buffers one by one |
 | 1.5, 1.6 | look up more than a pass number to see what a pass used, or walk unchanged views and samplers |
-| 1.7 | encode through Metal 3, except presents and MetalFX's temporal scaler |
+| 1.7 | encode through Metal 3, except MetalFX's temporal scaler |
 
 ## The build
 

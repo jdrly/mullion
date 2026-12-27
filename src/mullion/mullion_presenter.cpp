@@ -190,7 +190,10 @@ Presenter::encodeCommands(
   layer_.setProps(state.layer_props);
   layer_.setColorSpace(state.colorspace);
 
+  auto began = diag::profile && layer_ ? diag::Now() : 0;
   auto drawable = layer_ ? layer_.nextDrawable() : WMT::MetalDrawable{};
+  if (began)
+    diag::Waited("drawable", began);
   if (layer_ && !drawable)
     return {};
   auto number = ++frames_;
@@ -210,6 +213,8 @@ Presenter::encodeCommands(
     texture_info.array_length = 1;
     window_target_ = device_.newTexture(texture_info);
   }
+  if (!layer_ && !window_fence_)
+    window_fence_ = device_.newFence();
   WMT::Texture target = drawable ? drawable.texture() : window_target_;
 
   WMTRenderPassInfo info;
@@ -231,7 +236,10 @@ Presenter::encodeCommands(
         Logger::info("encoder " + label);
     }
   }
+  constexpr auto kWindowStages = WMTRenderStages(WMTRenderStagePreRaster | WMTRenderStageFragment);
   wait_fences(encoder);
+  if (!layer_)
+    encoder.waitForFence(window_fence_, kWindowStages);
   encoder.setFragmentTexture(backbuffer, 0);
   encoder.setFragmentTexture(state.gamma_lut, 1);
 
@@ -245,6 +253,8 @@ Presenter::encodeCommands(
   encoder.setViewport({0, 0, width, height, 0, 1});
   encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
   update_fences(encoder);
+  if (!layer_)
+    encoder.updateFence(window_fence_, kWindowStages);
   encoder.endEncoding();
 
   // a layer whose drawable timed out drops this frame; only a window without a layer takes frames through GDI
@@ -266,7 +276,9 @@ Presenter::encodeCommands(
     auto blit = cmdbuf.blitCommandEncoder();
     if (encoder_count)
       (*encoder_count)++;
+    blit.waitForFence(window_fence_);
     blit.encodeCommands((const wmtcmd_blit_nop *)&copy);
+    blit.updateFence(window_fence_);
     blit.endEncoding();
     std::lock_guard lock(window_mutex_);
     window_frames_.push_back(std::move(frame));

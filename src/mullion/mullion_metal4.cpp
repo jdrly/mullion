@@ -22,10 +22,10 @@ Metal4Queue::Create(WMT::Device device, std::shared_ptr<DeviceResidency> residen
   std::unique_ptr<Metal4Queue> made(new Metal4Queue());
   made->queue_ = device.newMTL4CommandQueue();
   made->done_ = device.newSharedEvent();
-  made->frame_ = device.newSharedEvent();
-  made->shown_ = device.newSharedEvent();
+  made->handed_ = device.newSharedEvent();
+  made->returned_ = device.newSharedEvent();
   made->fence_ = device.newFence();
-  if (!made->queue_ || !made->done_ || !made->frame_ || !made->shown_ || !made->fence_) {
+  if (!made->queue_ || !made->done_ || !made->handed_ || !made->returned_ || !made->fence_) {
     WARN("D3D11 uses a Metal 3 command queue: Metal made no Metal 4 command queue, or none of its events");
     return nullptr;
   }
@@ -40,21 +40,21 @@ Metal4Queue::Wait(Submissions &submissions, WMT::SharedEvent event, uint64_t val
   bool failed = false;
   for (auto &submission : submissions.cmdbufs) {
     if (submission.handoff)
-      Signalled(frame_, submission.handoff, failed);
+      Signalled(handed_, submission.handoff, failed);
     submission.visit([](auto &cmdbuf) { cmdbuf.waitUntilCompleted(); });
     failed |= submission.status() == WMTCommandBufferStatusError;
     if (submission.handoff)
-      Signalled(shown_, submission.handoff, failed);
+      Signalled(returned_, submission.handoff, failed);
   }
   // the queue's last act for the chunk: it is done with the chunk's events too
   Signalled(event, value, failed);
 }
 
 WMT::Metal4CommandBuffer
-Metal4Encoding::Open() {
+Metal4Encoding::Open(WMT::ResidencySet resident) {
   if (!open_) {
     WMT::Reference<WMT::Metal4CommandBuffer> cmdbuf(MTL4CommandBuffer_new(
-        queue_.queue_, queue_.fence_, queue_.done_, ++queue_.done_value_, NULL_OBJECT_HANDLE,
+        queue_.queue_, queue_.fence_, queue_.done_, ++queue_.done_value_, resident,
         // the most Metal's argument tables have of textures and samplers
         {kCustomBufferArgumentIndex0 + 1, 128, 16}
     ));
@@ -92,25 +92,31 @@ Metal4Encoding::Finish(WMT::Event event, uint64_t value) {
 void
 Metal4Encoding::BeginMetal3(WMT::CommandBuffer cmdbuf) {
   Commit();
-  queue_.queue_.signalEvent(queue_.frame_, ++queue_.handoff_value_);
-  cmdbuf.encodeWaitForEvent(queue_.frame_, queue_.handoff_value_);
-}
-
-uint64_t
-Metal4Encoding::CommitMetal3(WMT::CommandBuffer cmdbuf) {
-  auto value = queue_.handoff_value_;
-  cmdbuf.encodeSignalEvent(queue_.shown_, value);
-  submissions_.cmdbufs.push_back({WMT::Reference<WMT::CommandBuffer>(cmdbuf), value});
-  cmdbuf.commit();
-  heartbeat::Submitted();
-  return value;
+  queue_.queue_.signalEvent(queue_.handed_, ++queue_.handoff_value_);
+  cmdbuf.encodeWaitForEvent(queue_.handed_, queue_.handoff_value_);
 }
 
 void
-Metal4Encoding::WaitShown(uint64_t value) {
-  Commit();
-  queue_.queue_.waitForEvent(queue_.shown_, value);
+Metal4Encoding::CommitMetal3(WMT::CommandBuffer cmdbuf) {
+  auto value = queue_.handoff_value_;
+  cmdbuf.encodeSignalEvent(queue_.returned_, value);
+  submissions_.cmdbufs.push_back({WMT::Reference<WMT::CommandBuffer>(cmdbuf), value});
+  cmdbuf.commit();
+  heartbeat::Submitted();
+  queue_.queue_.waitForEvent(queue_.returned_, value);
   waits_ = true;
+}
+
+WMT::Metal4CommandBuffer
+Metal4Encoding::BeginPresent() {
+  Commit();
+  // the presenter's gamma ramp, and its texture and buffer for a window without a layer, are in no set
+  return Open(queue_.residency_->set());
+}
+
+void
+Metal4Encoding::CommitPresent() {
+  Commit();
 }
 
 void

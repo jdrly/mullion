@@ -1,9 +1,9 @@
-// contract: a D3D11 chunk's work on the Metal 4 queue and its presents on the Metal 3 one run in the order the
-// application gave them, whichever of them fails; no command buffer goes before the GPU is done with it; and the queue
-// waits for a present only before it writes what the present reads (mullion_metal4.hpp). a spatial scaler for that
-// queue is a Metal 4 one, or a Metal 3 one that says so where MetalFX makes none, and lives as long as a chunk holds it
-// (mullion_scaler.hpp). the bridge is a fake here: two queues that run command buffers, signals and waits one at a
-// time, each only once what it waits for has come
+// contract: a D3D11 chunk's work and its presents run on the Metal 4 queue in the order the application gave them,
+// whichever of them fails; a present has a command buffer of its own, and only what comes after it waits for its
+// drawable; no command buffer goes before the GPU is done with it (mullion_metal4.hpp). a spatial scaler for that
+// queue is a Metal 4 one, or a Metal 3 one that says so where MetalFX makes none, whose work the queue waits for, and
+// lives as long as a chunk holds it (mullion_scaler.hpp). the bridge is a fake here: two queues that run command
+// buffers, signals and waits one at a time, each only once what it waits for has come
 #include "../../src/mullion/mullion_metal4.hpp"
 #include "log/log.hpp"
 #include "mullion_heartbeat.hpp"
@@ -24,7 +24,7 @@ using namespace mullion;
   std::printf("failed: line %d: %s\n", __LINE__, #what), std::exit(1)
 
 struct Step {
-  enum Kind { Work, Done, Signal, Wait } kind;
+  enum Kind { Work, Done, Signal, Wait, Drawable } kind;
   obj_handle_t object;
   uint64_t value = 0;
 };
@@ -36,7 +36,8 @@ struct Buffer {
   std::vector<Step> waits, signals;
   std::string work;
   int groups = 0;
-  bool committed = false, done = false, fails = false;
+  obj_handle_t residency = 0, drawable = 0;
+  bool committed = false, done = false, fails = false, refused = false;
 };
 
 static constexpr obj_handle_t kDevice = 1, kSet = 2, kMetal3 = 3;
@@ -50,8 +51,7 @@ static obj_handle_t next = 100;
 static std::string ran;
 // which queue runs where both can
 static bool metal4_first = false;
-// the Metal 3 queue runs nothing, as when no drawable is free
-static bool presents_wait = false;
+static bool no_drawable_is_free = false;
 // an event and the values the GPU gave it
 static obj_handle_t watched = 0;
 static std::vector<uint64_t> signals;
@@ -82,11 +82,13 @@ Advance() {
     order.insert(metal4_first ? order.begin() : order.end(), queue.first);
   for (auto handle : order) {
     auto &steps = queues[handle];
-    if (steps.empty() || (presents_wait && handle == kMetal3))
+    if (steps.empty())
       continue;
     auto step = steps.front();
     EXPECT(Lives(step.object));
     if (step.kind == Step::Wait && events[step.object] < step.value)
+      continue;
+    if (step.kind == Step::Drawable && no_drawable_is_free)
       continue;
     if (step.kind == Step::Signal) {
       events[step.object] = step.value;
@@ -219,10 +221,10 @@ MTL4CommandBuffer_new(
     obj_handle_t queue, obj_handle_t, obj_handle_t event, uint64_t value, obj_handle_t residency,
     struct WMTMetal4BindingCounts bindings
 ) {
-  EXPECT(!residency && bindings.buffers <= 31 && bindings.textures <= 128 && bindings.samplers <= 16);
+  EXPECT(bindings.buffers <= 31 && bindings.textures <= 128 && bindings.samplers <= 16);
   std::lock_guard lock(fake);
   auto made = Make();
-  buffers[made] = {.metal4 = true, .queue = queue, .event = event, .value = value};
+  buffers[made] = {.metal4 = true, .queue = queue, .event = event, .value = value, .residency = residency};
   return made;
 }
 // an encoder is its command buffer here
@@ -240,8 +242,22 @@ MTL4CommandBuffer_commit(obj_handle_t handle) {
   auto &buffer = buffers.at(handle);
   EXPECT(!buffer.committed && !buffer.groups);
   buffer.committed = true;
+  // one that couldn't be encoded never reaches the queue, nor does its drawable
+  if (buffer.refused) {
+    buffer.done = true;
+    return;
+  }
+  if (buffer.drawable)
+    queues.at(buffer.queue).push_back({Step::Drawable, handle});
   for (auto step : {Step{Step::Work, handle}, {Step::Done, handle}, {Step::Signal, buffer.event, buffer.value}})
     queues.at(buffer.queue).push_back(step);
+}
+void
+MTL4CommandBuffer_present(obj_handle_t handle, obj_handle_t drawable, double) {
+  std::lock_guard lock(fake);
+  auto &buffer = buffers.at(handle);
+  EXPECT(!buffer.committed && !buffer.drawable && drawable);
+  buffer.drawable = drawable;
 }
 void
 MTL4CommandBuffer_waitUntilCompleted(obj_handle_t handle) {
@@ -252,9 +268,9 @@ MTL4CommandBuffer_feedback(obj_handle_t handle) {
   std::lock_guard lock(fake);
   auto &buffer = buffers.at(handle);
   return {.status = uint32_t(
-              !buffer.done   ? WMTCommandBufferStatusCommitted
-              : buffer.fails ? WMTCommandBufferStatusError
-                             : WMTCommandBufferStatusCompleted
+              !buffer.done                      ? WMTCommandBufferStatusCommitted
+              : buffer.fails || buffer.refused ? WMTCommandBufferStatusError
+                                               : WMTCommandBufferStatusCompleted
           )};
 }
 void
@@ -343,7 +359,6 @@ mullion::Logger::warn(const std::string &) {
 struct Queue {
   std::unique_ptr<Metal4Queue> metal4 = Metal4Queue::Create(WMT::Device{kDevice}, DeviceResidency::Create({kDevice}));
   WMT::Reference<WMT::SharedEvent> event{Make()};
-  ShownWaits shown;
   uint64_t value = 0;
 
   void
@@ -368,10 +383,31 @@ Encode(Metal4Encoding &encoding, const char *work, bool fails = false) {
   buffers.at(encoder.handle).fails |= fails;
 }
 
-// as flushCommands presents. `texture` is what the present reads
+enum class Shows { Frame, NoDrawable, GpuError, Refused };
+
+// as flushCommands presents
 static void
-Present(Queue &queue, Metal4Encoding &encoding, const void *texture, const char *work, bool fails = false) {
-  auto present = queue.shown.Presented(texture);
+Present(Metal4Encoding &encoding, Submissions &chunk, const char *work, Shows shows = Shows::Frame) {
+  auto cmdbuf = encoding.BeginPresent();
+  std::lock_guard lock(fake);
+  // what came before is on its way, however long the drawable takes
+  for (size_t i = 0; i + 1 < chunk.cmdbufs.size(); i++)
+    EXPECT(buffers.at(chunk.cmdbufs[i].visit([](auto &cmdbuf) { return cmdbuf.handle; })).committed);
+  auto &buffer = buffers.at(cmdbuf.blitCommandEncoder().handle);
+  // the presenter's own textures are in no set the queue has
+  EXPECT(!buffer.committed && buffer.work.empty() && buffer.residency == kSet);
+  buffer.work = work;
+  buffer.fails = shows == Shows::GpuError;
+  buffer.refused = shows == Shows::Refused;
+  if (shows != Shows::NoDrawable)
+    cmdbuf.presentDrawableAfterMinimumDuration({77}, 1. / 60);
+  encoding.CommitPresent();
+  EXPECT(buffer.committed);
+}
+
+// as flushCommands hands a scaler that only Metal 3 has to Metal 3
+static void
+Upscale(Metal4Encoding &encoding, const char *work, bool fails = false) {
   Encode(encoding, "");
   auto cmdbuf = WMT::CommandQueue{kMetal3}.commandBuffer();
   encoding.BeginMetal3(cmdbuf);
@@ -380,43 +416,7 @@ Present(Queue &queue, Metal4Encoding &encoding, const void *texture, const char 
     buffers.at(cmdbuf.handle).work = work;
     buffers.at(cmdbuf.handle).fails = fails;
   }
-  queue.shown.Flushed(present, encoding.CommitMetal3(cmdbuf));
-}
-
-static void
-Write(Queue &queue, Metal4Encoding &encoding, const void *texture, const char *work) {
-  if (auto value = queue.shown.WaitBefore(queue.shown.Written(texture)))
-    encoding.WaitShown(value);
-  Encode(encoding, work);
-}
-
-static void
-Slots() {
-  int textures[ShownWaits::kSlots + 1]{};
-  ShownWaits waits;
-  EXPECT(!waits.Written(&textures[0]) && !waits.WaitBefore(0));
-  for (unsigned i = 0; i < ShownWaits::kSlots; i++) {
-    auto present = waits.Presented(&textures[i]);
-    EXPECT(present.slot == i && !present.now);
-    waits.Flushed(present, i + 1);
-  }
-  EXPECT(!waits.Written(&textures[ShownWaits::kSlots]));
-  // once for each value, and a later one covers those before it
-  auto third = waits.Written(&textures[2]);
-  EXPECT(waits.WaitBefore(third) == 3 && !waits.WaitBefore(third));
-  EXPECT(!waits.WaitBefore(waits.Written(&textures[0])));
-  EXPECT(waits.WaitBefore(waits.Written(&textures[3]) | waits.Written(&textures[5])) == 6);
-  // the same texture again keeps its slot
-  auto again = waits.Presented(&textures[2]);
-  EXPECT(again.slot == 2 && !again.now);
-  waits.Flushed(again, 9);
-  EXPECT(waits.WaitBefore(third) == 9);
-  // one more texture than slots takes the first one's, whose writes then ask for nothing
-  auto evicts = waits.Presented(&textures[ShownWaits::kSlots]);
-  EXPECT(evicts.slot == 0 && evicts.now);
-  EXPECT(!waits.Written(&textures[0]) && waits.Written(&textures[ShownWaits::kSlots]) == 1);
-  waits.Flushed(evicts, 10);
-  EXPECT(waits.WaitBefore(~ShownWaits::Mask(0)) == 10);
+  encoding.CommitMetal3(cmdbuf);
 }
 
 static void
@@ -462,26 +462,27 @@ FallsBack() {
 static void
 Orders() {
   Queue queue;
-  int first = 0, second = 0;
   Submissions chunks[4];
   ran.clear();
   {
     Metal4Encoding encoding(*queue.metal4, chunks[0]);
-    Write(queue, encoding, &first, "a");
-    Present(queue, encoding, &first, "[1]");
-    // another texture: no wait, so this is one buffer after the present's
-    Write(queue, encoding, &second, "b");
-    auto before = chunks[0].cmdbufs.size();
+    Encode(encoding, "a");
+    Upscale(encoding, "[u]");
+    Encode(encoding, "b");
+    Present(encoding, chunks[0], "[1]");
     Encode(encoding, "c");
-    EXPECT(chunks[0].cmdbufs.size() == before && before == 3);
+    auto before = chunks[0].cmdbufs.size();
+    Encode(encoding, "d");
+    EXPECT(chunks[0].cmdbufs.size() == before && before == 5);
     queue.Finish(encoding);
   }
   {
+    // two presents with nothing between them, the second at the chunk's end
     Metal4Encoding encoding(*queue.metal4, chunks[1]);
-    Encode(encoding, "d");
-    Write(queue, encoding, &first, "e");
-    EXPECT(chunks[1].cmdbufs.size() == 2);
+    Present(encoding, chunks[1], "[2]");
+    Present(encoding, chunks[1], "[3]");
     queue.Finish(encoding);
+    EXPECT(chunks[1].cmdbufs.size() == 2);
   }
   // no encoder, then a wait at the end, with events only the chunk keeps
   for (int i : {2, 3}) {
@@ -497,69 +498,42 @@ Orders() {
   }
   for (uint64_t i = 0; i < 4; i++)
     queue.Wait(chunks[i], i + 1);
-  EXPECT(ran.find("[1]") < ran.find("e") && ran.find("a") < ran.find("[1]") && ran.find("b") < ran.find("d"));
+  EXPECT(ran == "a[u]b[1]cd[2][3]f");
 }
 
-// a frame is one command buffer for its work and one for its present, and one more where the queue waits for the last
-// present before the frame writes what that reads. the queue's event is signalled by the queue, after the chunk's Metal 4
-// work, so it neither waits for a drawable nor goes back when a later chunk is ahead of a present
+// a frame is one command buffer for its work and one for its present, and only a present's has a set beside the
+// queue's. one that has to wait for its drawable holds up neither the frame's work nor the encoding of the next frame
 static void
 Frames() {
-  auto kinds = [](Submissions &chunk) {
-    std::string kinds;
-    for (auto &submission : chunk.cmdbufs)
-      kinds += submission.handoff ? '3' : '4';
-    return kinds;
-  };
-  for (bool overlaps : {false, true}) {
-    Queue queue;
-    int backs[2]{};
-    Submissions chunks[4];
-    signals.clear();
-    watched = queue.event;
-    ran.clear();
-    for (int i = 0; i < 4; i++) {
-      Metal4Encoding encoding(*queue.metal4, chunks[i]);
-      Encode(encoding, "s");
-      // the texture the last frame presented, or one that no present reads yet
-      if (overlaps || i < 2)
-        Write(queue, encoding, &backs[overlaps ? 0 : i], "b");
-      Present(queue, encoding, &backs[overlaps ? 0 : i % 2], "p");
-      if (i == 3)
-        Encode(encoding, "after");
-      queue.Finish(encoding);
-      EXPECT(kinds(chunks[i]) == std::string(overlaps && i ? "443" : "43") + (i == 3 ? "4" : ""));
+  Queue queue;
+  Submissions chunks[3];
+  signals.clear();
+  watched = queue.event;
+  ran.clear();
+  no_drawable_is_free = true;
+  for (int i = 0; i < 3; i++) {
+    Metal4Encoding encoding(*queue.metal4, chunks[i]);
+    Encode(encoding, "s");
+    // the second frame is dropped
+    Present(encoding, chunks[i], "p", i == 1 ? Shows::NoDrawable : Shows::Frame);
+    if (i == 2)
+      Encode(encoding, "after");
+    queue.Finish(encoding);
+    EXPECT(chunks[i].cmdbufs.size() == (i == 2 ? 3 : 2));
+    for (size_t k = 0; k < chunks[i].cmdbufs.size(); k++) {
+      auto &buffer = buffers.at(chunks[i].cmdbufs[k].visit([](auto &cmdbuf) { return cmdbuf.handle; }));
+      EXPECT(buffer.metal4 && buffer.residency == (k == 1 ? kSet : 0) && !buffer.drawable == (k != 1 || i == 1));
     }
-    for (uint64_t i = 0; i < 4; i++)
-      queue.Wait(chunks[i], i + 1);
-    EXPECT((signals == std::vector<uint64_t>{1, 2, 3, 4}));
-    EXPECT(ran.size() == (overlaps ? 4 : 2) + 4 + 4 + std::string("after").size());
-    watched = 0;
   }
-  {
-    // a present that has no drawable yet holds up neither the event of its own chunk nor the next one's
-    Queue queue;
-    int back = 0;
-    Submissions chunks[2];
-    signals.clear();
-    watched = queue.event;
-    presents_wait = true;
-    for (auto &chunk : chunks) {
-      Metal4Encoding encoding(*queue.metal4, chunk);
-      Encode(encoding, "s");
-      if (&chunk == chunks)
-        Present(queue, encoding, &back, "p");
-      queue.Finish(encoding);
-    }
-    while (Advance())
-      ;
-    EXPECT((signals == std::vector<uint64_t>{1, 2}));
-    presents_wait = false;
-    for (uint64_t i = 0; i < 2; i++)
-      queue.Wait(chunks[i], i + 1);
-    EXPECT(signals.size() == 2);
-    watched = 0;
-  }
+  while (Advance())
+    ;
+  EXPECT(ran == "s" && signals.empty());
+  no_drawable_is_free = false;
+  for (uint64_t i = 0; i < 3; i++)
+    queue.Wait(chunks[i], i + 1);
+  EXPECT(ran == "spspspafter");
+  EXPECT((signals == std::vector<uint64_t>{1, 2, 3}));
+  watched = 0;
 }
 
 static void
@@ -581,28 +555,30 @@ Groups() {
   queue.Wait(chunk, 1);
 }
 
-// a present or the frame's work fails, and the work after it still runs
+// a present, the frame's work or its upscale fails, and the work after it still runs
 static void
 Failures() {
-  for (bool present : {true, false}) {
+  enum { Refused, GpuError, Work, Scaler };
+  for (auto fails : {Refused, GpuError, Work, Scaler}) {
     Queue queue;
-    int texture = 0;
     Submissions chunks[4];
     ran.clear();
     for (int i = 0; i < 4; i++) {
+      bool now = i == 1 || i == 2;
       Metal4Encoding encoding(*queue.metal4, chunks[i]);
-      Write(queue, encoding, &texture, "w");
-      Encode(encoding, "", !present && i == 1);
-      Present(queue, encoding, &texture, "p", present && i < 2);
+      Encode(encoding, "w", now && fails == Work);
+      Upscale(encoding, "u", now && fails == Scaler);
+      Present(encoding, chunks[i], "p",
+              !now || fails > GpuError ? Shows::Frame : fails == Refused ? Shows::Refused : Shows::GpuError);
       queue.Finish(encoding);
     }
     for (int i = 0; i < 4; i++)
       queue.Wait(chunks[i], i + 1);
-    EXPECT(ran == (present ? "wwwpwp" : "wppwpwp"));
+    EXPECT(ran == (fails == Work ? "wupupupwup" : fails == Scaler ? "wupwpwpwup" : "wupwuwuwup"));
   }
 }
 
-// the encode and the finish thread, with some presents that fail
+// the encode and the finish thread, with some upscales and presents that fail
 static void
 Threads() {
   Queue queue;
@@ -621,14 +597,15 @@ Threads() {
       queue.Wait(chunk, i);
     }
   });
-  int textures[3]{};
   for (uint64_t i = 0; i < kChunks; i++) {
     Submissions chunk;
     {
       Metal4Encoding encoding(*queue.metal4, chunk);
-      Write(queue, encoding, &textures[i % 3], "");
+      Encode(encoding, "");
+      if (i % 3 == 0)
+        Upscale(encoding, "", i % 11 == 0);
       if (i % 5)
-        Present(queue, encoding, &textures[i % 3], "", i % 7 == 0);
+        Present(encoding, chunk, "", i % 7 == 0 ? Shows::GpuError : i % 7 == 1 ? Shows::Refused : Shows::Frame);
       queue.Finish(encoding);
     }
     std::unique_lock lock(mutex);
@@ -692,7 +669,6 @@ Scalers() {
 
 int
 main() {
-  Slots();
   Times();
   FallsBack();
   Scalers();

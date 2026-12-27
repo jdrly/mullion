@@ -2,8 +2,10 @@
 // it, whichever of its planes the pass took (ArgumentEncodingContext::checkEncoderRelation); and an encoder's commands
 // go to Metal in one call: its waits, its bindings, its marshals, what the pass recorded and its updates, in that order
 // (ArgumentEncodingContext::flushCommands); and a MetalFX scaler comes between the passes that order it, in a command
-// buffer of its own kind: on a Metal 4 queue only a Metal 3 one is handed to Metal 3. the functions are the library's,
-// and only the bridge and what they and the context's constructor call are fakes here: the linker drops the rest
+// buffer of its own kind: on a Metal 4 queue only a Metal 3 one is handed to Metal 3; and a present is committed by
+// itself, after the work before it, and passes its fences on whether it has a drawable or not, so that a pass which
+// overwrites what it reads comes after it. the functions are the library's, and only the bridge and what they and the
+// context's constructor call are fakes here: the linker drops the rest
 #include <windows.h>
 // mullion_diag.hpp's, which only a Windows compiler knows
 BOOL QueryPerformanceFrequency(LARGE_INTEGER *);
@@ -11,8 +13,12 @@ BOOL QueryPerformanceCounter(LARGE_INTEGER *);
 DWORD GetCurrentThreadId();
 #include "../../src/mullion/mullion_context.cpp"
 #include "mullion_heartbeat.hpp"
+#include <bitset>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <optional>
+#include <sstream>
 #include <string>
 
 #define EXPECT(what)                                                                                                   \
@@ -21,11 +27,14 @@ DWORD GetCurrentThreadId();
 
 static constexpr obj_handle_t kFences = 1000;
 // a scaler's, and its fence
-static constexpr obj_handle_t kScaler = 50, kScalerFence = 51, kMetal3Buffer = 60;
+static constexpr obj_handle_t kScaler = 50, kScalerFence = 51, kMetal3Buffer = 60, kDrawable = 70;
 // what the queues get in order: "[" and "]" around an encoder's commands, each command buffer's commit, the events and
 // the scaler with its fence
 static std::string events;
 static bool metal3_buffers = false;
+// what the presenter does with a frame: draws it to a drawable, gets none, or draws it for a window without a layer
+enum class Shows { Drawable, Nothing, Window };
+static Shows shows;
 
 void
 NSObject_retain(obj_handle_t) {}
@@ -217,7 +226,6 @@ void
 MTL4CommandQueue_event(obj_handle_t, obj_handle_t, uint64_t, bool wait) {
   events += wait ? "queue-wait " : "queue-signal ";
 }
-// but for the scalers', no Metal 3 command buffer, so a present ends with the encoder that passes its fences on
 obj_handle_t
 MTLCommandQueue_commandBuffer(obj_handle_t) {
   return metal3_buffers ? kMetal3Buffer : 0;
@@ -314,12 +322,19 @@ MTLCommandBuffer_commit(obj_handle_t buffer) {
   events += "metal3-commit ";
 }
 void
-MTLCommandBuffer_presentDrawable(obj_handle_t, obj_handle_t) {
-  std::abort();
+MTLCommandBuffer_presentDrawable(obj_handle_t, obj_handle_t drawable) {
+  EXPECT(drawable == kDrawable);
+  events += "present3 ";
 }
 void
-MTLCommandBuffer_presentDrawableAfterMinimumDuration(obj_handle_t, obj_handle_t, double) {
-  std::abort();
+MTLCommandBuffer_presentDrawableAfterMinimumDuration(obj_handle_t, obj_handle_t drawable, double after) {
+  EXPECT(drawable == kDrawable && after == 0.5);
+  events += "present3-after ";
+}
+void
+MTL4CommandBuffer_present(obj_handle_t, obj_handle_t drawable, double after) {
+  EXPECT(drawable == kDrawable && (!after || after == 0.5));
+  events += after ? "present4-after " : "present4 ";
 }
 uint64_t
 MTLTexture_width(obj_handle_t) {
@@ -382,14 +397,35 @@ Logger::trace(const std::string &) {}
 template <typename CommandBuffer, typename Encoder>
 WMT::MetalDrawable
 Presenter::encodeCommands(
-    CommandBuffer, WMT::Texture, const PresentState &, std::type_identity_t<std::function<void(Encoder)>> &&,
-    std::type_identity_t<std::function<void(Encoder)>> &&, uint64_t, unsigned *
+    CommandBuffer cmdbuf, WMT::Texture, const PresentState &,
+    std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
+    std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t, unsigned *encoder_count
 ) {
-  std::abort();
+  events += "acquire ";
+  if (shows == Shows::Nothing)
+    return {};
+  WMTRenderPassInfo info{};
+  auto encoder = cmdbuf.renderCommandEncoder(info);
+  ++*encoder_count;
+  wait_fences(encoder);
+  events += "draw ";
+  update_fences(encoder);
+  encoder.endEncoding();
+  if (shows == Shows::Drawable)
+    return {kDrawable};
+  cmdbuf.blitCommandEncoder().endEncoding();
+  ++*encoder_count;
+  events += "copy ";
+  return {};
 }
 template WMT::MetalDrawable Presenter::encodeCommands(
     WMT::CommandBuffer, WMT::Texture, const PresentState &, std::function<void(WMT::RenderCommandEncoder)> &&,
     std::function<void(WMT::RenderCommandEncoder)> &&, uint64_t, unsigned *
+);
+template WMT::MetalDrawable Presenter::encodeCommands(
+    WMT::Metal4CommandBuffer, WMT::Texture, const PresentState &,
+    std::function<void(WMT::Metal4RenderCommandEncoder)> &&, std::function<void(WMT::Metal4RenderCommandEncoder)> &&,
+    uint64_t, unsigned *
 );
 
 std::string
@@ -538,6 +574,8 @@ static constexpr auto kSynchronize = MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
 
 // the queue's constructor starts its threads, and a relation only counts in its statistics, which begin as zeros
 alignas(CommandQueue) static std::byte queue_storage[sizeof(CommandQueue)];
+// so is the presenter, which main holds a reference to: only the fake encodeCommands is called
+alignas(Presenter) static std::byte presenter_storage[sizeof(Presenter)];
 // compared by address only
 alignas(TextureAllocation) static std::byte allocations[3][sizeof(TextureAllocation)];
 
@@ -673,6 +711,14 @@ struct Chunk {
     pass->render_target_array_length = 0;
     pass->render_target_width = pass->render_target_height = 64;
     return pass;
+  }
+
+  PresentData *
+  Present(double after = 0) {
+    auto data = Begin<PresentData>(EncoderType::Present);
+    data->presenter = reinterpret_cast<Presenter *>(presenter_storage);
+    data->after = after;
+    return data;
   }
 
   void
@@ -878,11 +924,127 @@ Streams(bool metal4, WMTGPUFamily apple) {
         __LINE__, chunk.Flush(metal4), Waits(waits, fragment_wait) + fragment_update + Fence("update", id)
     );
   }
-  if (metal4) {
-    auto id = chunk.Begin<PresentData>(EncoderType::Present)->id;
-    auto waits = chunk.End();
-    Expect(__LINE__, chunk.Flush(metal4), Waits(waits) + Fence("update", id));
+}
+
+// what a chunk with work and a present in it, then another present, gives the queue
+static void Presents(bool metal4, WMTGPUFamily apple) {
+  newest_apple = apple;
+  Chunk chunk;
+  const std::string update_stages = metal4 ? "all:" : "frag:",
+                    wait_stages = metal4 && apple < WMTGPUFamilyApple10
+                                      ? "all:"
+                                      : "frag:";
+  const std::string commit = metal4 ? "commit " : "", present = metal4 ? "present4" : "present3";
+  // the presenter encodes each fence by itself
+  auto each = [&](FenceSet fences) {
+    std::string waits;
+    fences.forEach([&](auto id) {
+      waits += "[" + wait_stages + Fence("wait", id) + "] ";
+    });
+    return waits;
+  };
+  for (auto kind : {Shows::Drawable, Shows::Nothing, Shows::Window}) {
+    shows = kind;
+    auto fill = chunk.ctx.startBlitPass()->id;
+    auto fill_waits = chunk.End();
+    std::string expected = "[" + Waits(fill_waits) + Fence("update", fill) + "] " + commit;
+    for (double after : {0.5, 0.}) {
+      auto id = chunk.Present(after)->id;
+      auto waits = chunk.End();
+      const auto update = Fence("update", id);
+      expected += "acquire ";
+      if (kind == Shows::Nothing)
+        expected += "[" + Waits(waits) + update + "] ";
+      else
+        expected += each(waits) + "draw [" + update_stages + update + "] ";
+      if (kind == Shows::Window)
+        expected += "copy ";
+      if (kind == Shows::Drawable)
+        expected += present + (after ? "-after " : " ");
+      expected += commit;
+    }
+    chunk.Encode(metal4);
+    Expect(__LINE__, events, expected + (metal4 ? "queue-signal " : ""));
+    chunk.ctx.$$setEncodingContext(1, 0);
   }
+  shows = Shows::Drawable;
+}
+
+// a pass that writes a back buffer runs after every present that read it, by the fences alone: in the next chunk or
+// hundreds of passes later, when their numbers have come round, and with frames that had no drawable in between
+static void
+Overwrites(bool metal4, unsigned buffers) {
+  constexpr size_t kNodes = 4096;
+  Chunk chunk;
+  std::vector<GenericAccessTracker> trackers(buffers);
+  // the passes each back buffer's next write has to come after
+  std::vector<std::vector<size_t>> before(buffers);
+  // each pass with all that runs before it, and the last pass that updated each fence
+  std::vector<std::bitset<kNodes>> after;
+  std::map<int, size_t> updated;
+  struct Access {
+    unsigned buffer;
+    bool write;
+  };
+  std::vector<std::optional<Access>> accesses;
+  auto access = [&](EncoderData *data, unsigned buffer, bool write) {
+    if (write)
+      trackers[buffer].accessExclusive(data->id, data->fence_wait, data->barrier_state, false);
+    else
+      trackers[buffer].accessShared(data->id, data->fence_wait, data->barrier_state);
+    accesses.push_back({{buffer, write}});
+  };
+  const unsigned gaps[] = {0, 1, 5, 62, 63, 64, 65, 130, 0, 253, 254, 255, 256, 2, 300};
+  unsigned overwritten = 0;
+  for (unsigned frame = 0; frame < 2 * std::size(gaps); frame++) {
+    const auto buffer = frame % buffers;
+    shows = frame % 4 == 3 ? Shows::Nothing : Shows::Drawable;
+    accesses.clear();
+    access(chunk.ctx.startBlitPass(), buffer, true);
+    chunk.End();
+    access(chunk.Present(), buffer, false);
+    chunk.End();
+    for (unsigned i = 0; i < gaps[frame % std::size(gaps)]; i++) {
+      chunk.ctx.startBlitPass();
+      accesses.push_back({});
+      chunk.End();
+    }
+    chunk.Encode(metal4);
+    EXPECT(encoders.size() == accesses.size());
+    for (size_t i = 0; i < encoders.size(); i++) {
+      const auto node = after.size();
+      EXPECT(node < kNodes);
+      auto &earlier = after.emplace_back();
+      std::vector<int> updates;
+      for (auto &call : encoders[i].calls) {
+        std::istringstream words(call.commands);
+        for (std::string word; words >> word;) {
+          // a render pass's fences name their stages first
+          word.erase(0, word.find(':') + 1);
+          if (word.starts_with("wait")) {
+            if (auto last = updated.find(std::stoi(word.substr(4))); last != updated.end())
+              earlier |= std::bitset<kNodes>(after[last->second]).set(last->second);
+          } else if (word.starts_with("update")) {
+            updates.push_back(std::stoi(word.substr(6)));
+          }
+        }
+      }
+      EXPECT(!updates.empty());
+      for (auto fence : updates)
+        updated[fence] = node;
+      if (!accesses[i])
+        continue;
+      auto &others = before[accesses[i]->buffer];
+      for (auto other : others)
+        EXPECT(earlier.test(other));
+      if (accesses[i]->write)
+        overwritten += !others.empty(), others.clear();
+      others.push_back(node);
+    }
+    chunk.ctx.$$setEncodingContext(1, 0);
+  }
+  EXPECT(overwritten == 2 * std::size(gaps) - buffers);
+  shows = Shows::Drawable;
 }
 
 // what a chunk of one upscale gives the queues
@@ -935,6 +1097,13 @@ main() {
     for (bool metal4 : {true, false})
       Streams(metal4, apple);
   Scalers();
+  reinterpret_cast<Presenter *>(presenter_storage)->incRef();
+  for (auto apple : {WMTGPUFamilyApple9, WMTGPUFamilyApple10})
+    for (bool metal4 : {true, false}) {
+      Presents(metal4, apple);
+      for (unsigned buffers : {1, 3})
+        Overwrites(metal4, buffers);
+    }
   std::destroy_at(arguments);
   for (unsigned plane : {kDepth, kStencil}) {
     {

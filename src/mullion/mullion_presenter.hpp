@@ -147,6 +147,8 @@ private:
   std::atomic_flag pso_valid = 0;
   HWND window_;
   WMT::Reference<WMT::Texture> window_target_;
+  // orders its passes and copies, which Metal 4 doesn't by itself
+  WMT::Reference<WMT::Fence> window_fence_;
   struct WindowFrame {
     // placed here: a 32-bit process reads no memory Metal allocates
     std::unique_ptr<void, void (*)(void *)> pixels{nullptr, wsi::aligned_free};

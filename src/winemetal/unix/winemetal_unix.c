@@ -7086,8 +7086,15 @@ _MTL4CommandBuffer_present(void *obj) {
   struct unixcall_generic_obj_obj_double_noret *p = obj;
   if (@available(macOS 26.0, *)) {
     MullionMetal4Buffer *state = (MullionMetal4Buffer *)p->handle;
-    state->drawable = [(id<MTLDrawable>)p->arg0 retain];
+    id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)p->arg0;
+    state->drawable = [drawable retain];
     state->after = p->arg1;
+    // a buffer that failed may not have begun, and is never committed
+    id<MTLResidencySet> layer = state->feedback.error ? nil : drawable.layer.residencySet;
+    if (layer) {
+      [state->objects addObject:layer];
+      [state->buffer useResidencySet:layer];
+    }
   }
   return STATUS_SUCCESS;
 }

@@ -134,8 +134,6 @@ struct EncoderData {
   EncoderBarrierState barrier_state;
   // the path of the application's events the pass began in, each name ended by diag::kEventEnd (diag::events)
   const char *event_path = nullptr;
-  // the presented textures it writes. a pass that is folded into another gives it these
-  ShownWaits::Mask shown_wait = 0;
 };
 
 struct GSDispatchArgumentsMarshal {
@@ -303,7 +301,6 @@ struct PresentData : EncoderData {
   Rc<Presenter> presenter;
   double after;
   Presenter::PresentState state;
-  ShownWaits::Present shown;
 };
 
 struct SpatialUpscaleData : EncoderData {
@@ -354,13 +351,6 @@ private:
   CommandQueue &queue_;
   template <PipelineStage stage> void track(GenericAccessTracker &tracker, int flags);
 
-  // every texture an encoder writes passes through `access`
-  void
-  noteShownWrite(const TextureAllocation *allocation, int flags) {
-    if (flags & ResourceAccess::Write)
-      encoder_current->shown_wait |= shown_waits_.Written(allocation);
-  }
-
 public:
   template <PipelineStage stage>
   void
@@ -395,7 +385,6 @@ public:
   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
     auto allocation = texture->current();
     retainAllocation(allocation);
-    noteShownWrite(allocation, flags);
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
@@ -413,7 +402,6 @@ public:
     assert(viewId);
     auto allocation = texture->current();
     retainAllocation(allocation);
-    noteShownWrite(allocation, flags);
     auto &view = texture->view(viewId, allocation);
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
@@ -943,7 +931,6 @@ private:
   uint64_t encoder_id_ = kParityLane; // actually important to not start from 0
   std::array<WMT::Reference<WMT::Fence>, kParityLane> fence_pool_;
   FenceLocalityCheck fence_locality_;
-  ShownWaits shown_waits_;
 
   uint64_t seq_id_;
   uint64_t frame_id_;
