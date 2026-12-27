@@ -2425,6 +2425,10 @@ static int SM50InitializeUncached(
       pRefl->PixelShader.VertexValues = sm50_shader->shader_info.vertex_value_reg_mask != 0;
       pRefl->PixelShader.InnerCoverage = sm50_shader->shader_info.use_inner_coverage;
       pRefl->PixelShader.PositionDepth = (sm50_shader->ps_position_mask & 4) != 0;
+      for (auto &[range_id, sampler] : shader_info->samplerMap) {
+        pRefl->PixelShader.ImplicitSamplers |= uint32_t(sampler.implicit) << range_id;
+        pRefl->PixelShader.BiasedSamplers |= uint32_t(sampler.biased) << range_id;
+      }
       for (auto &out : sm50_shader->output_signature) {
         if (out.reg() >= std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats))
           continue;

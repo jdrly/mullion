@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 153
+#define AIRCONV_VERSION 154
 
 #ifdef __cplusplus
 #include <string>
@@ -195,6 +195,11 @@ struct MTL_PIXEL_SHADER_REFLECTION {
   uint32_t PositionDepth;
   /* the shader outputs a stencil reference (SV_StencilRef) */
   uint32_t StencilOutput;
+  /* a DXBC shader's sampler slots that sample 2D textures by their quad's derivatives, which alone filter
+     anisotropically: with only the sampler's own LOD bias (sample, sample_c), and with one of the shader's added
+     (sample_b) */
+  uint32_t ImplicitSamplers;
+  uint32_t BiasedSamplers;
 };
 
 struct MTL_SHADER_REFLECTION {
@@ -616,7 +621,8 @@ enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_NO_MINMAX_FILTER = 1 << 9,
   /* no sampler compares point-filtered texels with EQUAL or NOT_EQUAL: SampleCmpLevelZero leaves out ComparePointAtZero */
   SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO = 1 << 10,
-  /* no sampler filters anisotropically (MaxAnisotropy > 1): SampleImplicit leaves out anisotropic gradient emulation */
+  /* no sample through an anisotropic sampler (MaxAnisotropy > 1) has an LOD bias, the sampler's or its own:
+     SampleImplicit leaves out anisotropic gradient emulation */
   SM50_SHADER_FLAG_NO_ANISO_BIAS = 1 << 11,
   /* a view instanced pipeline draws once for each view (D3D12 View Instancing, tier 1): SV_ViewID is the view, and the
      stage before the rasterizer adds its location to the render target array index and the viewport index it outputs,

@@ -1,0 +1,13 @@
+# samplers bound inside a pass keep the pipeline of the ones before, whose shader has no emulation for their bias
+# family native
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5095,7 +5095,7 @@ public:
+       }
+     }
+     if constexpr (Stage == PipelineStage::Pixel)
+-      if (were_unneeded && *were_unneeded != UnneededSamplerEmulations())
++      if (false)
+         InvalidateRenderPipeline();
+   }
+ 

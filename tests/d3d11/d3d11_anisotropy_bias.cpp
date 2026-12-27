@@ -5,7 +5,9 @@
 // and "clampedLOD = max(MinLOD,(min(MaxLOD, biasedLOD)))". mip m of each texture holds m, and anisotropic filters
 // are linear between mips (7.18.10), so a sample reads its LOD; a comparison passes where the reference is below the
 // texel (LESS), so references half a mip on either side of the expected LOD tell it apart. footprints are
-// axis-aligned powers of two, so every expected LOD is a whole mip. MaxAnisotropy 1 and a bias of 0 are controls.
+// axis-aligned powers of two, so every expected LOD is a whole mip. MaxAnisotropy 1 and a bias of 0 are controls. a
+// second shader without SampleBias has only the samplers' bias. each pair of samplers draws over what the same shader
+// drew in the same pass through a pair without a bias, so what is converted for one pair must not serve another
 #include "d3d11_test.hpp"
 #include <algorithm>
 #include <bit>
@@ -34,7 +36,11 @@ O ps(float4 p : SV_Position) {
   float2 uv = p.xy * q.xy / float2(width, height);
   O o;
   o.t = t.Sample(s, uv);
+#if SHADER_BIAS
   o.b = t.SampleBias(s, uv, bias);
+#else
+  o.b = t.Sample(s, uv);
+#endif
   o.lo = d.SampleCmp(c, uv, q.z);
   o.hi = d.SampleCmp(c, uv, q.w);
   return o;
@@ -59,13 +65,19 @@ main() {
                           nullptr, &context));
   step("compile the sampling shaders");
   const std::string define = "QUADS=" + std::to_string(quads);
-  auto vs_code = compile(hlsl, "vs", "vs", {define}), ps_code = compile(hlsl, "ps", "ps", {define});
-  if (!expect(vs_code && ps_code, "HLSL did not compile"))
+  auto vs_code = compile(hlsl, "vs", "vs", {define});
+  if (!expect(bool(vs_code), "HLSL did not compile"))
     return verdict();
   ComPtr<ID3D11VertexShader> vs;
-  ComPtr<ID3D11PixelShader> ps;
+  // without the shader's own bias, and with it
+  ComPtr<ID3D11PixelShader> ps[2];
   CHECK(device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(), nullptr, &vs));
-  CHECK(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr, &ps));
+  for (unsigned biased = 0; biased < 2; biased++) {
+    auto ps_code = compile(hlsl, "ps", "ps", {define, "SHADER_BIAS=" + std::to_string(biased)});
+    if (!expect(bool(ps_code), "HLSL did not compile"))
+      return verdict();
+    CHECK(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr, &ps[biased]));
+  }
 
   // the largest footprint at the largest bias stays inside the mips
   constexpr UINT size = 256, mips = std::bit_width(size), targets = 4;
@@ -136,6 +148,12 @@ main() {
       sampler.Filter = D3D11_FILTER_COMPARISON_ANISOTROPIC;
       CHECK(device->CreateSamplerState(&sampler, &samplers[1]));
       ID3D11SamplerState *bound_samplers[] = {samplers[0].Get(), samplers[1].Get()};
+      ComPtr<ID3D11SamplerState> unbiased[2];
+      sampler.MipLODBias = 0;
+      CHECK(device->CreateSamplerState(&sampler, &unbiased[1]));
+      sampler.Filter = D3D11_FILTER_ANISOTROPIC;
+      CHECK(device->CreateSamplerState(&sampler, &unbiased[0]));
+      ID3D11SamplerState *unbiased_samplers[] = {unbiased[0].Get(), unbiased[1].Get()};
       // per quad its footprint and the references half a mip below and above the LOD a comparison expects
       for (UINT q = 0; q < quads; q++) {
         float want = lod(footprints[q], float(anisotropy), bias, mips);
@@ -144,32 +162,39 @@ main() {
       }
       constants[quads * 4] = sample_bias;
       context->UpdateSubresource(cb.Get(), 0, nullptr, constants, 0, 0);
-      context->VSSetShader(vs.Get(), nullptr, 0);
-      context->PSSetShader(ps.Get(), nullptr, 0);
-      context->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
-      context->PSSetShaderResources(0, 2, srvs);
-      context->PSSetSamplers(0, 2, bound_samplers);
-      context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-      context->RSSetViewports(1, &viewport);
-      context->OMSetRenderTargets(targets, bound, nullptr);
-      context->Draw(3, 0);
-      context->CopyResource(staging.Get(), target.Get());
+      for (unsigned biased = 0; biased < 2; biased++) {
+        context->VSSetShader(vs.Get(), nullptr, 0);
+        context->PSSetShader(ps[biased].Get(), nullptr, 0);
+        context->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
+        context->PSSetShaderResources(0, 2, srvs);
+        context->PSSetSamplers(0, 2, unbiased_samplers);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->RSSetViewports(1, &viewport);
+        context->OMSetRenderTargets(targets, bound, nullptr);
+        context->Draw(3, 0);
+        context->PSSetSamplers(0, 2, bound_samplers);
+        context->Draw(3, 0);
+        context->CopyResource(staging.Get(), target.Get());
 
-      step("read MaxAnisotropy %u, MipLODBias %g", anisotropy, bias);
-      for (UINT k = 0; k < targets; k++) {
-        D3D11_MAPPED_SUBRESOURCE mapped;
-        CHECK(context->Map(staging.Get(), k, D3D11_MAP_READ, 0, &mapped));
-        for (UINT q = 0; q < quads; q++) {
-          float want = lod(footprints[q], float(anisotropy), bias, mips);
-          float wants[targets] = {want, lod(footprints[q], float(anisotropy), bias + sample_bias, mips), 1, 0};
-          for (UINT y = 0; y < 2; y++)
-            for (UINT x = 2 * q; x < 2 * q + 2; x++) {
-              float value = ((float *)((char *)mapped.pData + y * mapped.RowPitch))[x];
-              expect(std::fabs(value - wants[k]) <= tolerance, "%s at pixel %u,%u (footprint %gx%g) read %g, expected %g",
-                     names[k], x, y, footprints[q][0], footprints[q][1], value, wants[k]);
-            }
+        step("read MaxAnisotropy %u, MipLODBias %g, %s SampleBias", anisotropy, bias, biased ? "with" : "without");
+        for (UINT k = 0; k < targets; k++) {
+          D3D11_MAPPED_SUBRESOURCE mapped;
+          CHECK(context->Map(staging.Get(), k, D3D11_MAP_READ, 0, &mapped));
+          for (UINT q = 0; q < quads; q++) {
+            float want = lod(footprints[q], float(anisotropy), bias, mips);
+            float added = biased ? sample_bias : 0;
+            float wants[targets] = {want, lod(footprints[q], float(anisotropy), bias + added, mips), 1, 0};
+            for (UINT y = 0; y < 2; y++)
+              for (UINT x = 2 * q; x < 2 * q + 2; x++) {
+                float value = ((float *)((char *)mapped.pData + y * mapped.RowPitch))[x];
+                expect(std::fabs(value - wants[k]) <= tolerance,
+                       "%s at pixel %u,%u (footprint %gx%g) read %g, expected %g",
+                       k == 1 && !biased ? "second Sample" : names[k], x, y, footprints[q][0], footprints[q][1], value,
+                       wants[k]);
+              }
+          }
+          context->Unmap(staging.Get(), k);
         }
-        context->Unmap(staging.Get(), k);
       }
     }
   return verdict();

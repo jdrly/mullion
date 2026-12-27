@@ -589,6 +589,19 @@ readInstructionCommon(const microsoft::D3D10ShaderBinary::CInstruction &Inst, Sh
   };
 };
 
+// a sample by its quad's derivatives, with an LOD bias of the shader's or without (SamplerInfo)
+static void
+note_implicit_sample(
+    ShaderInfo &shader_info, const SrcOperandResource &resource, const SrcOperandSampler &sampler, bool biased
+) {
+  using shader::common::ResourceType;
+  auto type = shader_info.srvMap[resource.range_id].resource_type;
+  auto used = shader_info.samplerMap.find(sampler.range_id);
+  if (used == shader_info.samplerMap.end() || (type != ResourceType::Texture2D && type != ResourceType::Texture2DArray))
+    return;
+  (biased ? used->second.biased : used->second.implicit) = true;
+}
+
 Instruction readInstruction(
   const microsoft::D3D10ShaderBinary::CInstruction &Inst,
   ShaderInfo &shader_info, uint32_t phase
@@ -646,6 +659,7 @@ Instruction readInstruction(
                          : std::optional<DstOperand>(),
     };
     shader_info.srvMap[inst.src_resource.range_id].sampled = true;
+    note_implicit_sample(shader_info, inst.src_resource, inst.src_sampler, false);
     return inst;
   };
   case microsoft::D3DWDDM1_3_SB_OPCODE_SAMPLE_B_CLAMP_FEEDBACK:
@@ -667,6 +681,7 @@ Instruction readInstruction(
                          : std::optional<DstOperand>(),
     };
     shader_info.srvMap[inst.src_resource.range_id].sampled = true;
+    note_implicit_sample(shader_info, inst.src_resource, inst.src_sampler, true);
     return inst;
   };
   case microsoft::D3DWDDM1_3_SB_OPCODE_SAMPLE_D_CLAMP_FEEDBACK:
@@ -732,6 +747,8 @@ Instruction readInstruction(
         .level_zero = level_zero,
     };
     shader_info.srvMap[inst.src_resource.range_id].compared = true;
+    if (!level_zero)
+      note_implicit_sample(shader_info, inst.src_resource, inst.src_sampler, false);
     return inst;
   };
   case microsoft::D3D10_1_SB_OPCODE_GATHER4:
