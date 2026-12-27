@@ -3537,7 +3537,7 @@ public:
         rtd.Height = h;
         rtd.RenderTargetArrayLength = 0;
         rtd.DepthPlane = is_3d ? slice : 0;
-        auto *clear = StartClearPass(rtd);
+        auto *clear = ClearPass(nullptr, rtd);
         if (planar) {
           if (planar & D3D12_CLEAR_FLAG_DEPTH) {
             clear->depth.attachment = tex->view(view);
@@ -4080,15 +4080,7 @@ public:
     if (encoder_info && (encoder_info->depth.attachment || encoder_info->stencil.attachment ||
                          ClearTextures(encoder_info, AttachmentDesc.Texture)))
       encoder_info = nullptr;
-    if (!encoder_info) {
-      encoder_info = StartClearPass(AttachmentDesc);
-    } else if (AttachmentDesc.Texture) {
-      const Texture *tex = AttachmentDesc.Texture;
-      if (encoder_info->overlap == PassOverlap::Independent &&
-          std::ranges::find(overlap_targets_, tex) != overlap_targets_.end())
-        encoder_info->overlap = PassOverlap::Shared;
-      overlap_targets_.push_back(tex);
-    }
+    encoder_info = ClearPass(encoder_info, AttachmentDesc);
     if (!clears_.empty() && clears_.back().pass == encoder_info)
       clears_.back().textures.back() = AttachmentDesc.Texture;
     if (CheckedFlags & D3D12_CLEAR_FLAG_DEPTH) {
@@ -4159,16 +4151,9 @@ public:
       if (slot == std::size(encoder_info->colors) || ClearTextures(encoder_info, AttachmentDesc.Texture))
         encoder_info = nullptr;
     }
-    if (!encoder_info) {
-      encoder_info = StartClearPass(AttachmentDesc);
+    if (!encoder_info)
       slot = 0;
-    } else if (AttachmentDesc.Texture) {
-      const Texture *tex = AttachmentDesc.Texture;
-      if (encoder_info->overlap == PassOverlap::Independent &&
-          std::ranges::find(overlap_targets_, tex) != overlap_targets_.end())
-        encoder_info->overlap = PassOverlap::Shared;
-      overlap_targets_.push_back(tex);
-    }
+    encoder_info = ClearPass(encoder_info, AttachmentDesc);
     if (!clears_.empty() && clears_.back().pass == encoder_info)
       clears_.back().textures[slot] = AttachmentDesc.Texture;
     auto &rt = encoder_info->colors[slot];
@@ -4180,9 +4165,20 @@ public:
     SanitizeRTVClearColor(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View), rt.clear_color);
   };
 
-  // a pass of its own for a full clear of a view, which a draw to the view takes as its load action
+  // the pass for a full clear of a view, which a draw to the view takes as its load action: `joined`, or one of its own
   RenderEncoderData *
-  StartClearPass(const MTL_RENDER_TARGET_DESC &Desc) {
+  ClearPass(RenderEncoderData *joined, const MTL_RENDER_TARGET_DESC &Desc) {
+    const Texture *tex = Desc.Texture;
+    if (joined) {
+      // joining keeps encoder_last unchanged, so a preceding discard would still suppress this clear
+      if (!discarded_.empty() && discard_last_ == joined)
+        std::erase(discarded_, Desc.Texture->current());
+      if (joined->overlap == PassOverlap::Independent &&
+          std::ranges::find(overlap_targets_, tex) != overlap_targets_.end())
+        joined->overlap = PassOverlap::Shared;
+      overlap_targets_.push_back(tex);
+      return joined;
+    }
     allocator_->InvalidateCurrentPass();
     auto clear = allocator_->AllocatePass<RenderEncoderData>();
     clear->type = EncoderType::Clear;
@@ -4192,7 +4188,6 @@ public:
     clear->render_target_height = Desc.Height;
     clear->clear_sample_count = Desc.Texture->sampleCount();
     PendingClear pending{clear, {}, plain_pass_, plain_serial_, vertex_order_, overlap_targets_};
-    const Texture *tex = Desc.Texture;
     Overlap(clear, {&tex, 1});
     allocator_->InvalidateCurrentPass();
     clear_joinable_ = true;
