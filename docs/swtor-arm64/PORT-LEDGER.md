@@ -50,5 +50,9 @@ The first start with the new id converts every shader again. The converter isn't
 
 `b81b4202` brought the borrow fix here first, as `WMTCacheWrite` in `src/winemetal/unix/mullion_cache_write.h`, so that
 `tests/host/cache_write.c` can test it on Linux. It binds, steps, resets and clears as `06ef151e` does in `cache.c`
-itself. That call is now the only difference between the two branches' `cache.c`, and `tests/host/shader_store.c`, which
-needs a Mac, is the same file on both. `gw2-on-mac` doesn't need the helper.
+itself. `gw2-on-mac` doesn't need the helper.
+
+The Objective-C classes are `MullionCacheReader` and `MullionCacheWriter` here, and `CacheReader` and `CacheWriter` on
+`gw2-on-mac`. A Direct3D 9 process here can load a second Metal bridge with classes of the old names, and Guild Wars 2
+has no such bridge. The helper's call and these names are the only differences between the two branches' `cache.c`, and
+`tests/host/shader_store.c`, which needs a Mac, is the same file on both.

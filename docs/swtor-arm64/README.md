@@ -79,5 +79,9 @@ Its `Host tests` job runs the tests of `tests/host/` that need no Mac on Linux, 
 ones once more under TSan. Nothing is published unless they pass. `python3 -I .github/gw2/host-tests.py` does the same
 on any Linux with g++, meson, ninja, SQLite's header and the submodule `include/native/directx`.
 
+Every Objective-C class of the bridge has a name that starts with `Mullion` or `WMT`: a process has one namespace for
+them, and another Metal bridge can be loaded beside mine. `check-build.py` fails a `winemetal.so` with any other, and
+`Lint` checks the sources with its `--classes`.
+
 No runner has the game or the engine: CI says the files are whole and linked against the engine's, not that the game
 starts with them.

@@ -8,12 +8,12 @@
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 
-@interface CacheReader : NSObject
+@interface MullionCacheReader : NSObject
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
 - (dispatch_data_t)get:(NSData *)key;
 @end
 
-@interface CacheWriter : NSObject
+@interface MullionCacheWriter : NSObject
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
 - (void)set:(NSData *)key value:(dispatch_data_t)value;
 @end
@@ -29,7 +29,7 @@ struct reader_connection {
 // opened and closed around their lookups
 enum { kReaderConnections = 8, kBusyTimeoutMs = 100 };
 
-@interface CacheReader () {
+@interface MullionCacheReader () {
   NSString *_dbPath;
   NSString *_sqlGet;
   // the connections no lookup is using. a lookup takes one, or opens another when all are taken, so the lookups of
@@ -116,7 +116,7 @@ remove_other_versions(NSString *stem, NSString *kept) {
       unlink([[directory stringByAppendingPathComponent:name] fileSystemRepresentation]);
 }
 
-@implementation CacheReader
+@implementation MullionCacheReader
 
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
   if ((self = [super init])) {
@@ -188,7 +188,7 @@ remove_other_versions(NSString *stem, NSString *kept) {
 
 @end
 
-@interface CacheWriter () {
+@interface MullionCacheWriter () {
   sqlite3 *_db;
   sqlite3_stmt *_stmt, *_delete_stmt;
   int _lock_fd;
@@ -219,7 +219,7 @@ writes(void) {
   return write_queue;
 }
 
-@implementation CacheWriter
+@implementation MullionCacheWriter
 
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
   if ((self = [super init])) {
@@ -310,7 +310,7 @@ writes(void) {
   if (value)
     dispatch_retain(value);
   // the queue can outlive its caller: keep the writer until the block has run
-  CacheWriter *writer = [self retain];
+  MullionCacheWriter *writer = [self retain];
   dispatch_async(writes(), ^{
     [writer write:key value:value];
     [key release];
@@ -357,7 +357,7 @@ int
 _CacheReader_alloc_init(void *obj) {
   struct unixcall_cache_alloc_init *params = obj;
   NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  params->ret_cache = (obj_handle_t)[[CacheReader alloc] initWithPath:path version:params->version];
+  params->ret_cache = (obj_handle_t)[[MullionCacheReader alloc] initWithPath:path version:params->version];
   [path release];
   return 0;
 }
@@ -373,7 +373,7 @@ _CacheReader_get(void *obj) {
   const char *hoist = getenv("MULLION_AIRCONV_HOIST_LOADS");
   if (hoist)
     [key appendBytes:hoist length:strlen(hoist)];
-  CacheReader *reader = (CacheReader *)params->cache;
+  MullionCacheReader *reader = (MullionCacheReader *)params->cache;
   params->ret_data = (obj_handle_t)[reader get:key];
   [key release];
   return 0;
@@ -383,7 +383,7 @@ int
 _CacheWriter_alloc_init(void *obj) {
   struct unixcall_cache_alloc_init *params = obj;
   NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  params->ret_cache = (obj_handle_t)[[CacheWriter alloc] initWithPath:path version:params->version];
+  params->ret_cache = (obj_handle_t)[[MullionCacheWriter alloc] initWithPath:path version:params->version];
   [path release];
   return 0;
 }
@@ -400,7 +400,7 @@ _CacheWriter_set(void *obj) {
   const char *hoist = getenv("MULLION_AIRCONV_HOIST_LOADS");
   if (hoist)
     [key appendBytes:hoist length:strlen(hoist)];
-  CacheWriter *writer = (CacheWriter *)params->cache;
+  MullionCacheWriter *writer = (MullionCacheWriter *)params->cache;
   [writer set:key value:(dispatch_data_t)params->value_data];
   [key release];
   return 0;
