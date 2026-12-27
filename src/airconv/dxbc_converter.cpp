@@ -2426,6 +2426,9 @@ static int SM50InitializeUncached(
       pRefl->PixelShader.InnerCoverage = sm50_shader->shader_info.use_inner_coverage;
       pRefl->PixelShader.PositionDepth = (sm50_shader->ps_position_mask & 4) != 0;
       for (auto &[range_id, sampler] : shader_info->samplerMap) {
+        // an SM 5.1 range id can pass 31
+        if (range_id >= 32)
+          continue;
         pRefl->PixelShader.ImplicitSamplers |= uint32_t(sampler.implicit) << range_id;
         pRefl->PixelShader.BiasedSamplers |= uint32_t(sampler.biased) << range_id;
       }
