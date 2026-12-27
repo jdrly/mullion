@@ -448,6 +448,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // would come after it (a clear pass whose other attachments a render pass took no longer names those)
   void
   UsedTexture(const Texture *texture) {
+    if (clears_.empty())
+      return;
     std::vector<const Texture *> fixed{texture};
     for (auto pending = clears_.size(); pending--;) {
       auto &textures = clears_[pending].textures;
@@ -2365,6 +2367,12 @@ public:
     return Offset;
   }
 
+  void
+  InvalidateComputeBindings() {
+    dirty_state_.set(DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
+    compute_root_buf_ = 0;
+  }
+
   // a new compute pass, where the next dispatch binds its state again
   ComputeEncoderData *
   StartComputePass(bool Parts = false) {
@@ -2375,9 +2383,7 @@ public:
     compute->cmd_head.type = WMTComputeCommandNop;
     compute->cmd_head.next.set(0);
     compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
-    dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
-    dirty_state_.set(DirtyState::ComputePipelineState);
-    compute_root_buf_ = 0;
+    InvalidateComputeBindings();
     return compute;
   }
 
@@ -4318,10 +4324,9 @@ public:
     }
     ~SharedComputePass() {
       list->allocator_->share_compute_ = false;
+      // a buffer clear replaces the root argument buffer, so changing only the offset would leave it bound
       if (shared)
-        list->dirty_state_.set(
-            DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature
-        );
+        list->InvalidateComputeBindings();
     }
   };
 
