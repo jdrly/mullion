@@ -32,6 +32,41 @@ initializer or the task scheduler: those serve Direct3D 11 alone.
 | `cac82c01` | A write to a buffer without memory is dropped | The bridge's half, which serves both, and the ring's: ported `cac82c01`. `StagingSlice`, not needed: `64ba7496`'s, which isn't here, so every write to staging memory goes through the bridge. `host-tests.py`, not needed: as for `c11b904c` |
 | `ab376dd6` | Removes the check for click-through overlay windows | ported `ab376dd6` |
 
+## Commits of upstream
+
+I don't merge upstream here either. These commits of `dttdrv/mullion` I compared with `b52afe2b` one at a time, and took
+only what was missing and stands on its own. Those of `src/d3d12` do nothing for `gw2-on-mac`, which doesn't build
+Direct3D 12. For a change to the shared code the last column has its disposition there.
+
+| Commit | What it does | Here | `gw2-on-mac` |
+|---|---|---|---|
+| `ce827422` | A clear that joins an earlier clear pass isn't lost to a discard before it | ported `ce827422`, with `6969d75c` | not needed: Direct3D 12 alone |
+| `6969d75c` | Takes back the half of `ce827422` that folded clears into attachments that load nothing | ported `6969d75c` | not needed: Direct3D 12 alone |
+| `6de0fbd7` | Binds a list's compute arguments again after a clear in its open pass; keeps the in-pass stencil clear to passes as large as the view | The bindings: ported `6de0fbd7`. The stencil clear, not needed: `f921dcaa` has the same check | not needed: Direct3D 12 alone |
+| `148c7c30` | A clear or resolve that joins the pass before a barrier is ordered after it | ported `148c7c30` | not needed: Direct3D 12 alone |
+| `567a8db6` | What a copy or dispatch writes after a discard, in the pass open at it, is loaded | ported `567a8db6`, without its lines for `4b457e19`, which isn't here | not needed: Direct3D 12 alone |
+| `b5423448`, `1d589083` | GPU tests of the discards above | ported `b5423448`, `1d589083` | not needed: Direct3D 12 alone |
+| `7b04df73` | A lookup finds a shader whose write to the store is still queued | ported `7b04df73`, below | owed: not filed |
+| `6940ef6b` | Zeroes a reused render target before a clear of part of it | owed: not filed, with `9a0e1c80` | not needed: Direct3D 12 alone |
+| `9a0e1c80` | The first list to run zeroes a reused render target, not the first recorded | owed: not filed, below | not needed: Direct3D 12 alone |
+| `65a69e92` | One Metal pipeline for each set of targets a Direct3D 12 pipeline writes | owed: not filed, below | not needed: Direct3D 12 alone |
+
+**`6940ef6b` and `9a0e1c80` need a pull request of their own, with a GPU run.**
+
+- `6940ef6b` alone moves the zeroing before a clear of one plane. The mark that asks for it stays on a texture whose
+  draws went to one mip or layer of several, or to a target its pass began by discarding. A stencil clear would then end
+  the open pass and wipe the depth just drawn, where today it stays in the pass. `9a0e1c80` is what takes the mark at
+  those draws.
+- `9a0e1c80` moves the zeroing from recording to the queue. Its code there is written for the submissions of `fa71c767`
+  and `86cb6853`, which aren't here: this branch's queue commits plain lists of passes. It also makes the queue wait
+  for an open `Wait` before it commits a list that uses such a texture, and the client ends itself after a stall of
+  300 ms. Only its GPU test shows that the order is right.
+
+**`65a69e92` needs one too.** It makes the pipelines of mixed passes with Metal 4's compiler while the queue is Metal 3's,
+which is what SWTOR runs on, and its limits come from measurements on an M5 Max. It is a matter of speed, not of
+correctness. It also changes `winemetal.h`, which the converter includes, so the codegen id would change and every
+shader convert again.
+
 ## The codegen id
 
 `06a142e3` changes the converter's sources, and with them the `MULLION_CODEGEN_ID` that keys the shader cache. Both ids
@@ -42,6 +77,8 @@ are for LLVM 15.0.7 and Xcode 27.2's Metal compiler, "Apple metal version 32023.
 |---|---|
 | before, and in the `VERSION` of `21cb435e` | `6eaa238385ed1933f534a9909e8d734747558e341f83b896d76308574c296cff` |
 | with `06a142e3` | `e1cea73d81e8397a7d0ca1b408bbf251e633f8b4c4631910c781100da5bbb172` |
+
+The commits of upstream above don't change it.
 
 The first start with the new id converts every shader again. The converter isn't meant to give other output:
 `AIRCONV_VERSION` stays 153.
@@ -54,5 +91,8 @@ itself. `gw2-on-mac` doesn't need the helper.
 
 The Objective-C classes are `MullionCacheReader` and `MullionCacheWriter` here, and `CacheReader` and `CacheWriter` on
 `gw2-on-mac`. A Direct3D 9 process here can load a second Metal bridge with classes of the old names, and Guild Wars 2
-has no such bridge. The helper's call and these names are the only differences between the two branches' `cache.c`, and
-`tests/host/shader_store.c`, which needs a Mac, is the same file on both.
+has no such bridge.
+
+`7b04df73` added a third class here, `MullionQueuedWrites`: the writes that are still queued, which a lookup asks first.
+`gw2-on-mac` is owed it. The helper's call, the names and this commit are the only differences between the two branches'
+`cache.c`, and this commit's checks the only one between their `tests/host/shader_store.c`, which needs a Mac.
