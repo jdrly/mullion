@@ -469,35 +469,27 @@ AIRBuilderResult pull_vec4_from_addr_checked(
 
 // an element of a vertex buffer of `length` bytes. a buffer that is not bound reads as 0 in every component (D3D11.3
 // 8.20); an element that does not lie in its buffer reads as 0 in the components its format has and as the defaults
-// in the others (8.19.2), which is what its decoding makes of zeros
+// in the others (8.19.2), which is what its decoding makes of zeros. there is no branch: such an element's loads read
+// `readable` instead, any 16 bytes the shader may read (the largest format's size), and their value is discarded
 AIRBuilderResult pull_vec4_from_addr(
-  MTLAttributeFormat format, pvalue base_addr, pvalue byte_offset, pvalue length
+  MTLAttributeFormat format, pvalue base_addr, pvalue byte_offset, pvalue length, pvalue readable
 ) {
   return make_op([=](struct AIRBuilderContext ctx) -> llvm::Expected<pvalue> {
     using namespace llvm;
-    auto &context = ctx.llvm;
     auto &builder = ctx.builder;
 
-    auto current = builder.GetInsertBlock();
-
-    auto is_null_binding = builder.CreateICmpEQ(
+    auto is_bound = builder.CreateICmpNE(
       builder.CreatePtrToInt(base_addr, ctx.types._long), builder.getInt64(0)
     );
-
-    auto pull_vertex =
-      llvm::BasicBlock::Create(context, "", current->getParent());
-    auto continuation =
-      llvm::BasicBlock::Create(context, "", current->getParent());
-
-    builder.CreateCondBr(is_null_binding, continuation, pull_vertex);
-    builder.SetInsertPoint(pull_vertex);
-
-    // the decoding reads at the element's place, or at the buffer's start when the element is not inside, and what it
-    // loads is then zeros; whether it is inside is known once the decoding has said how far it reads
-    auto offset = SelectInst::Create(builder.getTrue(), byte_offset, builder.getInt32(0));
-    builder.Insert(offset);
+    // whether the element is inside is known once the decoding has said how far it reads
+    auto address = SelectInst::Create(
+      builder.getTrue(),
+      builder.CreateGEP(ctx.types._byte, base_addr, {builder.CreateZExt(byte_offset, ctx.types._long)}),
+      builder.CreateIntToPtr(builder.CreatePtrToInt(readable, ctx.types._long), base_addr->getType())
+    );
+    builder.Insert(address);
     auto ret =
-      pull_vec4_from_addr_checked(format, base_addr, offset).build(ctx);
+      pull_vec4_from_addr_checked(format, address, builder.getInt32(0)).build(ctx);
     if (auto err = ret.takeError()) {
       return err;
     }
@@ -506,7 +498,7 @@ AIRBuilderResult pull_vec4_from_addr(
     auto &layout = ctx.module.getDataLayout();
     uint64_t size = 0;
     SmallVector<LoadInst *, 4> loads;
-    for (auto &inst : *pull_vertex) {
+    for (auto &inst : make_range(address->getIterator(), builder.GetInsertPoint())) {
       auto load = dyn_cast<LoadInst>(&inst);
       if (!load)
         continue;
@@ -515,12 +507,12 @@ AIRBuilderResult pull_vec4_from_addr(
       size = std::max<uint64_t>(size, at.getZExtValue() + layout.getTypeStoreSize(load->getType()));
       loads.push_back(load);
     }
-    IRBuilder<> before(offset);
-    auto inside = before.CreateICmpULE(
+    IRBuilder<> before(address);
+    auto inside = before.CreateAnd(is_bound, before.CreateICmpULE(
       before.CreateAdd(before.CreateZExt(byte_offset, ctx.types._long), before.getInt64(size)),
       before.CreateZExt(length, ctx.types._long)
-    );
-    offset->setCondition(inside);
+    ));
+    address->setCondition(inside);
     for (auto load : loads) {
       auto loaded = SelectInst::Create(inside, load, Constant::getNullValue(load->getType()));
       loaded->insertAfter(load);
@@ -531,14 +523,7 @@ AIRBuilderResult pull_vec4_from_addr(
         value = loaded;
     }
 
-    builder.CreateBr(continuation);
-    builder.SetInsertPoint(continuation);
-
-    auto phi = builder.CreatePHI(value->getType(), 2);
-    phi->addIncoming(ConstantAggregateZero::get(value->getType()), current);
-    phi->addIncoming(value, pull_vertex);
-
-    return phi;
+    return builder.CreateSelect(is_bound, value, ConstantAggregateZero::get(value->getType()));
   });
 };
 

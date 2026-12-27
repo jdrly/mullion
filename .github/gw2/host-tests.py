@@ -11,7 +11,8 @@ Not run, each named in SKIPPED:
 - what links LLVM and the converter (airconv_host_dep in meson.build), whose LLVM 15 only the Mac's build has:
   host_readerio_frame, host_ray_dispatchers, host_parse_shared, host_coherent_version, host_pixel_input_declarations,
   host_geometry_payload, host_geometry_packing, host_dxil_header, host_position_invariance, host_metallib_header,
-  host_implicit_samplers, host_texel_forms, host_air_opt, host_programmable_offsets. The last three also call Apple's AIR verifier
+  host_implicit_samplers, host_vertex_pulling, host_texel_forms, host_air_opt, host_programmable_offsets. The last
+  three also call Apple's AIR verifier
 - host_shader_store: the bridge's shader store is Objective-C and needs Foundation and Metal
 - host_tessellator, host_tessellation_templates: every factor and partitioning, minutes even without a sanitizer
 - host_metal_target: reads a built d3d11.dll
@@ -34,7 +35,7 @@ SKIPPED = set("""
 host_readerio_frame host_ray_dispatchers host_parse_shared host_coherent_version host_pixel_input_declarations
 host_geometry_payload host_geometry_packing host_dxil_header host_position_invariance host_metallib_header
 host_texel_forms host_air_opt host_programmable_offsets host_shader_store host_tessellator host_tessellation_templates
-host_metal_target host_implicit_samplers
+host_metal_target host_implicit_samplers host_vertex_pulling
 """.split())
 THREADED = set("""
 host_residency host_buffer_pool host_texture_pool host_texture_snapshots host_resource_initializer host_metal4
