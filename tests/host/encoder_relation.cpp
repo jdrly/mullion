@@ -31,9 +31,10 @@ void
 NSObject_retain(obj_handle_t) {}
 void
 NSObject_release(obj_handle_t) {}
+static WMTGPUFamily newest_apple = WMTGPUFamilyApple10;
 bool
-MTLDevice_supportsFamily(obj_handle_t, enum WMTGPUFamily) {
-  return true;
+MTLDevice_supportsFamily(obj_handle_t, enum WMTGPUFamily family) {
+  return family <= newest_apple || family == WMTGPUFamilyMetal4;
 }
 obj_handle_t
 MTLDevice_newSamplerState(obj_handle_t, struct WMTSamplerInfo *) {
@@ -67,10 +68,28 @@ static std::vector<Encoder> encoders;
 static constexpr uint32_t kRecordedVertices = 7;
 
 static std::string
+Stages(WMTRenderStages stages) {
+  switch (unsigned(stages)) {
+  case WMTRenderStagePreRaster | WMTRenderStageFragment | WMTRenderStageTile:
+    return "all:";
+  case WMTRenderStagePreRaster:
+    return "pre:";
+  case WMTRenderStageFragment:
+    return "frag:";
+  }
+  return "?:";
+}
+
+static std::string
 Commands(unsigned stream, const wmtcmd_base *head) {
   std::string line;
   auto fence = [&](const char *name, obj_handle_t fence) {
     line += name + (fence == kScalerFence ? "Scaler" : std::to_string(fence - kFences)) + ' ';
+  };
+  auto render_fence = [&](const char *name, const wmtcmd_base *cmd) {
+    auto op = reinterpret_cast<const wmtcmd_render_fence_op *>(cmd);
+    line += Stages(op->stages);
+    fence(name, op->fence);
   };
   for (auto cmd = head; cmd; cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
     if (stream == WMTMetal4Render)
@@ -78,10 +97,10 @@ Commands(unsigned stream, const wmtcmd_base *head) {
       case WMTRenderCommandNop:
         break;
       case WMTRenderCommandWaitForFence:
-        fence("wait", reinterpret_cast<const wmtcmd_render_fence_op *>(cmd)->fence);
+        render_fence("wait", cmd);
         break;
       case WMTRenderCommandUpdateFence:
-        fence("update", reinterpret_cast<const wmtcmd_render_fence_op *>(cmd)->fence);
+        render_fence("update", cmd);
         break;
       case WMTRenderCommandSetVertexBuffer:
         line += "vs" + std::to_string(reinterpret_cast<const wmtcmd_render_setbuffer *>(cmd)->index) + ' ';
@@ -715,9 +734,9 @@ Fence(const char *name, EncoderId id) {
 }
 
 static std::string
-Waits(FenceSet fences) {
+Waits(FenceSet fences, const std::string &stages = {}) {
   std::string waits;
-  fences.forEach([&](auto id) { waits += Fence("wait", id); });
+  fences.forEach([&](auto id) { waits += stages + Fence("wait", id); });
   return waits;
 }
 
@@ -727,7 +746,23 @@ Slot(const char *stage, unsigned index) {
 }
 
 static void
-Streams(bool metal4) {
+Streams(bool metal4, WMTGPUFamily apple) {
+  newest_apple = apple;
+  // Metal 4 waits before the fragment stage alone only from Apple10, and always updates after all stages
+  const std::string pre_raster = metal4 ? "all:" : "pre:", fragment_update = metal4 ? "all:" : "frag:",
+                    fragment_wait = metal4 && apple < WMTGPUFamilyApple10 ? "all:" : "frag:";
+  auto render_waits = [&](FenceSet fragment, FenceSet vertex) {
+    std::string waits;
+    for (EncoderId id = 0; id < kParityLane; id++)
+      if (vertex.test(id))
+        waits += pre_raster + Fence("wait", id);
+      else if (fragment.test(id))
+        waits += fragment_wait + Fence("wait", id);
+    return waits;
+  };
+  auto render_updates = [&](EncoderId vertex, EncoderId fragment) {
+    return pre_raster + Fence("update", vertex) + fragment_update + Fence("update", fragment);
+  };
   constexpr unsigned vertices = SM50_BINDING_INDEX_VERTEX_BUFFER, constants = SM50_BINDING_INDEX_CONSTANT_BUFFER,
                      table = SM50_BINDING_INDEX_ARGUMENT_TABLE, arguments = SM50_BINDING_INDEX_DRAW_ARGUMENTS,
                      constants2 = SM50_BINDING_INDEX_CONSTANT_BUFFER2, table2 = SM50_BINDING_INDEX_ARGUMENT_TABLE2;
@@ -739,10 +774,33 @@ Streams(bool metal4) {
     auto vertex = pass->encoder_id_vertex, fragment = pass->id;
     chunk.Draw();
     chunk.Draw();
-    auto waits = chunk.End();
+    chunk.End();
+    const auto waits = render_waits(pass->fence_wait, pass->fence_wait_vertex);
+    Expect(
+        __LINE__, chunk.Flush(metal4), waits + bindings + "draw draw " + render_updates(vertex, fragment)
+    );
+  }
+  {
+    // a fence both stages wait for is waited for once, before the vertex stage. on Metal 4 the pass doesn't wait for
+    // the fences it updates itself
+    auto pass = chunk.Render();
+    auto vertex = pass->encoder_id_vertex, fragment = pass->id;
+    const EncoderId vertex_only = vertex + 10, both = vertex + 11, fragment_only = vertex + 12;
+    chunk.Draw();
+    chunk.End();
+    pass->fence_wait_vertex = {vertex_only};
+    pass->fence_wait_vertex.set(both);
+    pass->fence_wait = {both};
+    pass->fence_wait.set(fragment_only);
+    if (metal4) {
+      pass->fence_wait.set(vertex);
+      pass->fence_wait.set(fragment);
+      pass->fence_wait_vertex.set(vertex);
+    }
     Expect(
         __LINE__, chunk.Flush(metal4),
-        Waits(waits) + bindings + "draw draw " + Fence("update", vertex) + Fence("update", fragment)
+        pre_raster + Fence("wait", vertex_only) + pre_raster + Fence("wait", both) + fragment_wait +
+            Fence("wait", fragment_only) + bindings + "draw " + render_updates(vertex, fragment)
     );
   }
   {
@@ -754,15 +812,16 @@ Streams(bool metal4) {
     pass->draw_auto_marshal_tasks.push_back({});
     pass->gs_arg_marshal_tasks.push_back({});
     pass->ts_arg_marshal_tasks.push_back({});
-    auto waits = chunk.End();
+    chunk.End();
+    const auto waits = render_waits(pass->fence_wait, pass->fence_wait_vertex);
     const auto marshal = "pso " + Slot("vs", kCustomBufferArgumentIndex0) + "marshal " +
                          Slot("vs", kCustomBufferArgumentIndex0);
     Expect(
         __LINE__, chunk.Flush(metal4),
-        Waits(waits) + bindings + Slot("os", vertices) + Slot("os", arguments) + Slot("os", constants2) +
+        waits + bindings + Slot("os", vertices) + Slot("os", arguments) + Slot("os", constants2) +
             Slot("os", table2) + Slot("ms", constants2) + Slot("ms", table2) + Slot("os", constants) +
             Slot("os", table) + Slot("ms", constants) + Slot("ms", table) + marshal + "barrier " + marshal + marshal +
-            "barrier draw " + Fence("update", vertex) + Fence("update", fragment)
+            "barrier draw " + render_updates(vertex, fragment)
     );
   }
   {
@@ -771,14 +830,20 @@ Streams(bool metal4) {
     auto former_vertex = former->encoder_id_vertex, former_fragment = former->id;
     chunk.Draw();
     chunk.Draw();
-    auto waits = chunk.End();
+    chunk.End();
     auto latter = chunk.Render();
     auto vertex = latter->encoder_id_vertex, fragment = latter->id;
-    waits.merge(chunk.End()).subtract(former->fence_update).subtract(former->fence_update_vertex);
+    chunk.End();
+    auto merged = [&](FenceSet waits, const FenceSet &latter_waits) {
+      return waits.merge(latter_waits).subtract(former->fence_update).subtract(former->fence_update_vertex);
+    };
+    const auto waits = render_waits(
+        merged(former->fence_wait, latter->fence_wait), merged(former->fence_wait_vertex, latter->fence_wait_vertex)
+    );
     Expect(
         __LINE__, chunk.Flush(metal4),
-        Waits(waits) + bindings + "draw draw " + Fence("update", former_vertex) + Fence("update", former_fragment) +
-            Fence("update", vertex) + Fence("update", fragment)
+        waits + bindings + "draw draw " + render_updates(former_vertex, former_fragment) +
+            render_updates(vertex, fragment)
     );
   }
   {
@@ -802,12 +867,16 @@ Streams(bool metal4) {
     clear->color = {};
     clear->clear_dsv = clear->array_length = clear->width = clear->height = 0;
     auto waits = chunk.End();
-    Expect(__LINE__, chunk.Flush(metal4), Waits(waits) + Fence("update", id));
+    Expect(
+        __LINE__, chunk.Flush(metal4), Waits(waits, fragment_wait) + fragment_update + Fence("update", id)
+    );
   }
   {
     auto id = chunk.Begin<ResolveEncoderData>(EncoderType::Resolve)->id;
     auto waits = chunk.End();
-    Expect(__LINE__, chunk.Flush(metal4), Waits(waits) + Fence("update", id));
+    Expect(
+        __LINE__, chunk.Flush(metal4), Waits(waits, fragment_wait) + fragment_update + Fence("update", id)
+    );
   }
   if (metal4) {
     auto id = chunk.Begin<PresentData>(EncoderType::Present)->id;
@@ -862,8 +931,9 @@ int
 main() {
   auto &queue = reinterpret_cast<CommandQueue &>(queue_storage);
   auto arguments = new (&Arguments(queue)) ArgumentBuffers({{1}, WMTResourceStorageModeShared, true, nullptr});
-  for (bool metal4 : {true, false})
-    Streams(metal4);
+  for (auto apple : {WMTGPUFamilyApple9, WMTGPUFamilyApple10})
+    for (bool metal4 : {true, false})
+      Streams(metal4, apple);
   Scalers();
   std::destroy_at(arguments);
   for (unsigned plane : {kDepth, kStencil}) {
@@ -894,6 +964,30 @@ main() {
       EXPECT(clear->type == EncoderType::Clear && clear->clear_dsv == kBoth);
       EXPECT((plane == kDepth ? pass->depth.load_action : pass->stencil.load_action) == WMTLoadActionLoad);
       EXPECT(reader->fence_wait.test(clear->id) && frame.Relate(pass, reader) == kSwap);
+    }
+  }
+  for (unsigned planes : {0u, kBoth}) {
+    // a pass that takes a clear waits before its vertex stage for what the clear waited for, if that stage waited for
+    // the clear, whose fence stood for the others
+    for (bool vertex_waits : {true, false}) {
+      Frame frame;
+      auto &target = planes ? frame.depth : frame.color;
+      auto writer = frame.Render(frame.color, planes);
+      auto clear = frame.Clear(target, planes);
+      const auto clear_id = clear->id;
+      EXPECT(clear->fence_wait.test(writer->id));
+      auto pass = frame.Render(planes ? frame.other_color : target, planes);
+      pass->fence_wait_vertex = {};
+      if (vertex_waits) {
+        FenceSet waits{writer->id};
+        waits.set(clear_id);
+        pass->fence_wait_vertex =
+            FenceLocalityCheck(frame.locality).collectAndSimplifyWaits(waits, pass->encoder_id_vertex);
+        EXPECT(pass->fence_wait_vertex.test(clear_id) && !pass->fence_wait_vertex.test(writer->id));
+      }
+      EXPECT(frame.Relate(clear, pass) == kSynchronize && clear->type == EncoderType::Null);
+      EXPECT(pass->fence_wait.test(writer->id) && pass->fence_update.test(clear_id));
+      EXPECT(pass->fence_wait_vertex.test(writer->id) == vertex_waits);
     }
   }
   for (unsigned readonly : {0u, kDepth, kStencil, kBoth}) {

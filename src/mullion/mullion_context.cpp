@@ -47,6 +47,7 @@ ArgumentEncodingContext::ArgumentEncodingContext(
     tile_barrier_cmd(device, lib, *this) {
   // Metal feature set tables, "Maximum visibility query offset": 256 KB from Apple7, 65,528 B before it
   visibility_result_size_ = device.supportsFamily(WMTGPUFamilyApple7) ? 256 * 1024 : 65528 + sizeof(uint64_t);
+  metal4_fragment_waits_ = device.supportsFamily(WMTGPUFamilyApple10);
   // the sampler of a slot that has none: "Any sampler may be set to NULL; this invokes the default state"
   // (ID3D11DeviceContext::PSSetSamplers): linear in all three, clamped, every mip, a white border
   dummy_sampler_info_.support_argument_buffers = true;
@@ -1280,10 +1281,13 @@ template <bool Profile, typename CommandBuffer>
 QueryReadbacks
 ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
   constexpr bool Metal4 = std::is_same_v<CommandBuffer, Metal4Encoding>;
-  // with waits and updates of single stages, Metal 4 render passes hung an M2 in my DXMT fork
+  // with waits and updates of single stages, Metal 4 render passes hung an M2 in my DXMT fork. an M5 Max ran waits of
+  // the fragment stage alone without a hang, and gained nothing from narrower updates
   constexpr auto kAllStages = WMTRenderStages(WMTRenderStagePreRaster | WMTRenderStageFragment | WMTRenderStageTile);
-  // of a pass with no work before its attachments
-  constexpr auto kAttachmentStages = Metal4 ? kAllStages : WMTRenderStageFragment;
+  constexpr auto kPreRasterStages = Metal4 ? kAllStages : WMTRenderStagePreRaster;
+  // of the fragment stage and the attachments, which are all that a clear or resolve pass has
+  const auto kAttachmentWaitStages = Metal4 && !metal4_fragment_waits_ ? kAllStages : WMTRenderStageFragment;
+  constexpr auto kAttachmentUpdateStages = Metal4 ? kAllStages : WMTRenderStageFragment;
   assert(!encoder_current);
 
   unsigned encoder_count = encoder_count_;
@@ -1500,17 +1504,16 @@ ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, ui
       }
       RenderChain commands(*this);
       if constexpr (Metal4) {
-        auto waits = data->fence_wait.unionOf(data->fence_wait_vertex);
         // a wait of its fragment stage for its vertex stage is met within the pass
-        waits.subtract(data->fence_update.unionOf(data->fence_update_vertex));
-        waits.forEach([&](auto id) { commands.waitForFence(fence_pool_[id], kAllStages); });
-      } else {
-        data->fence_wait.forEach(
-            data->fence_wait_vertex, // if a fence is waited pre-raster, no need to wait again at fragment
-            [&](auto id) { commands.waitForFence(fence_pool_[id], WMTRenderStagePreRaster); },
-            [&](auto id) { commands.waitForFence(fence_pool_[id], WMTRenderStageFragment); }
-        );
+        auto updates = data->fence_update.unionOf(data->fence_update_vertex);
+        data->fence_wait.subtract(updates);
+        data->fence_wait_vertex.subtract(updates);
       }
+      data->fence_wait.forEach(
+          data->fence_wait_vertex, // if a fence is waited pre-raster, no need to wait again at fragment
+          [&](auto id) { commands.waitForFence(fence_pool_[id], kPreRasterStages); },
+          [&](auto id) { commands.waitForFence(fence_pool_[id], kAttachmentWaitStages); }
+      );
       commands.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_VERTEX_BUFFER);
       commands.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
       commands.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
@@ -1642,8 +1645,8 @@ ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, ui
       commands.append(data->cmd_head, data->cmd_tail);
       data->fence_update_vertex.forEach(
           data->fence_update, // if a fence is updated at fragment, no need to update again pre-raster
-          [&](auto id) { commands.updateFence(fence_pool_[id], kAttachmentStages); },
-          [&](auto id) { commands.updateFence(fence_pool_[id], Metal4 ? kAllStages : WMTRenderStagePreRaster); }
+          [&](auto id) { commands.updateFence(fence_pool_[id], kAttachmentUpdateStages); },
+          [&](auto id) { commands.updateFence(fence_pool_[id], kPreRasterStages); }
       );
       commands.encodeTo(encoder);
       encoder.endEncoding();
@@ -1779,8 +1782,8 @@ ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, ui
             Logger::info("encoder " + label);
         }
         RenderChain commands(*this);
-        data->fence_wait.forEach([&](auto id) { commands.waitForFence(fence_pool_[id], kAttachmentStages); });
-        data->fence_update.forEach([&](auto id) { commands.updateFence(fence_pool_[id], kAttachmentStages); });
+        data->fence_wait.forEach([&](auto id) { commands.waitForFence(fence_pool_[id], kAttachmentWaitStages); });
+        data->fence_update.forEach([&](auto id) { commands.updateFence(fence_pool_[id], kAttachmentUpdateStages); });
         commands.encodeTo(encoder);
         encoder.endEncoding();
       }
@@ -1813,8 +1816,8 @@ ArgumentEncodingContext::flushCommands(CommandBuffer &cmdbuf, uint64_t seqId, ui
             Logger::info("encoder " + label);
         }
         RenderChain commands(*this);
-        data->fence_wait.forEach([&](auto id) { commands.waitForFence(fence_pool_[id], kAttachmentStages); });
-        data->fence_update.forEach([&](auto id) { commands.updateFence(fence_pool_[id], kAttachmentStages); });
+        data->fence_wait.forEach([&](auto id) { commands.waitForFence(fence_pool_[id], kAttachmentWaitStages); });
+        data->fence_update.forEach([&](auto id) { commands.updateFence(fence_pool_[id], kAttachmentUpdateStages); });
         commands.encodeTo(encoder);
         encoder.endEncoding();
       }
@@ -1942,6 +1945,14 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
     if (former->type == EncoderType::Clear && latter->type == EncoderType::Render) {
       auto render = reinterpret_cast<RenderEncoderData *>(latter);
       auto clear = reinterpret_cast<ClearEncoderData *>(former);
+      auto take_fences = [&] {
+        // pre-raster waits leave out what the clear's fence covered (FenceLocalityCheck), and it is the pass's own now
+        if (render->fence_wait_vertex.intersectedWith(clear->fence_update))
+          render->fence_wait_vertex.merge(clear->fence_wait);
+        render->fence_update.merge(clear->fence_update);
+        render->fence_wait.merge(clear->fence_wait);
+        render->fence_wait.subtract(clear->fence_update);
+      };
 
       if (render->render_target_array_length == clear->array_length) {
         if (clear->clear_dsv) {
@@ -1970,9 +1981,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
             clear->clear_dsv &= ~2;
           }
           if (clear->clear_dsv == 0) {
-            render->fence_update.merge(clear->fence_update);
-            render->fence_wait.merge(clear->fence_wait);
-            render->fence_wait.subtract(clear->fence_update);
+            take_fences();
             currentFrameStatistics().clear_pass_optimized++;
             render->shown_wait |= clear->shown_wait;
             clear->~ClearEncoderData();
@@ -1986,9 +1995,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
               attachment->load_action = WMTLoadActionClear;
               attachment->clear_color = clear->color;
             }
-            render->fence_update.merge(clear->fence_update);
-            render->fence_wait.merge(clear->fence_wait);
-            render->fence_wait.subtract(clear->fence_update);
+            take_fences();
             currentFrameStatistics().clear_pass_optimized++;
             render->shown_wait |= clear->shown_wait;
             clear->~ClearEncoderData();

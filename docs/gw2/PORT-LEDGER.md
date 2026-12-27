@@ -41,6 +41,7 @@ git log --oneline 08d5d969..ab376dd6 -- src/mullion src/winemetal src/airconv sr
 
 | Change | `swtor-arm64` | `nw-on-mac` |
 |---|---|---|
+| [#718](https://github.com/jdrly/gw2-on-mac/issues/718) Mullion (Metal 4): Narrow fragment-only render fence waits on Apple10+ GPUs | not needed: D3D12 encodes its passes and fences in its own command queue | not needed: D3D12 encodes its passes and fences in its own command queue |
 | [#712](https://github.com/jdrly/gw2-on-mac/issues/712) Mullion: Specialize D3D11 pixel shaders with SM50_SHADER_FLAG_NO_ANISO_BIAS for unbiased samplers | not needed: D3D12 sets the flag for the whole device, and only D3D11 reads the new reflection | not needed: D3D12 sets the flag for the whole device, and only D3D11 reads the new reflection |
 | [#707](https://github.com/jdrly/gw2-on-mac/issues/707) Mullion: Move ResourceInitializer offscreen upload queue onto native Metal 4 | not needed: D3D12 has no ResourceInitializer | not needed: D3D12 has no ResourceInitializer |
 | [#705](https://github.com/jdrly/gw2-on-mac/issues/705) Mullion: Move D3D11 spatial MetalFX scaling onto native MTL4CommandQueue | not needed: D3D12 uses its own scaler path | not needed: D3D12 uses its own scaler path |

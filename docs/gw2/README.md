@@ -51,8 +51,10 @@ the commands into Metal 4 encoders as it does for Direct3D 12.
 - **MetalFX's spatial scaler is a Metal 4 one** and runs in the frame's own command buffer, between two passes that
   order it with a fence. Where MetalFX makes no Metal 4 one, a Metal 3 one runs in a Metal 3 command buffer and the
   queue waits for it. The temporal scaler (DLSS) is always run that way.
-- **Render, clear and resolve passes wait before all stages and update their fences after all of them.** With the fences
-  of single stages, Metal 4 hung an M2 in my DXMT fork. Vertex work can overlap the previous pass less than on Metal 3.
+- **Render, clear and resolve passes update their fences after all stages, and up to Apple9 they wait before all of
+  them.** With the fences of single stages, Metal 4 hung an M2 in my DXMT fork. Vertex work can overlap the previous
+  pass less than on Metal 3. From Apple10 (M5) what only the fragment stage or the attachments need is waited for before
+  the fragment stage alone, so vertex work overlaps again. My M5 Max gained nothing from narrower updates.
 - A Metal 4 command buffer can't signal or wait for an event inside, so a chunk has one more command buffer for each.
   All of them are kept until the GPU is done with the chunk.
 
