@@ -73,6 +73,9 @@ struct SamplerInfo {
   uint32_t arg_index;
   uint32_t arg_cube_index;
   uint32_t arg_metadata_index;
+  // MTL_PIXEL_SHADER_REFLECTION's ImplicitSamplers and BiasedSamplers
+  bool implicit = false;
+  bool biased = false;
 };
 
 struct ThreadgroupBufferInfo {

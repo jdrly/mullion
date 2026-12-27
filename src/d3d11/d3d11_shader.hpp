@@ -132,7 +132,8 @@ struct ShaderVariantPixel {
   bool depth_bias = false;
   std::array<uint32_t, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats)> pixel_formats{};
   std::array<SM50_SHADER_BLEND, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.blend)> blend{};
-  bool no_minmax_filter = false;
+  // of kSamplerEmulations
+  SM50_SHADER_FLAG unneeded_emulations{};
   bool operator==(const this_type &rhs) const = default;
 };
 
@@ -273,10 +274,10 @@ public:
   virtual CompiledShader *get_shader(ShaderVariant variant) = 0;
   CompiledShader *
   get_pixel_shader(ShaderVariantPixel variant, std::span<const WMTPixelFormat> formats, IMTLD3D11BlendState *blend,
-                   bool minmax_filtering) {
+                   SM50_SHADER_FLAG unneeded_emulations) {
     // UNORM correction is emitted only for declared pixel-shader outputs.
     variant.unorm_output_reg_mask &= reflection().PixelShader.ValidRenderTargets;
-    variant.no_minmax_filter = !minmax_filtering;
+    variant.unneeded_emulations = unneeded_emulations;
     variant.pixel_formats = PixelShaderOutputFormats(reflection().PixelShader, formats, variant.dual_source_blending);
     WMTRenderPipelineBlendInfo targets{};
     for (unsigned i = 0; i < formats.size(); i++)

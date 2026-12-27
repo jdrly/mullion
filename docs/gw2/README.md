@@ -18,6 +18,7 @@ My decisions are in [`adr/`](adr/README.md).
 - A Direct3D 11 timestamp query reads its command buffers' GPU time, below.
 - A Direct3D 11 device keeps its memory resident in one `MTLResidencySet`, below.
 - A Direct3D 11 render pass attaches only the depth and stencil planes its draws use, below.
+- A Direct3D 11 pixel shader leaves out the LOD bias emulation its bound samplers don't need, below.
 - `d3d11.metalSpatialUpscale` upscales the game's 3D scene and leaves its UI alone, below. Upstream's upscales the
   whole frame.
 - A frame cap (`d3d11.preferredMaxFrameRate`) of 60 or more never gives less than 60 fps on a screen that can show 60.
@@ -113,6 +114,25 @@ Pipelines are made for the planes of the pass they draw in, so a state drawn wit
 that needs a plane its pass left out ends that pass and starts another. That is one pass more than upstream has, and
 only where a pass begins with draws that use less than later ones. In a command list, and after one ran, the first
 pass of each depth-stencil view attaches all its planes: a clear it can't see may be waiting.
+
+## Direct3D 11 sampler emulation
+
+Metal applies an LOD bias to an anisotropic sample differently than Direct3D, so the converter adds a test and a second
+way to sample to every implicit sample of a 2D texture in a pixel shader. Upstream's Direct3D 12 leaves that out while the
+device has no anisotropic sampler, its Direct3D 11 never. Here a pixel shader leaves it out unless a sampler bound to it
+is anisotropic and
+
+- has a bias of its own, `d3d11.samplerLodBias` included, in a slot the shader samples with `Sample` or `SampleCmp`, or
+- is in a slot the shader samples with `SampleBias`, whatever the bias.
+
+The converter reports those slots (`ImplicitSamplers` and `BiasedSamplers` in `src/airconv/airconv_public.h`), and
+`src/d3d11/d3d11_sampler_emulation.hpp` compares them with the bound samplers when a sampler or the shader changes. The
+answer is part of the pipeline's and the shader's key, in one value with the one for minimum and maximum filters, so a
+shader is converted a second time only if a draw needs the other variant. The emulation of point comparisons at level 0
+always stays.
+
+Of the 703 pixel shaders in GW2's executable 688 need no emulation with anisotropic samplers without a bias. All 703
+together convert to 42% fewer AIR instructions and 78% fewer conditional branches. I haven't measured GPU time yet.
 
 ## Hitches in a profile
 

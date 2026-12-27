@@ -114,7 +114,7 @@ public:
               .diamond_lines = pDesc->DiamondLines,
               .depth_bias = pDesc->DepthBias
           },
-          {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelMinMaxFiltering
+          {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->UnneededSamplerEmulations
       );
       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
     } else {

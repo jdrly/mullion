@@ -29,6 +29,7 @@
 #include "mullion_geometry.hpp"
 #include "d3d11_context.hpp"
 #include "d3d11_device_child.hpp"
+#include "d3d11_sampler_emulation.hpp"
 #include "d3d11_subsample.hpp"
 #include "d3d11_enumerable.hpp"
 #include "d3d11_interfaces.hpp"
@@ -5066,7 +5067,7 @@ public:
       return;
 
     // before the first sampler that changes, if any does
-    std::optional<bool> was_minmax;
+    std::optional<SM50_SHADER_FLAG> were_unneeded;
     auto &ShaderStage = state_.ShaderStages[Stage];
     for (unsigned Slot = StartSlot; Slot < StartSlot + NumSamplers; Slot++) {
       auto pSampler = static_cast<D3D11SamplerState *>(ppSamplers[Slot - StartSlot]);
@@ -5075,8 +5076,8 @@ public:
       if (ShaderStage.Samplers.at(Slot).RawPointer == pSampler)
         continue;
       if constexpr (Stage == PipelineStage::Pixel)
-        if (!was_minmax)
-          was_minmax = PixelMinMaxFiltering();
+        if (!were_unneeded)
+          were_unneeded = UnneededSamplerEmulations();
       if (pSampler) {
         bool replaced = false;
         auto &entry = ShaderStage.Samplers.bind(Slot, {pSampler}, replaced);
@@ -5094,7 +5095,7 @@ public:
       }
     }
     if constexpr (Stage == PipelineStage::Pixel)
-      if (was_minmax && *was_minmax != PixelMinMaxFiltering())
+      if (were_unneeded && *were_unneeded != UnneededSamplerEmulations())
         InvalidateRenderPipeline();
   }
 
@@ -6841,19 +6842,14 @@ public:
     return ptr ? ptr->GetManagedShader() : nullptr;
   };
 
-  bool
-  PixelMinMaxFiltering() {
-    auto shader = GetManagedShader<PipelineStage::Pixel>();
-    if (!shader)
-      return false;
-    for (const auto &[slot, entry] : state_.ShaderStages[PipelineStage::Pixel].Samplers) {
-      if (!(shader->reflection().SamplerSlotMask & (1u << slot)))
-        continue;
-      auto metadata = entry.Sampler->sampler()->metadata;
-      if ((metadata >> SM50_SAMPLER_METADATA_REDUCTION) & ((1u << SM50_SAMPLER_METADATA_REDUCTION_BITS) - 1))
-        return true;
-    }
-    return false;
+  // the emulations the pixel shader leaves out with the samplers bound to it
+  SM50_SHADER_FLAG
+  UnneededSamplerEmulations() {
+    uint32_t needed = 0;
+    if (auto shader = GetManagedShader<PipelineStage::Pixel>())
+      for (const auto &[slot, entry] : state_.ShaderStages[PipelineStage::Pixel].Samplers)
+        needed |= NeededSamplerEmulations(shader->reflection(), slot, entry.Sampler->sampler()->metadata);
+    return SM50_SHADER_FLAG(kSamplerEmulations & ~needed);
   }
 
   template <bool IndexedDraw>
@@ -6864,7 +6860,7 @@ public:
     auto GS = GetManagedShader<PipelineStage::Geometry>();
     Desc.VertexShader = GetManagedShader<PipelineStage::Vertex>();
     Desc.PixelShader = PS;
-    Desc.PixelMinMaxFiltering = PixelMinMaxFiltering();
+    Desc.UnneededSamplerEmulations = UnneededSamplerEmulations();
     // FIXME: ensure valid state: hull and domain shader none or both are bound
     Desc.HullShader = GetManagedShader<PipelineStage::Hull>();
     Desc.DomainShader = GetManagedShader<PipelineStage::Domain>();
