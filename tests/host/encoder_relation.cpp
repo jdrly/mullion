@@ -966,6 +966,30 @@ main() {
       EXPECT(reader->fence_wait.test(clear->id) && frame.Relate(pass, reader) == kSwap);
     }
   }
+  for (unsigned planes : {0u, kBoth}) {
+    // a pass that takes a clear waits before its vertex stage for what the clear waited for, if that stage waited for
+    // the clear, whose fence stood for the others
+    for (bool vertex_waits : {true, false}) {
+      Frame frame;
+      auto &target = planes ? frame.depth : frame.color;
+      auto writer = frame.Render(frame.color, planes);
+      auto clear = frame.Clear(target, planes);
+      const auto clear_id = clear->id;
+      EXPECT(clear->fence_wait.test(writer->id));
+      auto pass = frame.Render(planes ? frame.other_color : target, planes);
+      pass->fence_wait_vertex = {};
+      if (vertex_waits) {
+        FenceSet waits{writer->id};
+        waits.set(clear_id);
+        pass->fence_wait_vertex =
+            FenceLocalityCheck(frame.locality).collectAndSimplifyWaits(waits, pass->encoder_id_vertex);
+        EXPECT(pass->fence_wait_vertex.test(clear_id) && !pass->fence_wait_vertex.test(writer->id));
+      }
+      EXPECT(frame.Relate(clear, pass) == kSynchronize && clear->type == EncoderType::Null);
+      EXPECT(pass->fence_wait.test(writer->id) && pass->fence_update.test(clear_id));
+      EXPECT(pass->fence_wait_vertex.test(writer->id) == vertex_waits);
+    }
+  }
   for (unsigned readonly : {0u, kDepth, kStencil, kBoth}) {
     // a pass with both planes takes all of it, and what waited for the clear waits for the pass
     Frame frame;

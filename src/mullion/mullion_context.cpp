@@ -1945,6 +1945,14 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
     if (former->type == EncoderType::Clear && latter->type == EncoderType::Render) {
       auto render = reinterpret_cast<RenderEncoderData *>(latter);
       auto clear = reinterpret_cast<ClearEncoderData *>(former);
+      auto take_fences = [&] {
+        // pre-raster waits leave out what the clear's fence covered (FenceLocalityCheck), and it is the pass's own now
+        if (render->fence_wait_vertex.intersectedWith(clear->fence_update))
+          render->fence_wait_vertex.merge(clear->fence_wait);
+        render->fence_update.merge(clear->fence_update);
+        render->fence_wait.merge(clear->fence_wait);
+        render->fence_wait.subtract(clear->fence_update);
+      };
 
       if (render->render_target_array_length == clear->array_length) {
         if (clear->clear_dsv) {
@@ -1973,9 +1981,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
             clear->clear_dsv &= ~2;
           }
           if (clear->clear_dsv == 0) {
-            render->fence_update.merge(clear->fence_update);
-            render->fence_wait.merge(clear->fence_wait);
-            render->fence_wait.subtract(clear->fence_update);
+            take_fences();
             currentFrameStatistics().clear_pass_optimized++;
             render->shown_wait |= clear->shown_wait;
             clear->~ClearEncoderData();
@@ -1989,9 +1995,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
               attachment->load_action = WMTLoadActionClear;
               attachment->clear_color = clear->color;
             }
-            render->fence_update.merge(clear->fence_update);
-            render->fence_wait.merge(clear->fence_wait);
-            render->fence_wait.subtract(clear->fence_update);
+            take_fences();
             currentFrameStatistics().clear_pass_optimized++;
             render->shown_wait |= clear->shown_wait;
             clear->~ClearEncoderData();
