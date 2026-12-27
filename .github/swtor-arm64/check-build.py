@@ -81,8 +81,8 @@ def built_classes(data):
             for i in range(count):
                 name, kind = struct.unpack_from('<IB', data, symbols + 16 * i)
                 name = data[strings + name:data.index(b'\0', strings + name)]
-                # N_SECT: defined here, not imported
-                if kind & 0x0e == 0x0e and name.startswith(start):
+                # N_SECT: defined here, not imported. a debugger entry (N_STAB) has other bits there
+                if kind & 0xee == 0x0e and name.startswith(start):
                     found.add(name[len(start):].decode())
     return found
 
@@ -157,6 +157,7 @@ def self_test():
                 '@implementation NSString (Path)\n@end\n'), {'MullionA', 'WMTB'}),
         (source('@implementation Foo\n@end\n@implementation Bar : NSObject\n@end\n'), {'Foo', 'Bar'}),
         (built_classes(built([(ours, 0x0f), (b'_OBJC_CLASS_$_NSString', 0x01), (b'_main', 0x0f)])), {'MullionA'}),
+        (built_classes(built([(ours, 0x1f), (b'_OBJC_CLASS_$_Foo', 0x2e)])), {'MullionA'}),
         (built_classes(built([(ours, 0x0f), (b'_OBJC_CLASS_$_Foo', 0x0f)])), {'MullionA', 'Foo'}),
         (classes_named({'MullionA', 'WMTB'})[0], True),
         (classes_named({'MullionA', 'Foo'})[0], False),
