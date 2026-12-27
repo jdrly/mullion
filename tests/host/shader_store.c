@@ -1,6 +1,7 @@
 // contract: the bridge's shader store (src/winemetal/unix/cache.c), which converted shaders are kept in between
 // runs. a lookup returns the bytes last stored under its key, or nothing, from any number of threads at once; writes
-// are queued and take effect in the order they were asked for, a removal among them; and a process that ends in
+// are queued and take effect in the order they were asked for, a removal among them; a lookup finds a write that is
+// still queued as if it had run, and the store's own contents once it has, or has failed; and a process that ends in
 // order has stored everything it queued, so the next process finds it. what one version of the converter stored is
 // a file of its own, and a process that opens the store at one version removes the files of older versions, with those
 // of a store from before versions had their own, and keeps newer versions' and everything else. the pipeline archive's
@@ -17,6 +18,7 @@
 #include <spawn.h>
 #include <sqlite3.h>
 #include <stdatomic.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #define WINEMETAL_API
 #include "winemetal_thunks.h"
@@ -95,6 +97,8 @@ sqlite3_step(sqlite3_stmt *stmt) {
 enum { kThreads = 12, kEach = 200, kQueued = 1000 };
 static obj_handle_t reader, writer;
 static atomic_int wrong;
+// the test's own connection to the store, which sees only what is written
+static sqlite3 *database;
 
 static void
 put(uint64_t key, dispatch_data_t value) {
@@ -147,12 +151,34 @@ holds(uint64_t key, uint8_t version) {
   return right;
 }
 
+// whether a statement that takes the key finds a row of the store, or changes one
+static bool
+in_store(const char *sql, uint64_t key) {
+  // as the bridge makes it: the length before the bytes
+  uint64_t stored_key[] = {sizeof(key), key};
+  sqlite3_stmt *statement = NULL;
+  int rc = sqlite3_prepare_v2(database, sql, -1, &statement, NULL);
+  if (rc == SQLITE_OK) {
+    sqlite3_bind_blob(statement, 1, stored_key, sizeof(stored_key), SQLITE_STATIC);
+    rc = sqlite3_step(statement);
+  }
+  if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+    printf("failed: %s: %s\n", sql, sqlite3_errmsg(database));
+  sqlite3_finalize(statement);
+  return rc == SQLITE_ROW || (rc == SQLITE_DONE && sqlite3_changes(database) > 0 && strncmp(sql, "SELECT", 6));
+}
+
+static bool
+written(uint64_t key) {
+  return in_store("SELECT 1 FROM cache_1 WHERE key = ?;", key);
+}
+
 // writes are queued: the last one asked for is stored last
 static bool
 stored_after(uint64_t key, uint8_t version) {
   for (int i = 0; i < 60000; i++) {
-    if (holds(key, version))
-      return true;
+    if (written(key))
+      return holds(key, version);
     usleep(500);
   }
   return false;
@@ -179,6 +205,64 @@ is_stored(uint64_t key) {
   if (value)
     dispatch_release(value);
   return value != NULL;
+}
+
+static void
+want(bool right, const char *what) {
+  if (right)
+    return;
+  printf("wrong: %s\n", what);
+  wrong++;
+}
+
+// lookups beside writes that are queued: a writer locks the store's lock file for each write, so holding it holds them
+static bool
+queued_writes(const char *lock_path, NSString *path) {
+  int lock = open(lock_path, O_RDWR);
+  if (lock < 0 || flock(lock, LOCK_EX))
+    return false;
+  store(9021, 1);
+  want(holds(9021, 1), "a lookup misses a queued write");
+  store(9021, 2);
+  want(holds(9021, 2), "a lookup finds another queued write than the key's last one");
+  put(9001, NULL);
+  want(!get(9001), "a lookup finds what a queued write removes");
+  // Direct3D 11 and Direct3D 12 each open the store
+  obj_handle_t first = reader;
+  struct unixcall_cache_alloc_init params = {{(void *)path.UTF8String}, 1, 0};
+  _CacheReader_alloc_init(&params);
+  reader = params.ret_cache;
+  want(reader && holds(9021, 2), "another reader of the store misses a queued write");
+  [(id)reader release];
+  reader = first;
+  want(!written(9021) && written(9001), "a write ran while the lock was held");
+  // two writes of one key, with others between them
+  store(9022, 1);
+  for (uint64_t i = 0; i < kQueued; i++)
+    store((uint64_t)2 << 40 | i, 0);
+  store(9022, 2);
+  store(9023, 0);
+  close(lock);
+  for (int i = 0; i < 60000 && !written(9022); i++)
+    usleep(100);
+  want(holds(9022, 2), "a key's earlier write hides its later one, which is still queued");
+  if (!stored_after(9023, 0))
+    return false;
+  want(holds(9021, 2) && !get(9001) && holds(9022, 2), "the writes that were held are not in the store");
+  // what is written is looked up in the store, which another process may have changed since
+  want(in_store("UPDATE cache_1 SET value = x'00' WHERE key = ?;", 9021) && !holds(9021, 2),
+       "a lookup finds a write that has run without the store");
+  // a write that fails, which waits for another connection's transaction no longer than its timeout
+  if (sqlite3_exec(database, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK)
+    return false;
+  store(9024, 0);
+  dispatch_data_t failed;
+  for (int i = 0; (failed = get(9024)) && i < 60000; i++) {
+    dispatch_release(failed);
+    usleep(500);
+  }
+  want(!failed, "a lookup finds a write that has failed");
+  return sqlite3_exec(database, "ROLLBACK;", NULL, NULL, NULL) == SQLITE_OK && !written(9024);
 }
 
 static void *
@@ -247,6 +331,10 @@ main(int argc, char **argv) {
     return 0;
   }
 
+  NSString *file = [NSString stringWithFormat:@"%s/shaders_test.v1.db", directory];
+  if (sqlite3_open(file.fileSystemRepresentation, &database) != SQLITE_OK ||
+      sqlite3_busy_timeout(database, 60000) != SQLITE_OK)
+    return printf("failed: no connection to the store: %s\n", sqlite3_errmsg(database)), 1;
   pthread_t threads[kThreads];
   for (uintptr_t t = 0; t < kThreads; t++)
     pthread_create(&threads[t], NULL, storing_thread, (void *)(t + 1));
@@ -297,6 +385,11 @@ main(int argc, char **argv) {
     pthread_create(&threads[t], NULL, looking_thread, (void *)(t + 1));
   for (int t = 0; t < kThreads; t++)
     pthread_join(threads[t], NULL);
+
+  if (!queued_writes([file stringByAppendingString:@"-lock"].fileSystemRepresentation, path))
+    return printf("failed: the queued writes could not be held or did not end\n"), 1;
+  // the store is removed by the process of another version
+  sqlite3_close(database);
 
   char *arguments[] = {argv[0], "queue", (char *)directory, NULL};
   pid_t child;
