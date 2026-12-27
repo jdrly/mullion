@@ -392,6 +392,8 @@ CommandQueue::WaitForFinishThread() {
       WARN("Omitted indirect mesh draw (GS) because of too many object threadgroups (", omitted,
            "); later indirect draws reserve parts for this many");
     }
+    // before the callbacks: one frees the memory a GDI frame's buffer wraps, and the command buffer holds that buffer
+    chunk.submissions.clear();
     if (chunk.completed)
       chunk.completed();
     if (chunk.signal_frame_latency_fence_ != ~0ull)
