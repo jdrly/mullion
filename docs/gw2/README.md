@@ -47,6 +47,13 @@ the commands into Metal 4 encoders as it does for Direct3D 12.
   only. A window without a Metal layer gets its frame through GDI: a fence orders the pass and the copy to memory.
 - **A present's command buffer has a residency set of its own** for what the device's set doesn't have: the gamma ramp,
   and the texture and buffer of a GDI frame. The drawable is resident through its layer's set.
+- **An overlay that hooks Metal 3's presents draws into the Metal 4 one.** Such an overlay replaces `CAMetalLayer`'s
+  `nextDrawable` and `presentDrawable:` and `commit` of Metal 3's command buffers, and a Metal 4 present calls neither
+  of the last two. So the bridge finds these hooks at the first present and calls them itself, on a stand-in that
+  encodes the overlay's pass into the present's own command buffer. No Metal 3 object is made, and without an overlay a
+  present only tests a flag. The drawable stays framebuffer-only, so a screenshot the overlay takes is black. If the
+  overlay asks for something the stand-in doesn't know, the log says so and the overlay is gone from the next present
+  on, but the game goes on.
 - **First contents of resources go to a Metal 4 queue of their own**, so the GPU writes them beside a frame and no
   upload waits for a present. The frame that uses them waits for the uploads' event. What an upload uses stays in the
   residency set until the GPU is done with it, and an upload that fails still gets its event signalled. Without Metal 4

@@ -6247,6 +6247,8 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   bool finished;
   dispatch_group_t feedback_ready;
   id<MTLDrawable> drawable;
+  // what an overlay asked to hear when the buffer is over (MullionOverlayCommandBuffer), until it was told
+  NSMutableArray *handlers;
   id<MTLEvent> wait_event;
   uint64_t wait_value;
   // the next encoder begins with a barrier against all the queue's work before it that makes aliased memory
@@ -6267,6 +6269,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
 }
 - (void)closeCompute;
 - (void)fail:(NSError *)error;
+- (void)runHandlers;
 @end
 
 API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
@@ -6367,6 +6370,24 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
       feedback.error = (obj_handle_t)[error retain];
   }
 }
+// called with no lock held, as the handlers are not Mullion's. they get no command buffer: there is no Metal 3 one
+- (void)runHandlers {
+  // most buffers have none, and none are added once the present was encoded
+  if (!handlers)
+    return;
+  NSMutableArray *list;
+  @synchronized(self) {
+    list = handlers;
+    handlers = nil;
+  }
+  if (!list)
+    return;
+  @autoreleasepool {
+    for (void (^handler)(id) in list)
+      handler(nil);
+  }
+  [list release];
+}
 - (void)closeCompute {
   MullionMetal4Encoder *state = compute;
   if (!state)
@@ -6380,6 +6401,8 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   stamp_heap = 0;
 }
 - (void)dealloc {
+  // those of a buffer never committed
+  [self runHandlers];
   dispatch_release(feedback_ready);
   // the GPU is done with the commands once the buffer's feedback came, and never had those of one not committed
   bool done = finished || feedback.status < WMTCommandBufferStatusCommitted;
@@ -6951,13 +6974,16 @@ _MTL4CommandBuffer_commit(void *obj) {
   if (@available(macOS 26.0, *)) {
     MullionMetal4Buffer *state = (MullionMetal4Buffer *)*(obj_handle_t *)obj;
     // a buffer that failed to begin is never ended (MTL4CommandBuffer: begin before end)
+    bool failed;
     @synchronized(state) {
-      if (state->feedback.error) {
-        state->feedback.status = WMTCommandBufferStatusError;
+      failed = state->feedback.error;
+      state->feedback.status = failed ? WMTCommandBufferStatusError : WMTCommandBufferStatusCommitted;
+      if (failed)
         state->finished = true;
-        return STATUS_SUCCESS;
-      }
-      state->feedback.status = WMTCommandBufferStatusCommitted;
+    }
+    if (failed) {
+      [state runHandlers];
+      return STATUS_SUCCESS;
     }
     [state closeCompute];
     [state->residency commit];
@@ -6969,6 +6995,7 @@ _MTL4CommandBuffer_commit(void *obj) {
       state->feedback.status = WMTCommandBufferStatusError;
       state->finished = true;
       dispatch_group_leave(state->feedback_ready);
+      [state runHandlers];
       return STATUS_SUCCESS;
     }
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
@@ -6980,6 +7007,7 @@ _MTL4CommandBuffer_commit(void *obj) {
         state->finished = true;
       }
       dispatch_group_leave(state->feedback_ready);
+      [state runHandlers];
     }];
     if (state->wait_event)
       [state->queue waitForEvent:state->wait_event value:state->wait_value];
@@ -7081,6 +7109,389 @@ _MTL4CommandBuffer_waitForEvent(void *obj) {
   return STATUS_SUCCESS;
 }
 
+/* an overlay loaded into the process draws over what it sees presented: it replaces nextDrawable of CAMetalLayer, and
+ * presentDrawable: and commit of Metal 3's command buffers, with blocks, and keeps each original under the same name
+ * behind a prefix of its own. its presentDrawable: notes the drawable, and its commit draws. a Metal 4 present calls
+ * neither, so Mullion calls both itself, on a stand-in for the command buffer that encodes the overlay's pass into the
+ * present's own Metal 4 buffer. no Metal 3 object is made, and with no overlay a present only tests a flag.
+ * the stand-ins answer what overlays are known to send. anything else is answered with zero and turns this off for
+ * the presents after it: that costs the overlay and never the frame */
+static void (*overlay_present)(id, SEL, id);
+static void (*overlay_commit)(id, SEL);
+static _Atomic bool overlay_on;
+
+static void
+overlay_refuse(const char *what) {
+  if (atomic_exchange(&overlay_on, false))
+    fprintf(stderr, "mullion: no overlay from here on, it asked for %s\n", what);
+}
+
+@interface MullionOverlayStandIn : NSObject
+- (Protocol *)role;
+@end
+
+@implementation MullionOverlayStandIn
+- (Protocol *)role {
+  return @protocol(NSObject);
+}
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
+  NSMethodSignature *signature = [super methodSignatureForSelector:selector];
+  if (signature)
+    return signature;
+  struct objc_method_description method = protocol_getMethodDescription([self role], selector, YES, YES);
+  if (!method.types)
+    method = protocol_getMethodDescription([self role], selector, NO, YES);
+  return [NSMethodSignature signatureWithObjCTypes:method.types ? method.types : "@@:"];
+}
+- (void)forwardInvocation:(NSInvocation *)invocation {
+  overlay_refuse(sel_getName(invocation.selector));
+  NSUInteger length = invocation.methodSignature.methodReturnLength;
+  if (length)
+    [invocation setReturnValue:[NSMutableData dataWithLength:length].mutableBytes];
+}
+@end
+
+// a picture of the frame is not to be had from a framebuffer-only drawable: its pass is cleared to black
+// (renderCommandEncoderWithDescriptor:), and there is nothing to copy
+@interface MullionOverlayBlitEncoder : MullionOverlayStandIn
+@end
+
+@implementation MullionOverlayBlitEncoder
+- (Protocol *)role {
+  return @protocol(MTLBlitCommandEncoder);
+}
+- (void)setLabel:(NSString *)label {
+}
+- (void)synchronizeResource:(id<MTLResource>)resource {
+}
+- (void)endEncoding {
+}
+@end
+
+// the pass begins at its first draw: a tile GPU would load and store the drawable for a pass without any. until then
+// it keeps what the overlay set
+API_AVAILABLE(macos(26.0)) @interface MullionOverlayRenderEncoder : MullionOverlayStandIn {
+@public
+  // nil once the pass is over, and in one that takes no commands
+  MullionMetal4Buffer *state;
+  struct WMTRenderPassInfo pass;
+  id<MTLTexture> target;
+  // the buffer's objects keep it
+  MullionMetal4Encoder *encoder;
+  NSString *label;
+  NSMutableArray *groups;
+  id<MTLRenderPipelineState> pipeline;
+  id<MTLTexture> texture;
+  NSData *vertices;
+  bool pipeline_set, texture_set, vertices_set;
+  bool black;
+}
+- (bool)begin;
+@end
+
+@implementation MullionOverlayRenderEncoder
+- (Protocol *)role {
+  return @protocol(MTLRenderCommandEncoder);
+}
+- (void)dealloc {
+  [target release];
+  [label release];
+  [groups release];
+  [pipeline release];
+  [texture release];
+  [vertices release];
+  [super dealloc];
+}
+- (bool)begin {
+  if (encoder)
+    return encoder->encoder;
+  // the overlay's resources are in no set of Mullion's
+  metal4_resident(state, target);
+  struct unixcall_metal4_encoder params = {
+      .buffer = (obj_handle_t)state, .render = {.ptr = &pass}, .kind = WMTMetal4Render
+  };
+  _MTL4CommandBuffer_encoder(&params);
+  encoder = (MullionMetal4Encoder *)params.ret;
+  id<MTL4RenderCommandEncoder> pass_encoder = encoder ? (id<MTL4RenderCommandEncoder>)encoder->encoder : nil;
+  if (!pass_encoder)
+    return false;
+  // after the frame's pass, whose fence the bridge does not know
+  [pass_encoder barrierAfterQueueStages:MTLStageAll
+                           beforeStages:MTLStageAll
+                      visibilityOptions:MTL4VisibilityOptionDevice];
+  if (label)
+    [pass_encoder setLabel:label];
+  for (NSString *name in groups)
+    [pass_encoder pushDebugGroup:name];
+  return true;
+}
+- (void)setLabel:(NSString *)name {
+  [label autorelease];
+  label = [name copy];
+  if (encoder)
+    [encoder->encoder setLabel:name];
+}
+- (void)pushDebugGroup:(NSString *)name {
+  if (encoder) {
+    [encoder->encoder pushDebugGroup:name];
+    return;
+  }
+  if (!groups)
+    groups = [[NSMutableArray alloc] init];
+  [groups addObject:name];
+}
+- (void)popDebugGroup {
+  if (encoder)
+    [encoder->encoder popDebugGroup];
+  else if (groups.count)
+    [groups removeLastObject];
+}
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)value {
+  [pipeline autorelease];
+  pipeline = [value retain];
+  pipeline_set = false;
+}
+- (void)setFragmentTexture:(id<MTLTexture>)value atIndex:(NSUInteger)index {
+  if (index) {
+    overlay_refuse("a second texture");
+    return;
+  }
+  // what no shader may read, such as a view of the drawable, is as good as none
+  if (value.usage != MTLTextureUsageUnknown && !(value.usage & MTLTextureUsageShaderRead))
+    value = nil;
+  [texture autorelease];
+  texture = [value retain];
+  texture_set = false;
+}
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+  if (index) {
+    overlay_refuse("a second vertex buffer");
+    return;
+  }
+  [vertices release];
+  vertices = [[NSData alloc] initWithBytes:bytes length:length];
+  vertices_set = false;
+}
+- (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count {
+  if (!state || black || !atomic_load(&overlay_on) || !pipeline || !texture || !vertices || ![self begin])
+    return;
+  id<MTL4RenderCommandEncoder> pass_encoder = (id<MTL4RenderCommandEncoder>)encoder->encoder;
+  if (!pipeline_set) {
+    metal4_resident(state, pipeline);
+    [pass_encoder setRenderPipelineState:pipeline];
+  }
+  if (!texture_set) {
+    metal4_resident(state, texture);
+    metal4_texture(encoder, Metal4FragmentBinding, (obj_handle_t)texture, 0);
+  }
+  if (!vertices_set)
+    metal4_bytes(encoder, Metal4VertexBinding, vertices.bytes, vertices.length, 0);
+  pipeline_set = texture_set = vertices_set = true;
+  // without a table or the bytes the buffer failed, and is never committed
+  if (!state->feedback.error)
+    [pass_encoder drawPrimitives:type vertexStart:start vertexCount:count];
+}
+- (void)endEncoding {
+  if (encoder && encoder->encoder) {
+    struct unixcall_generic_obj_uint64_noret params = {.handle = (obj_handle_t)encoder};
+    _MTL4CommandEncoder_endEncoding(&params);
+  }
+  encoder = nil;
+  state = nil;
+}
+@end
+
+API_AVAILABLE(macos(26.0)) @interface MullionOverlayCommandBuffer : MullionOverlayStandIn {
+@public
+  // nil once the overlay's commit returned
+  MullionMetal4Buffer *state;
+  MullionOverlayRenderEncoder *encoder;
+}
+@end
+
+@implementation MullionOverlayCommandBuffer
+- (Protocol *)role {
+  return @protocol(MTLCommandBuffer);
+}
+- (void)dealloc {
+  [encoder release];
+  [super dealloc];
+}
+- (id<MTLDevice>)device {
+  return state ? state->device : nil;
+}
+- (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor {
+  [encoder endEncoding];
+  [encoder autorelease];
+  encoder = [[MullionOverlayRenderEncoder alloc] init];
+  MTLRenderPassColorAttachmentDescriptor *color = descriptor.colorAttachments[0];
+  id<MTLTexture> shown = state ? [(id<CAMetalDrawable>)state->drawable texture] : nil;
+  if (!shown || !encoder)
+    return encoder;
+  bool over = color.texture == shown || color.texture.parentTexture == shown;
+  bool known = color.texture && !color.resolveTexture && !descriptor.depthAttachment.texture &&
+               !descriptor.stencilAttachment.texture;
+  for (unsigned i = 1; i < sizeof(encoder->pass.colors) / sizeof(encoder->pass.colors[0]); i++)
+    known &= !descriptor.colorAttachments[i].texture;
+  if (over)
+    known &= color.loadAction == MTLLoadActionLoad && color.storeAction == MTLStoreActionStore;
+  if (!known) {
+    overlay_refuse("a pass other than one over the frame");
+    return encoder;
+  }
+  encoder->state = state;
+  encoder->target = [color.texture retain];
+  encoder->black = !over;
+  struct WMTColorAttachmentInfo *info = &encoder->pass.colors[0];
+  info->texture = (obj_handle_t)color.texture;
+  info->level = color.level;
+  info->slice = color.slice;
+  info->depth_plane = color.depthPlane;
+  info->load_action = over ? WMTLoadActionLoad : WMTLoadActionClear;
+  info->store_action = WMTStoreActionStore;
+  info->clear_color.a = 1;
+  if (!over)
+    [encoder begin];
+  return encoder;
+}
+- (id)blitCommandEncoder {
+  return [[[MullionOverlayBlitEncoder alloc] init] autorelease];
+}
+- (void)addCompletedHandler:(void (^)(id))handler {
+  if (!handler)
+    return;
+  if (!state) {
+    handler(nil);
+    return;
+  }
+  void (^copied)(id) = [handler copy];
+  @synchronized(state) {
+    if (!state->handlers)
+      state->handlers = [[NSMutableArray alloc] init];
+    [state->handlers addObject:copied];
+  }
+  [copied release];
+}
+// told late, with the others: an overlay needs it for what it frees, and Metal 4 has nothing to tell it by
+- (void)addScheduledHandler:(void (^)(id))handler {
+  [self addCompletedHandler:handler];
+}
+@end
+
+static void
+overlay_original_present(id self, SEL selector, id drawable) {}
+
+static void
+overlay_original_commit(id self, SEL selector) {}
+
+// a method of `cls`'s own, not one it inherits: asking the class for a method can run its code
+static Method
+own_method(Class cls, SEL name) {
+  unsigned count = 0;
+  Method *list = class_copyMethodList(cls, &count), found = NULL;
+  for (unsigned i = 0; i < count && !found; i++)
+    if (method_getName(list[i]) == name)
+      found = list[i];
+  free(list);
+  return found;
+}
+
+// the one class that has `original` has the overlay's block under the public name
+static Method
+overlay_hook(Class *classes, unsigned count, SEL name, SEL original, unsigned arguments, Class *owner) {
+  Method kept = NULL;
+  for (unsigned i = 0; i < count; i++) {
+    Method method = own_method(classes[i], original);
+    if (method && kept)
+      return NULL;
+    if (method) {
+      kept = method;
+      *owner = classes[i];
+    }
+  }
+  Method hook = kept ? own_method(*owner, name) : NULL;
+  bool ours = hook && imp_getBlock(method_getImplementation(hook)) && method_getNumberOfArguments(hook) == arguments &&
+              !strcmp(method_getTypeEncoding(hook), method_getTypeEncoding(kept));
+  return ours ? hook : NULL;
+}
+
+static bool
+inherits(Class cls, Class from) {
+  while (cls && cls != from)
+    cls = class_getSuperclass(cls);
+  return cls;
+}
+
+static void
+API_AVAILABLE(macos(26.0)) overlay_find(void) {
+  Method next = class_getInstanceMethod([CAMetalLayer class], @selector(nextDrawable));
+  if (!next || !imp_getBlock(method_getImplementation(next)))
+    return;
+  // the prefix is what the layer's kept original has before the name
+  const char *suffix = sel_getName(@selector(nextDrawable));
+  NSString *prefix = nil;
+  unsigned count = 0, kept = 0;
+  Method *methods = class_copyMethodList([CAMetalLayer class], &count);
+  for (unsigned i = 0; i < count; i++) {
+    const char *name = sel_getName(method_getName(methods[i]));
+    size_t length = strlen(name), end = strlen(suffix);
+    if (length <= end || strcmp(name + length - end, suffix) ||
+        strcmp(method_getTypeEncoding(methods[i]), method_getTypeEncoding(next)))
+      continue;
+    prefix = [[NSString stringWithUTF8String:name] substringToIndex:length - end];
+    kept++;
+  }
+  free(methods);
+  Method present = NULL, commit = NULL;
+  Class presents = Nil, commits = Nil;
+  if (kept == 1) {
+    SEL kept_present = sel_registerName([prefix stringByAppendingString:@"presentDrawable:"].UTF8String);
+    SEL kept_commit = sel_registerName([prefix stringByAppendingString:@"commit"].UTF8String);
+    // the two may be methods of different classes, one below the other
+    Class *classes = objc_copyClassList(&count);
+    present = overlay_hook(classes, count, @selector(presentDrawable:), kept_present, 3, &presents);
+    commit = overlay_hook(classes, count, @selector(commit), kept_commit, 2, &commits);
+    free(classes);
+    if (present && commit && (inherits(presents, commits) || inherits(commits, presents))) {
+      // the hooks go on to the originals, which on the stand-in do nothing
+      Class stand_in = [MullionOverlayCommandBuffer class];
+      if (class_addMethod(stand_in, kept_present, (IMP)overlay_original_present, method_getTypeEncoding(present)) &&
+          class_addMethod(stand_in, kept_commit, (IMP)overlay_original_commit, method_getTypeEncoding(commit))) {
+        overlay_present = (void (*)(id, SEL, id))method_getImplementation(present);
+        overlay_commit = (void (*)(id, SEL))method_getImplementation(commit);
+        atomic_store(&overlay_on, true);
+        return;
+      }
+    }
+  }
+  fprintf(stderr, "mullion: no overlay, its hooks are not the ones known\n");
+}
+
+static void
+API_AVAILABLE(macos(26.0)) metal4_overlay(MullionMetal4Buffer *state) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    @autoreleasepool {
+      overlay_find();
+    }
+  });
+  if (!atomic_load(&overlay_on))
+    return;
+  // the overlay notes one present at a time for the whole process
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  @autoreleasepool {
+    pthread_mutex_lock(&lock);
+    MullionOverlayCommandBuffer *commands = [[MullionOverlayCommandBuffer alloc] init];
+    commands->state = state;
+    overlay_present(commands, @selector(presentDrawable:), state->drawable);
+    overlay_commit(commands, @selector(commit));
+    [commands->encoder endEncoding];
+    commands->state = nil;
+    [commands release];
+    pthread_mutex_unlock(&lock);
+  }
+}
+
 static NTSTATUS
 _MTL4CommandBuffer_present(void *obj) {
   struct unixcall_generic_obj_obj_double_noret *p = obj;
@@ -7095,6 +7506,8 @@ _MTL4CommandBuffer_present(void *obj) {
       [state->objects addObject:layer];
       [state->buffer useResidencySet:layer];
     }
+    if (drawable && !state->feedback.error)
+      metal4_overlay(state);
   }
   return STATUS_SUCCESS;
 }
