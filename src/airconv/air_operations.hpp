@@ -92,7 +92,7 @@ enum class MTLAttributeFormat {
 };
 
 AIRBuilderResult pull_vec4_from_addr(
-  MTLAttributeFormat format, pvalue base_addr, pvalue byte_offset, pvalue length
+  MTLAttributeFormat format, pvalue base_addr, pvalue byte_offset, pvalue length, pvalue readable
 );
 
 }; // namespace mullion::air

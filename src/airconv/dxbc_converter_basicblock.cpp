@@ -500,12 +500,12 @@ IREffect pull_vertex_input(
     unsigned int vertex_buffer_entry_index =
       element_info.slot ? __builtin_popcount((slot_mask << shift) >> shift) : 0;
     auto vertex_buffer_table = ctx.resource.vertex_buffer_table;
+    auto vertex_buffer_entry_ptr = builder.CreateConstGEP1_32(
+      types._mullion_vertex_buffer_entry, vertex_buffer_table,
+      vertex_buffer_entry_index
+    );
     auto vertex_buffer_entry = builder.CreateLoad(
-      types._mullion_vertex_buffer_entry,
-      builder.CreateConstGEP1_32(
-        types._mullion_vertex_buffer_entry, vertex_buffer_table,
-        vertex_buffer_entry_index
-      )
+      types._mullion_vertex_buffer_entry, vertex_buffer_entry_ptr
     );
     auto base_addr = builder.CreateExtractValue(vertex_buffer_entry, {0});
     auto stride = builder.CreateExtractValue(vertex_buffer_entry, {1});
@@ -515,7 +515,7 @@ IREffect pull_vertex_input(
     );
     auto vec4 = co_yield air::pull_vec4_from_addr(
       (air::MTLAttributeFormat)element_info.format, base_addr, byte_offset,
-      builder.CreateExtractValue(vertex_buffer_entry, {2})
+      builder.CreateExtractValue(vertex_buffer_entry, {2}), vertex_buffer_entry_ptr
     );
     if (vec4->getType() == types._float4) {
       co_yield store_at_vec4_array_masked(
