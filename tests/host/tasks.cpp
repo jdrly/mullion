@@ -1,14 +1,18 @@
 // contract: the scheduler D3D11 compiles pipelines on has one worker per core but one from the start and never more,
 // each below normal priority and in the compile QoS class; a task that waits for another runs again once that one is
-// done; and destroying the scheduler finishes the tasks under way, which may still submit, and drops the queued ones
-// (mullion_tasks.hpp)
+// done; and destroying the scheduler finishes the tasks under way, which may still submit, and drops the queued ones.
+// bulk tasks run only when nothing else is queued, those begun before the others, and one that something waits for,
+// and what it waits for in turn, runs as if it had never been a bulk task (mullion_tasks.hpp)
 #include "util_win32_compat.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <memory>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 static std::atomic<unsigned> below_normal, other_priority, compile_class, other_class;
@@ -161,10 +165,134 @@ Shutdown() {
     EXPECT(!work.runs);
 }
 
+// one worker runs what `submit` queues, one after another, and the names of what ran come out in that order
+template <typename Submit>
+static std::string
+Order(std::vector<std::pair<char, Work *>> works, Submit submit) {
+  std::string order;
+  std::vector<std::atomic_bool> open(kWorkers);
+  std::vector<Work> held(kWorkers);
+  std::atomic<unsigned> holding{0};
+  Scheduler scheduler;
+  for (unsigned i = 0; i < kWorkers; i++) {
+    held[i].run = [&, i](Work *self) {
+      holding++;
+      open[i].wait(false);
+      return self;
+    };
+    scheduler.submit(&held[i]);
+  }
+  EXPECT(Soon([&] { return holding == kWorkers; }));
+  for (auto &[name, work] : works)
+    work->run = [&order, name = name, inner = work->run](Work *self) {
+      Work *next = inner ? inner(self) : self;
+      if (next == self)
+        order += name;
+      return next;
+    };
+  submit(scheduler);
+  open[0] = true;
+  open[0].notify_all();
+  for (auto &[name, work] : works)
+    EXPECT(Soon([&, work = work] { return work->done.load(); }));
+  for (auto &gate : open) {
+    gate = true;
+    gate.notify_all();
+  }
+  return order;
+}
+
+static void
+Bulk() {
+  auto waits_for = [](Work &work) { return [&work](Work *self) { return work.done ? self : &work; }; };
+  {
+    Work a, b, begun, c, d;
+    EXPECT(Order({{'a', &a}, {'b', &b}, {'x', &begun}, {'c', &c}, {'d', &d}}, [&](Scheduler &scheduler) {
+             scheduler.submit_bulk(&a);
+             scheduler.submit_bulk(&b);
+             scheduler.submit_bulk(&begun, true);
+             scheduler.submit(&c);
+             scheduler.submit(&d);
+           }) == "cdxab");
+  }
+  {
+    // a queued one is asked for
+    Work a, b, c;
+    EXPECT(Order({{'a', &a}, {'b', &b}, {'c', &c}}, [&](Scheduler &scheduler) {
+             scheduler.submit_bulk(&a);
+             scheduler.submit_bulk(&b);
+             scheduler.promote(&b);
+             scheduler.promote(&b);
+             scheduler.submit(&c);
+           }) == "bca");
+    EXPECT(b.runs == 1);
+  }
+  {
+    // a task that something waits for waits for a bulk task
+    Work a, shader, pipeline;
+    pipeline.run = waits_for(shader);
+    EXPECT(Order({{'a', &a}, {'s', &shader}, {'p', &pipeline}}, [&](Scheduler &scheduler) {
+             scheduler.submit_bulk(&a);
+             scheduler.submit_bulk(&shader);
+             scheduler.submit(&pipeline);
+           }) == "spa");
+  }
+  {
+    // a bulk pipeline waits for its shader when it is asked for: both leave the lane, the replay's task doesn't
+    Work a, shader, pipeline, replay, asks;
+    pipeline.run = waits_for(shader);
+    replay.run = waits_for(pipeline);
+    EXPECT(Order({{'a', &a}, {'s', &shader}, {'p', &pipeline}, {'r', &replay}, {'q', &asks}}, [&](Scheduler &scheduler) {
+             scheduler.submit_bulk(&replay);
+             scheduler.submit_bulk(&pipeline, true);
+             scheduler.submit_bulk(&asks);
+             asks.run = [&, inner = asks.run](Work *self) {
+               scheduler.promote(&pipeline);
+               return inner(self);
+             };
+             scheduler.submit_bulk(&a);
+             scheduler.submit_bulk(&shader);
+           }) == "qspra");
+  }
+}
+
+// replayed pipelines share shaders with the drawn ones, and draws ask for the replayed: everything ends, once
+static void
+BulkBesideDraws() {
+  constexpr unsigned kPipelines = 2000;
+  std::vector<Work> shaders(kPipelines / 2), pipelines(kPipelines), replays(kPipelines);
+  Scheduler scheduler;
+  for (auto &shader : shaders)
+    shader.run = [](Work *self) { return self; };
+  for (unsigned i = 0; i < kPipelines; i++) {
+    pipelines[i].run = [shader = &shaders[i / 2]](Work *self) { return shader->done ? self : shader; };
+    replays[i].run = [&, i, made = false](Work *self) mutable {
+      if (std::exchange(made, true))
+        return self;
+      if (i % 2)
+        scheduler.submit_bulk(&shaders[i / 2], true);
+      scheduler.submit_bulk(&pipelines[i], true);
+      return &pipelines[i];
+    };
+    scheduler.submit_bulk(&replays[i]);
+  }
+  std::thread draws([&] {
+    for (unsigned i = 0; i < kPipelines * 4; i++)
+      scheduler.promote(&pipelines[i * 7 % kPipelines]);
+  });
+  for (auto &replay : replays)
+    EXPECT(Soon([&] { return replay.done.load(); }));
+  draws.join();
+  for (auto &shader : shaders)
+    EXPECT(shader.done && shader.runs == 1);
+}
+
 int
 main() {
   LeavesOneCore();
   Dependencies();
+  Bulk();
+  BulkBesideDraws();
   Shutdown();
   // one that never had a task
   for (int i = 0; i < 20; i++)

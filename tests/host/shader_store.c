@@ -6,6 +6,9 @@
 // of a store from before versions had their own, and keeps newer versions' and everything else. the pipeline archive's
 // files (d3d12_device.cpp, WMTRemoveOtherVersions) go the same way: those of older converter versions, and those named
 // before versions, go, and this version's, newer versions', another Metal version's and the store's stay.
+// stores of the same converter version and another hash (ShaderCacheVersion) go too, once no process has them open.
+// a flush returns once everything queued is stored, and reports a write that failed since the last one.
+// the recipes' database (mullion_recipes.h, whose own test needs no Mac) gives back what was merged into it.
 // a write lets SQLite borrow its key and value only until it ends, stored or failed.
 // Metal's own cache is another: it goes to the folder asked for (WMTSetMetalShaderCachePath) unless Metal has chosen
 // one, which the call then reports and leaves alone.
@@ -25,6 +28,11 @@ int _CacheReader_alloc_init(void *obj);
 int _CacheReader_get(void *obj);
 int _CacheWriter_alloc_init(void *obj);
 int _CacheWriter_set(void *obj);
+int _WMTStoreFlush(void *obj);
+int _RecipeJournal_alloc_init(void *obj);
+int _RecipeJournal_merge(void *obj);
+int _RecipeJournal_load(void *obj);
+int _WMTGetCachePath(void *obj);
 int _WMTRemoveOtherVersions(void *obj);
 int _WMTSetMetalShaderCachePath(void *obj);
 extern char **environ;
@@ -181,6 +189,84 @@ is_stored(uint64_t key) {
   return value != NULL;
 }
 
+static bool
+flushed(obj_handle_t store) {
+  struct unixcall_store_flush params = {store, false};
+  _WMTStoreFlush(&params);
+  return params.ret_success;
+}
+
+static void
+expect(bool right, const char *what) {
+  if (!right) {
+    printf("wrong: %s\n", what);
+    wrong++;
+  }
+}
+
+// opens the store at converter version 7 beside those of other hashes and versions
+static void
+prune_hashes(NSString *folder) {
+  NSFileManager *files = [NSFileManager defaultManager];
+  uint64_t seven = (uint64_t)7 << 48;
+  NSString *(^file)(uint64_t) = ^(uint64_t version) {
+    return [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"shaders_hash.v%llu.db", version]];
+  };
+  sqlite3 *stores[4];
+  uint64_t versions[4] = {seven | 9, seven | 3, ((uint64_t)8 << 48) | 1, ((uint64_t)6 << 48) | 1};
+  for (int i = 0; i < 4; i++) {
+    sqlite3_open(file(versions[i]).fileSystemRepresentation, &stores[i]);
+    sqlite3_exec(stores[i], "PRAGMA journal_mode=WAL; CREATE TABLE cache(key BLOB);", NULL, NULL, NULL);
+    // the second stays open, as another process would have it
+    if (i != 1)
+      sqlite3_close(stores[i]);
+  }
+  NSString *path = [folder stringByAppendingPathComponent:@"shaders_hash.db"];
+  struct unixcall_cache_alloc_init params = {{(void *)path.UTF8String}, seven | 5, 0};
+  _CacheWriter_alloc_init(&params);
+  expect(params.ret_cache && flushed(params.ret_cache), "the store of another hash did not open");
+  expect(![files fileExistsAtPath:file(versions[0])], "another hash's store that no process has open was kept");
+  expect([files fileExistsAtPath:file(versions[1])], "another hash's store was removed under a process that has it open");
+  expect([files fileExistsAtPath:file(versions[2])], "a newer converter's store was removed");
+  expect(![files fileExistsAtPath:file(versions[3])], "an older converter's store was kept");
+  expect([files fileExistsAtPath:file(seven | 5)], "the opened store is not a file of its own");
+  expect(sqlite3_exec(stores[1], "INSERT INTO cache VALUES('x');", NULL, NULL, NULL) == SQLITE_OK,
+         "the store another process has open can't be written any more");
+  sqlite3_close(stores[1]);
+
+  char buffer[1024];
+  struct unixcall_get_cache_path name = {{(void *)path.UTF8String}, seven | 5, {buffer}, sizeof(buffer), 0};
+  _WMTGetCachePath(&name);
+  expect(name.ret_length == strlen(buffer) && !strcmp(buffer, file(seven | 5).UTF8String), "the store's path is another");
+  name.size = name.ret_length;
+  _WMTGetCachePath(&name);
+  expect(!name.ret_length, "a path was given to a buffer it doesn't fit");
+}
+
+static void
+keep_recipes(NSString *folder) {
+  NSString *path = [folder stringByAppendingPathComponent:@"recipes_test.db"];
+  struct unixcall_cache_alloc_init params = {{(void *)path.UTF8String}, 0, 0};
+  _RecipeJournal_alloc_init(&params);
+  // a shader's row (struct recipe_row) of 4 bytes, then one cut short
+  uint8_t row[44] = {0, 0, 0, 0, 4, 0, 0, 0, 1};
+  struct unixcall_recipejournal_merge merge = {params.ret_cache, {row}, sizeof(row)};
+  _RecipeJournal_merge(&merge);
+  memset(row + 8, 0xff, 4);
+  expect(params.ret_cache && flushed(params.ret_cache), "a recipe was not stored");
+  merge.length = 43;
+  _RecipeJournal_merge(&merge);
+  expect(!flushed(params.ret_cache) && flushed(params.ret_cache), "a recipe cut short was not reported once");
+  struct unixcall_generic_obj_obj_ret load = {params.ret_cache, 0};
+  _RecipeJournal_load(&load);
+  const void *bytes = NULL;
+  size_t size = 0;
+  if (load.ret)
+    dispatch_data_create_map((dispatch_data_t)load.ret, &bytes, &size);
+  // the batch was copied when it was merged
+  expect(size == sizeof(row) && ((const uint8_t *)bytes)[8] == 1, "the recipes are not those merged");
+}
+
 static void *
 storing_thread(void *thread) {
   uint64_t base = (uint64_t)thread << 32;
@@ -293,6 +379,10 @@ main(int argc, char **argv) {
       wrong++;
     }
   }
+  // the last write that failed is reported once, and what a flush returned after is stored
+  expect(!flushed(writer) && flushed(writer), "a write that failed was not reported by one flush");
+  store(9020, 1);
+  expect(flushed(writer) && holds(9020, 1), "an entry was not stored after a flush");
   for (uintptr_t t = 0; t < kThreads; t++)
     pthread_create(&threads[t], NULL, looking_thread, (void *)(t + 1));
   for (int t = 0; t < kThreads; t++)
@@ -356,6 +446,8 @@ main(int argc, char **argv) {
       printf("wrong: %s was %s\n", name.UTF8String, [stale containsObject:name] ? "kept" : "removed");
       wrong++;
     }
+  prune_hashes(folder);
+  keep_recipes(folder);
   // Metal's folder, asked for before and after Metal has one: what an ended process left goes from the first only
   NSString *taken = [folder stringByAppendingPathComponent:@"taken"];
   NSString *late = [folder stringByAppendingPathComponent:@"late"];

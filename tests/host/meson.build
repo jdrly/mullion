@@ -45,6 +45,11 @@ test('host_buffer_pool', executable('host_buffer_pool',
      cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers'],
      dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# the database of D3D11 pipeline recipes (unix/mullion_recipes.h)
+test('host_recipe_store', executable('host_recipe_store', 'recipe_store.c', link_args : ['-lsqlite3'], native : true),
+     suite : 'host')
+test('host_sha256', executable('host_sha256', 'sha256.cpp', override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host')
 # a released texture serves the next of its description without leaving the set (D3D11TexturePool), with the bridge faked
 test('host_texture_pool', executable('host_texture_pool',
      ['texture_pool.cpp', '../../src/mullion/mullion_allocation.cpp', '../../src/mullion/mullion_residency.cpp'],
@@ -57,6 +62,7 @@ test('host_texture_pool', executable('host_texture_pool',
 # parts of Direct3D 11's sources, which only a Windows compiler takes whole
 d3d11_parts = custom_target(input : ['d3d11_parts.py', '../../src/d3d11/d3d11_context_impl.cpp',
                                      '../../src/d3d11/d3d11_pipeline.cpp', '../../src/d3d11/d3d11_shader.cpp',
+                                     '../../src/d3d11/d3d11_state_object.cpp',
                                      '../../src/d3d11/d3d11_texture_device.cpp'],
                             output : 'd3d11_parts.hpp',
                             command : [find_program('python3', native : true), '-I', '@INPUT0@',
@@ -75,6 +81,18 @@ test('host_texture_snapshots', executable('host_texture_snapshots',
 test('host_compute_pipeline', executable('host_compute_pipeline', ['compute_pipeline.cpp', d3d11_parts],
      include_directories : [mullion_native_include_path, include_directories('../../src/winemetal', '../../src/util')],
      cpp_args : ['-Wno-missing-field-initializers'],
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# a D3D11 pipeline's recipe gives the pipeline again, in another process and build (d3d11_pipeline_replay.hpp), with the
+# device faked and the bridge's store the real one
+test('host_pipeline_replay', executable('host_pipeline_replay',
+     ['pipeline_replay.cpp', d3d11_parts, '../../src/util/util_sha256.cpp', '../../src/util/sha1/sha1.c',
+      '../../src/util/sha1/sha1_util.cpp'],
+     include_directories : [mullion_include_path, mullion_native_include_path,
+                            include_directories('../../src/d3d11', '../../src/mullion', '../../src/winemetal',
+                                                '../../src/util', '../../src/airconv', '../../src/dxgi', '../../libs')],
+     # log.hpp's, which only a Windows compiler knows
+     cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers'],
+     link_args : ['-lsqlite3'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # a texture's first contents reach Metal also where an upload runs out of room (mullion_resource_initializer.hpp), with
 # the bridge faked as far as these call it: what else the sources need goes with their unused functions

@@ -4,6 +4,7 @@
 #include "util_win32_compat.h"
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <queue>
 #include <unordered_map>
 #include <vector>
@@ -21,17 +22,38 @@ template <typename Task> class task_scheduler {
 public:
   void submit(Task task);
 
+  // for work nothing waits for: a worker takes it when it finds no other. `begun` is for what a bulk task submits for
+  // itself, which goes before the bulk tasks not started yet, so that few are under way at once
+  void submit_bulk(Task task, bool begun = false);
+
+  // something waits for the task now: it, or the task it waits for, leaves the bulk lane if it is there
+  void promote(Task task);
+
   task_scheduler();
   ~task_scheduler();
 
 private:
   void worker_func();
+  bool take_bulk(Task &task);
+  void promote_locked(Task task);
 
   mullion::mutex worker_mutex_;
   mullion::condition_variable worker_cond_;
   std::queue<Task> task_queue_;
   std::queue<Task> task_continuation_queue_;
 
+  // the bulk lane's tasks until they are done or promoted, under worker_mutex_. a queue entry counts only while its
+  // task is `queued` here: a promoted one stays behind in the queue
+  struct bulk_state {
+    bool queued = true;
+    bool waits = false;
+    Task waits_for{};
+  };
+  std::unordered_map<Task, bulk_state> bulk_;
+  std::deque<Task> bulk_queue_;
+  std::atomic<size_t> bulk_count_ = 0; // bulk_'s size, for promote to read without the lock
+
+  // taken before worker_mutex_ where both are held
   mullion::mutex deps_mutex_;
   std::unordered_multimap<Task, Task> task_continuation_;
 
@@ -79,9 +101,9 @@ task_scheduler<Task>::worker_func() {
     {
       std::unique_lock<mullion::mutex> lock(worker_mutex_);
 
-      if (task_queue_.empty() && task_continuation_queue_.empty()) {
+      if (task_queue_.empty() && task_continuation_queue_.empty() && bulk_queue_.empty()) {
         worker_cond_.wait(lock, [this]() {
-          return task_queue_.size() || task_continuation_queue_.size() || destroyed.load();
+          return task_queue_.size() || task_continuation_queue_.size() || bulk_queue_.size() || destroyed.load();
         });
       }
 
@@ -91,8 +113,8 @@ task_scheduler<Task>::worker_func() {
       } else if (!task_queue_.empty()) {
         task = task_queue_.front();
         task_queue_.pop();
-      } else {
-        break;
+      } else if (!take_bulk(task)) {
+        continue;
       }
     }
     while (true) {
@@ -110,8 +132,15 @@ task_scheduler<Task>::worker_func() {
         {
           std::unique_lock<mullion::mutex> lock(worker_mutex_);
           for (auto &task : continuation_buffer) {
-            task_continuation_queue_.push(task);
+            if (auto bulk = bulk_.find(task); bulk != bulk_.end()) {
+              bulk->second = {};
+              bulk_queue_.push_front(task);
+            } else {
+              task_continuation_queue_.push(task);
+            }
           }
+          bulk_.erase(task);
+          bulk_count_.store(bulk_.size());
         }
         worker_cond_.notify_all();
         continuation_buffer.clear();
@@ -122,6 +151,11 @@ task_scheduler<Task>::worker_func() {
           continue;
         }
         task_continuation_.insert({continuation, task});
+        std::lock_guard<mullion::mutex> worker_lock(worker_mutex_);
+        if (auto bulk = bulk_.find(task); bulk != bulk_.end())
+          bulk->second = {.queued = false, .waits = true, .waits_for = continuation};
+        else
+          promote_locked(continuation);
       }
       break;
     }
@@ -134,6 +168,60 @@ task_scheduler<Task>::submit(Task task) {
   std::unique_lock<mullion::mutex> lock(worker_mutex_);
   task_queue_.push(task);
   worker_cond_.notify_one();
+}
+
+template <typename Task>
+void
+task_scheduler<Task>::submit_bulk(Task task, bool begun) {
+  std::unique_lock<mullion::mutex> lock(worker_mutex_);
+  bulk_[task] = {};
+  bulk_count_.store(bulk_.size());
+  if (begun)
+    bulk_queue_.push_front(task);
+  else
+    bulk_queue_.push_back(task);
+  worker_cond_.notify_one();
+}
+
+template <typename Task>
+bool
+task_scheduler<Task>::take_bulk(Task &task) {
+  while (!bulk_queue_.empty()) {
+    task = bulk_queue_.front();
+    bulk_queue_.pop_front();
+    if (auto bulk = bulk_.find(task); bulk != bulk_.end() && bulk->second.queued) {
+      bulk->second.queued = false;
+      return true;
+    }
+  }
+  return false;
+}
+
+template <typename Task>
+void
+task_scheduler<Task>::promote(Task task) {
+  if (!bulk_count_.load())
+    return;
+  std::unique_lock<mullion::mutex> lock(worker_mutex_);
+  promote_locked(task);
+}
+
+template <typename Task>
+void
+task_scheduler<Task>::promote_locked(Task task) {
+  for (auto bulk = bulk_.find(task); bulk != bulk_.end(); bulk = bulk_.find(task)) {
+    auto state = bulk->second;
+    bulk_.erase(bulk);
+    bulk_count_.store(bulk_.size());
+    if (state.queued) {
+      task_queue_.push(task);
+      worker_cond_.notify_one();
+    }
+    // one that is running goes on, and what it then waits for is promoted by its worker
+    if (!state.waits)
+      return;
+    task = state.waits_for;
+  }
 }
 
 }; // namespace mullion

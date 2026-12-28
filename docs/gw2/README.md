@@ -19,6 +19,8 @@ My decisions are in [`adr/`](adr/README.md).
 - A Direct3D 11 device keeps its memory resident in one `MTLResidencySet`, below.
 - A Direct3D 11 render pass attaches only the depth and stencil planes its draws use, below.
 - A Direct3D 11 pixel shader leaves out the LOD bias emulation its bound samplers don't need, below.
+- Direct3D 11 records what the pipelines a game draws with are made of, and a helper process can build them again before
+  the game starts, below.
 - `d3d11.metalSpatialUpscale` upscales the game's 3D scene and leaves its UI alone, below. Upstream's upscales the
   whole frame.
 - A frame cap (`d3d11.preferredMaxFrameRate`) of 60 or more never gives less than 60 fps on a screen that can show 60.
@@ -254,13 +256,35 @@ The driver logs one line when it opens the cache, at the log level `info`:
 
 What it doesn't do:
 
-- **It doesn't always delete the old file.** The bridge removes the stores of lower versions, and the 48 bits are in
-  no order. A store of a lower `AIRCONV_VERSION`, or of upstream's naming, always goes. Of two stores with the same
-  `AIRCONV_VERSION`, the one with the higher hash stays until `AIRCONV_VERSION` rises, unread. `swtor-on-mac`
-  removes every other store, with a bridge call this branch doesn't have.
+- **It doesn't always delete the old file.** A store of a lower `AIRCONV_VERSION`, or of upstream's naming, goes when
+  the driver opens its own. One with the same `AIRCONV_VERSION` and another hash goes too, unless a process still has it
+  open. One of a higher `AIRCONV_VERSION` stays, because a newer driver may share the folder.
 - **It knows the macOS version, not its build.** Two betas of one version share a cache. `swtor-on-mac` reads the
   build, also with a bridge call of its own.
 - **Direct3D 12's pipeline archives are still named by `AIRCONV_VERSION`.** My build has no Direct3D 12.
+
+## Pipeline recipes
+
+At a pipeline's first draw in a session, Direct3D 11 writes its recipe to `recipes_d3d11.db`, beside the shader cache
+and off the drawing threads. A recipe has the shaders' digests, stages and lengths, the input layout, the blend state, the
+targets' formats, the raster and sample state, and what decides the pixel shader's sampler emulations. It has no
+shader bytecode and no names. It belongs to no converter or macOS version, so it outlives both: the build that replays
+it works out the pipeline's variants anew. Only ordinary graphics pipelines and compute pipelines have one. Those with a
+geometry, hull or domain shader or stream output are only counted.
+
+A helper process replays them through `IMullionPrewarm` (`src/d3d11/d3d11_prewarm.hpp`), which
+`ID3D11Device::QueryInterface` gives:
+
+1. `GetCacheInfo` names the folders and versions. What the helper builds helps the game only if both have the same Metal
+   folder.
+2. `LoadSeed` adds a `MULLD11S` seed (`src/d3d11/d3d11_pipeline_replay.hpp`), if there is one. It stays in memory, and a
+   recipe of it is stored only once the game draws with it.
+3. `ProvideShader` takes the bytecode. Only a shader that a recipe names, by SHA-1, SHA-256 and length, is kept.
+4. `EnqueueReplay` queues every recipe whose shaders are there, through the same code a draw uses. The workers take
+   them when nothing else is queued, and a draw that needs one of them moves it ahead.
+5. `PollProgress`, `Cancel` and `Flush` say how far it is, stop it, and wait until what was converted is stored.
+
+A recipe that doesn't say what a shader needs of a sampler is skipped, never guessed.
 
 ## Building it yourself
 

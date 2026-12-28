@@ -95,10 +95,20 @@ public:
   bool isArchived(const Sha1Digest &pipeline);
   void setArchived(const Sha1Digest &pipeline);
 
+  // the store's name as the bridge takes it with ShaderCacheVersion, empty without a store
+  const std::string &
+  path() const {
+    return path_;
+  }
+
+  // waits until everything written so far is stored. false when a write since the last flush failed
+  bool flush();
+
   ShaderCache(WMTMetalVersion metal_version);
   ShaderCache(const ShaderCache &copy) = delete;
 
 private:
+  std::string path_;
   // those read or stored in this process
   std::shared_mutex reflections_mutex_;
   std::unordered_map<Sha1Digest, ShaderReflection> reflections_;

@@ -70,7 +70,7 @@ template <> struct task_trait<ThreadpoolWork *> {
   void set_done(ThreadpoolWork *task) { task->SetIsDone(true); }
 };
 
-class PipelineCache : public MTLD3D11PipelineCacheBase {
+class PipelineCache final : public MTLD3D11PipelineCacheBase, replay::PipelineReplay::Builder {
 
   class CachedSM50Shader final : public Shader {
     PipelineCache *cache;
@@ -79,7 +79,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     sm50_shader_t shader = nullptr;
     std::string bytecode_;
     mullion::mutex shader_mutex;
-    Sha1Digest sha1_;
+    const ShaderIdentity identity_;
     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
     // a pipeline asks for variants where it is made, and again where it is built
     mullion::mutex variants_mutex;
@@ -87,8 +87,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   public:
     // `shader_transferred`: its state, or null with the `bytecode` it is made of when first needed
     CachedSM50Shader(PipelineCache *cache, sm50_shader_t shader_transferred, std::string_view bytecode,
-                     const Sha1Digest &hash, ShaderReflection &&info)
-        : Shader(std::move(info)), cache(cache), shader(shader_transferred), bytecode_(bytecode), sha1_(hash) {}
+                     const ShaderIdentity &identity, ShaderReflection &&info)
+        : Shader(std::move(info)), cache(cache), shader(shader_transferred), bytecode_(bytecode),
+          identity_(identity) {}
 
     ~CachedSM50Shader() {
       if (shader) {
@@ -106,7 +107,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
         sm50_error_t err = nullptr;
         MTL_SHADER_REFLECTION reflection;
         if (SM50Initialize(bytecode_.data(), bytecode_.size(), &shader, &reflection, &err)) {
-          ERR("Failed to initialize shader ", sha1_.string(), ": ", SM50GetErrorMessageString(err));
+          ERR("Failed to initialize shader ", sha1().string(), ": ", SM50GetErrorMessageString(err));
           SM50FreeError(err);
           shader = nullptr;
         }
@@ -123,11 +124,11 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
               return CreateVariantShader(cache->device, this, var);
             },
             variant);
-        cache->scheduler_.submit(c.first->second.get());
+        cache->Submit(c.first->second.get());
       }
       return c.first->second.get();
     }
-    virtual const Sha1Digest &sha1() { return sha1_; };
+    virtual const ShaderIdentity &identity() { return identity_; };
 
 #ifdef MULLION_DEBUG
     void *bytecode;
@@ -135,13 +136,13 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
     virtual void dump() {
       std::fstream dump_out;
-      dump_out.open("shader_dump_" + sha1_.string() + ".cso",
+      dump_out.open("shader_dump_" + sha1().string() + ".cso",
                     std::ios::out | std::ios::binary);
       if (dump_out) {
         dump_out.write((char *)bytecode, bytecode_length);
       }
       dump_out.close();
-      WARN("shader dumped to ./shader_dump_" + sha1_.string() + ".cso");
+      WARN("shader dumped to ./shader_dump_" + sha1().string() + ".cso");
     }
 #else
     virtual void dump() {}
@@ -150,13 +151,13 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     virtual WMT::Reference<WMT::DispatchData> find_cached_variant(Sha1Digest &variant_digest) final {
       auto reader = cache->scache_.getReader();
       if (reader)
-        return reader.get(std::make_pair(sha1_, variant_digest));
+        return reader.get(std::make_pair(sha1(), variant_digest));
       return {};
     };
     virtual void update_cached_variant(Sha1Digest &variant_digest, WMT::DispatchData data) final {
       auto writer = cache->scache_.getWriter();
       if (writer)
-        writer.set(std::make_pair(sha1_, variant_digest), data);
+        writer.set(std::make_pair(sha1(), variant_digest), data);
     }
   };
 
@@ -218,18 +219,34 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
   mullion::mutex mutex_cs_;
 
+  replay::PipelineReplay replay_{*this};
+
+  // its workers run the tasks of everything above, so they end first
   task_scheduler<ThreadpoolWork *> scheduler_;
 
-  CachedSM50Shader *CreateShader(const void *pBytecode,
-                                 uint32_t BytecodeLength) {
+  // this worker makes a recipe's pipeline, for which no draw waits
+  static inline thread_local bool replaying_ = false;
+
+  void
+  Submit(ThreadpoolWork *work) {
+    if (replaying_)
+      scheduler_.submit_bulk(work, true);
+    else
+      scheduler_.submit(work);
+  }
+
+  CachedSM50Shader *
+  FindShader(const Sha1Digest &sha1) {
+    std::shared_lock<std::shared_mutex> lock(mutex_shares);
+    auto result = shaders_.find(sha1);
+    return result != shaders_.end() ? result->second.get() : nullptr;
+  }
+
+  CachedSM50Shader *
+  CreateShader(const void *pBytecode, uint32_t BytecodeLength, microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE stage) {
     auto sha1 = Sha1HashState::compute(pBytecode, BytecodeLength);
-    {
-      std::shared_lock<std::shared_mutex> lock(mutex_shares);
-      auto result = shaders_.find(sha1);
-      if (result != shaders_.end()) {
-        return shaders_.at(sha1).get();
-      }
-    }
+    if (auto shader = FindShader(sha1))
+      return shader;
     // the reflection of a shader seen in an earlier process leaves its bytecode unparsed, until a variant of it has to
     // be converted
     ShaderReflection info;
@@ -246,8 +263,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       scache_.setReflection(sha1, info);
     }
     auto shader = std::make_unique<CachedSM50Shader>(
-        this, sm50, sm50 ? std::string_view() : std::string_view((const char *)pBytecode, BytecodeLength), sha1,
-        std::move(info)
+        this, sm50, sm50 ? std::string_view() : std::string_view((const char *)pBytecode, BytecodeLength),
+        ShaderIdentity{uint32_t(stage), BytecodeLength, sha1, Sha256(pBytecode, BytecodeLength)}, std::move(info)
     );
     {
       std::unique_lock<std::shared_mutex> lock(mutex_shares);
@@ -303,7 +320,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                                   ID3D11VertexShader **ppShader) override {
     if (Stage(pBytecode, BytecodeLength) != microsoft::D3D10_SB_VERTEX_SHADER)
       return E_INVALIDARG;
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
+    auto managed_shader = CreateShader(pBytecode, BytecodeLength, microsoft::D3D10_SB_VERTEX_SHADER);
     if (!managed_shader) {
       return E_INVALIDARG;
     }
@@ -318,7 +335,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                                  ID3D11PixelShader **ppShader) override {
     if (Stage(pBytecode, BytecodeLength) != microsoft::D3D10_SB_PIXEL_SHADER)
       return E_INVALIDARG;
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
+    auto managed_shader = CreateShader(pBytecode, BytecodeLength, microsoft::D3D10_SB_PIXEL_SHADER);
     // SV_InnerCoverage needs conservative rasterization tier 3, which D3D11 here does not report
     // (ConservativeRasterizationTier): a shader the device cannot run is refused
     if (!managed_shader || managed_shader->reflection().PixelShader.InnerCoverage) {
@@ -334,7 +351,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                                 ID3D11HullShader **ppShader) override {
     if (Stage(pBytecode, BytecodeLength) != microsoft::D3D11_SB_HULL_SHADER)
       return E_INVALIDARG;
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
+    auto managed_shader = CreateShader(pBytecode, BytecodeLength, microsoft::D3D11_SB_HULL_SHADER);
     if (!managed_shader) {
       return E_INVALIDARG;
     }
@@ -349,7 +366,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                                   ID3D11DomainShader **ppShader) override {
     if (Stage(pBytecode, BytecodeLength) != microsoft::D3D11_SB_DOMAIN_SHADER)
       return E_INVALIDARG;
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
+    auto managed_shader = CreateShader(pBytecode, BytecodeLength, microsoft::D3D11_SB_DOMAIN_SHADER);
     if (!managed_shader) {
       return E_INVALIDARG;
     }
@@ -365,7 +382,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                                     ID3D11GeometryShader **ppShader) override {
     if (Stage(pBytecode, BytecodeLength) != microsoft::D3D10_SB_GEOMETRY_SHADER)
       return E_INVALIDARG;
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
+    auto managed_shader = CreateShader(pBytecode, BytecodeLength, microsoft::D3D10_SB_GEOMETRY_SHADER);
     if (!managed_shader) {
       return E_INVALIDARG;
     }
@@ -381,7 +398,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                                    ID3D11ComputeShader **ppShader) override {
     if (Stage(pBytecode, BytecodeLength) != microsoft::D3D11_SB_COMPUTE_SHADER)
       return E_INVALIDARG;
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
+    auto managed_shader = CreateShader(pBytecode, BytecodeLength, microsoft::D3D11_SB_COMPUTE_SHADER);
     if (!managed_shader) {
       return E_INVALIDARG;
     }
@@ -413,17 +430,23 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (!ppInputLayout)
       return S_FALSE;
     buffer.resize(num_metal_ia_elements);
-    auto it = input_layouts.find(buffer);
+    *ppInputLayout = ref(new MTLD3D11InputLayout(device, GetInputLayout(std::move(buffer))));
+    return hr;
+  }
+
+  // under mutex_ia_
+  ManagedInputLayout
+  GetInputLayout(MTL_INPUT_LAYOUT_DESC &&elements) {
+    auto it = input_layouts.find(elements);
     if (it == input_layouts.end()) {
       uint32_t input_slot_mask = 0;
-      for (auto &element : buffer) {
+      for (auto &element : elements) {
         input_slot_mask |= (1 << element.Slot);
       }
-      auto layout = std::make_unique<CachedInputLayout>(std::vector(buffer), input_slot_mask);
-      it = input_layouts.emplace(std::move(buffer), std::move(layout)).first;
+      auto layout = std::make_unique<CachedInputLayout>(std::vector(elements), input_slot_mask);
+      it = input_layouts.emplace(std::move(elements), std::move(layout)).first;
     }
-    *ppInputLayout = ref(new MTLD3D11InputLayout(device, it->second.get()));
-    return hr;
+    return it->second.get();
   }
 
   HRESULT
@@ -438,7 +461,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     auto stage = Stage(pShaderBytecode, BytecodeLength);
     if (!stage || device->GetFeatureLevel() < D3D_FEATURE_LEVEL_10_0)
       return E_INVALIDARG;
-    if (*stage == D3D10_SB_GEOMETRY_SHADER && !(desc.GeometryShader = CreateShader(pShaderBytecode, BytecodeLength)))
+    if (*stage == D3D10_SB_GEOMETRY_SHADER &&
+        !(desc.GeometryShader = CreateShader(pShaderBytecode, BytecodeLength, *stage)))
       return E_INVALIDARG;
     if (HRESULT hr = ExtractStreamOutputElements(
             pShaderBytecode, std::span(pEntries, NumEntries), std::span(pStrides, NumStrides), desc.Elements
@@ -474,7 +498,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       it->second = make();
       if constexpr (requires { it->second->description; })
         it->second->description = &it->first;
-      scheduler_.submit(it->second.get());
+      Submit(it->second.get());
+    } else if (!replaying_) {
+      // a recipe may have queued it behind other work
+      scheduler_.promote(it->second.get());
     }
     return it->second.get();
   }
@@ -502,12 +529,91 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                             [&] { return CreateComputePipeline(device, pDesc->ComputeShader); });
   }
 
+  replay::PipelineReplay &Replay() override { return replay_; }
+  ShaderCache &GetShaderCache() override { return scache_; }
+
+  bool
+  HasShader(const ShaderIdentity &identity) override {
+    auto shader = FindShader(identity.sha1);
+    // as AddPixelShader, which refuses a shader with SV_InnerCoverage
+    return shader && shader->identity() == identity && !shader->reflection().PixelShader.InnerCoverage;
+  }
+
+  bool
+  AddShader(const void *bytecode, const ShaderIdentity &identity) override {
+    auto stage = Stage(bytecode, identity.byte_length);
+    if (!stage || uint32_t(*stage) != identity.stage)
+      return false;
+    return CreateShader(bytecode, identity.byte_length, *stage) && HasShader(identity);
+  }
+
+  bool
+  DescribeRecipe(const replay::Recipe &recipe, MTL_GRAPHICS_PIPELINE_DESC &desc) override {
+    auto supports = [&](uint32_t format, FormatCapability capability) {
+      return !format || any_bit_set(device->GetMTLPixelFormatCapability(WMTPixelFormat(format)) & capability);
+    };
+    for (auto format : recipe.color_formats)
+      if (!supports(format, FormatCapability::Color))
+        return false;
+    if (!supports(recipe.depth_format, FormatCapability::DepthStencil) ||
+        !supports(recipe.stencil_format, FormatCapability::DepthStencil) ||
+        !device->GetMTLDevice().supportsTextureSampleCount(recipe.sample_count))
+      return false;
+    ManagedInputLayout layout = nullptr;
+    if (recipe.layout) {
+      std::lock_guard<mullion::mutex> lock(mutex_ia_);
+      layout = GetInputLayout(MTL_INPUT_LAYOUT_DESC(recipe.layout->second));
+    }
+    // blend_states keeps it
+    Com<IMTLD3D11BlendState> blend;
+    if (FAILED(blend_states.CreateStateObject(&recipe.blend, &blend)))
+      return false;
+    return replay::Describe(recipe, FindShader(recipe.shader.sha1),
+                            recipe.pixel ? FindShader(recipe.pixel->sha1) : nullptr, layout, blend.ptr(), desc);
+  }
+
+  ThreadpoolWork *
+  BuildGraphics(MTL_GRAPHICS_PIPELINE_DESC &desc) override {
+    MTLCompiledGraphicsPipeline *pipeline;
+    replaying_ = true;
+    GetGraphicsPipeline(&desc, &pipeline);
+    replaying_ = false;
+    return pipeline;
+  }
+
+  ThreadpoolWork *
+  BuildCompute(const ShaderIdentity &shader) override {
+    MTLCompiledComputePipeline *pipeline;
+    MTL_COMPUTE_PIPELINE_DESC desc{FindShader(shader.sha1)};
+    replaying_ = true;
+    GetComputePipeline(&desc, &pipeline);
+    replaying_ = false;
+    return pipeline;
+  }
+
+  bool
+  Succeeded(ThreadpoolWork *pipeline, bool compute) override {
+    if (compute) {
+      MTL_COMPILED_COMPUTE_PIPELINE built{};
+      static_cast<MTLCompiledComputePipeline *>(pipeline)->GetPipeline(&built);
+      return bool(built.PipelineState);
+    }
+    MTL_COMPILED_GRAPHICS_PIPELINE built{};
+    static_cast<MTLCompiledGraphicsPipeline *>(pipeline)->GetPipeline(&built);
+    return bool(built.PipelineState);
+  }
+
+  void SubmitReplay(ThreadpoolWork *work) override { scheduler_.submit_bulk(work); }
+
 public:
   PipelineCache(MTLD3D11Device *pDevice) :
       scache_(ShaderCache::getInstance(pDevice->GetMullionDevice().metalVersion())),
       device(pDevice),
       blend_states(pDevice),
-      so_layouts(pDevice) {};
+      so_layouts(pDevice) {
+    // opened here, not at the first draw
+    replay::RecipeStore::getInstance();
+  };
 };
 
 std::unique_ptr<MTLD3D11PipelineCacheBase>

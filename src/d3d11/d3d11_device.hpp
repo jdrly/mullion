@@ -38,6 +38,9 @@ class MTLCompiledGraphicsPipeline;
 class MTLCompiledComputePipeline;
 class MTLCompiledGeometryPipeline;
 class MTLCompiledTessellationMeshPipeline;
+namespace replay {
+struct SamplerFacts;
+}
 
 class MTLD3D11Device : public ID3D11Device5 {
 public:
@@ -59,6 +62,10 @@ public:
   virtual HRESULT CreateTessellationMeshPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
                                              MTLCompiledTessellationMeshPipeline *
                                                  *ppPipeline) = 0;
+
+  // stores the recipe of a pipeline that is drawn with, or counts one that has none (d3d11_pipeline_replay.hpp)
+  virtual void RecordRecipe(const MTL_GRAPHICS_PIPELINE_DESC &desc, const replay::SamplerFacts &samplers) = 0;
+  virtual void RecordRecipe(const MTL_COMPUTE_PIPELINE_DESC &desc) = 0;
 
   virtual bool IsTraced() = 0;
 

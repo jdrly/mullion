@@ -41,8 +41,8 @@ ShaderCacheVersion() {
     h.update(MULLION_CODEGEN_ID, sizeof(MULLION_CODEGEN_ID));
     h.update(macos);
     auto digest = h.final();
-    // the store removes the files of lower versions (cache.c), so a raised AIRCONV_VERSION has to sort above every
-    // hash of the one before it
+    // the store removes the files of lower versions and, once unused, of this one's other hashes (cache.c), so a raised
+    // AIRCONV_VERSION has to sort above every hash of the one before it, and stay the bits above 48
     uint64_t version = AIRCONV_VERSION;
     for (int i = 0; i < 6; i++)
       version = version << 8 | digest.data[i];
@@ -198,9 +198,14 @@ ShaderCache::ShaderCache(WMTMetalVersion metal_version) {
   auto path = ShaderCacheDirectory();
   if (path.empty())
     return;
-  path += str::format("shaders_", (unsigned int)metal_version, ".db");
-  scache_writer_ = WMT::CacheWriter::alloc_init(path.c_str(), ShaderCacheVersion());
-  scache_reader_ = WMT::CacheReader::alloc_init(path.c_str(), ShaderCacheVersion());
+  path_ = path + str::format("shaders_", (unsigned int)metal_version, ".db");
+  scache_writer_ = WMT::CacheWriter::alloc_init(path_.c_str(), ShaderCacheVersion());
+  scache_reader_ = WMT::CacheReader::alloc_init(path_.c_str(), ShaderCacheVersion());
+}
+
+bool
+ShaderCache::flush() {
+  return !scache_writer_ || scache_writer_.flush();
 }
 
 } // namespace mullion
