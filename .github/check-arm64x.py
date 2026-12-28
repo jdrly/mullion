@@ -2,7 +2,7 @@
 """Checks that each PE file is ARM64X: an ARM64 image whose load config carries CHPE (ARM64EC) metadata,
 so native arm64 programs and x86_64 programs (ARM64EC under an x86 emulator such as FEX) can both load it.
 
-  check-arm64x.py <dll>...
+  check-arm64x.py <file>...
 """
 import struct
 import sys

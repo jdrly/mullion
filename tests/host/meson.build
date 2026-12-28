@@ -94,6 +94,12 @@ test('host_pipeline_replay', executable('host_pipeline_replay',
      cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers'],
      link_args : ['-lsqlite3'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# mullion-prewarm.exe's command line, its input, its output and how it ends (tools/prewarm), with the device faked
+test('host_prewarm', executable('host_prewarm', 'prewarm.cpp',
+     include_directories : [mullion_native_include_path,
+                            include_directories('../../src/d3d11', '../../src/util', '../../tools/prewarm')],
+     cpp_args : ['-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # a texture's first contents reach Metal also where an upload runs out of room (mullion_resource_initializer.hpp), with
 # the bridge faked as far as these call it: what else the sources need goes with their unused functions
 test('host_resource_initializer', executable('host_resource_initializer',

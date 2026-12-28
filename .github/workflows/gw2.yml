@@ -316,7 +316,7 @@ jobs:
             # v<upstream's last tag>-<n>-g<hash>: gw2-builds is a lightweight tag, which it skips
             git -c diff.ignoreSubmodules=all describe --always --dirty
             echo "commit: $COMMIT"
-            python3 -I .github/gw2/switches.py . dist/*/*.dll dist/*/*.so
+            python3 -I .github/gw2/switches.py . dist/*/*.dll dist/*/*.exe dist/*/*.so
             echo "engine: Mach9 $MACH9_VERSION (wine-$MACH9_VERSION-macos-arm64-dev.tar.xz, sha256 $MACH9_SHA256), $wine"
             echo "AIRCONV_VERSION: $(sed -n 's/^#define AIRCONV_VERSION //p' src/airconv/airconv_public.h)"
             echo "MULLION_CODEGEN_ID: $codegen"
@@ -341,7 +341,7 @@ jobs:
           find dist -type f | sort
       - name: Check the build
         run: |
-          python3 -I .github/check-arm64x.py dist/aarch64-windows/*.dll
+          python3 -I .github/check-arm64x.py dist/aarch64-windows/*.dll dist/aarch64-windows/*.exe
           python3 -I .github/gw2/check-build.py dist "$(sed -n 's/^MULLION_CODEGEN_ID: //p' dist/VERSION)"
           codesign --verify --strict dist/aarch64-unix/winemetal.so
           # it has to find the engine's winemac.so and ntdll.so, not this runner's copies

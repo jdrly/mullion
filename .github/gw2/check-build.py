@@ -3,8 +3,8 @@
 line per check, "ok" or "FAIL", and exits 1 when one fails:
 
 - <dist> holds exactly the files the archive ships;
-- the aarch64-windows DLLs are ARM64 images (.github/check-arm64x.py checks their ARM64EC half), the i386-windows
-  ones i386, and each carries the marker Wine knows its builtin DLLs by;
+- the aarch64-windows DLLs and mullion-prewarm.exe are ARM64 images (.github/check-arm64x.py checks their ARM64EC
+  half), the i386-windows DLLs i386, and each carries the marker Wine knows its builtin files by;
 - winemetal.so is an arm64 Mach-O file for macOS 15.0 or older;
 - both d3d11.dll carry the codegen id of the tree that was built, and VERSION names it with the rest of its lines.
 
@@ -16,8 +16,10 @@ import sys
 
 DLLS = ('d3d10core.dll', 'd3d11.dll', 'dxgi.dll', 'winemetal.dll')
 MACHINES = {'aarch64-windows': 0xaa64, 'i386-windows': 0x14c}
+EXE = 'mullion-prewarm.exe'
+IMAGES = {'aarch64-windows': (*DLLS, EXE), 'i386-windows': DLLS}
 SO = 'aarch64-unix/winemetal.so'
-FILES = {'LICENSE', 'NOTICES', 'VERSION', SO} | {f'{tree}/{dll}' for tree in MACHINES for dll in DLLS}
+FILES = {'LICENSE', 'NOTICES', 'VERSION', SO} | {f'{tree}/{image}' for tree in IMAGES for image in IMAGES[tree]}
 VERSION_LINES = ('commit: ', 'switches: MULLION_', 'engine: Mach9 v', 'AIRCONV_VERSION: ')
 
 failed = 0
@@ -61,11 +63,11 @@ def main(dist, codegen):
             return f.read()
 
     for tree, want in MACHINES.items():
-        for dll in DLLS:
-            data = read(f'{tree}/{dll}')
+        for image in IMAGES[tree]:
+            data = read(f'{tree}/{image}')
             got = machine(data)
-            report(got == want, f'{tree}/{dll}: machine {got and hex(got)}, want {hex(want)}')
-            report(data[64:80] == b'Wine builtin DLL', f"{tree}/{dll}: Wine's builtin marker")
+            report(got == want, f'{tree}/{image}: machine {got and hex(got)}, want {hex(want)}')
+            report(data[64:80] == b'Wine builtin DLL', f"{tree}/{image}: Wine's builtin marker")
         report(codegen.encode() in read(f'{tree}/d3d11.dll'), f'{tree}/d3d11.dll: codegen id {codegen[:12]}')
     floor = macos_floor(read(SO))
     report(floor is not None and floor <= (15, 0), f'{SO}: arm64, macOS floor {floor}')
