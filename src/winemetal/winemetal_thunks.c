@@ -1508,6 +1508,55 @@ CacheWriter_set(
 }
 
 WINEMETAL_API bool
+WMTStoreFlush(obj_handle_t store) {
+  struct unixcall_store_flush params;
+  params.store = store;
+  params.ret_success = 0;
+  UNIX_CALL(WMTUnixStoreFlush, &params);
+  return params.ret_success;
+}
+
+WINEMETAL_API obj_handle_t
+RecipeJournal_alloc_init(const char *path) {
+  struct unixcall_cache_alloc_init params;
+  WMT_MEMPTR_SET(params.path, path);
+  params.version = 0;
+  params.ret_cache = 0;
+  UNIX_CALL(WMTUnixRecipeJournalNew, &params);
+  return params.ret_cache;
+}
+
+WINEMETAL_API void
+RecipeJournal_merge(obj_handle_t journal, const void *batch, uint64_t length) {
+  struct unixcall_recipejournal_merge params;
+  params.journal = journal;
+  WMT_MEMPTR_SET(params.batch, batch);
+  params.length = length;
+  UNIX_CALL(WMTUnixRecipeJournalMerge, &params);
+}
+
+WINEMETAL_API obj_handle_t
+RecipeJournal_load(obj_handle_t journal) {
+  struct unixcall_generic_obj_obj_ret params;
+  params.handle = journal;
+  params.ret = 0;
+  UNIX_CALL(WMTUnixRecipeJournalLoad, &params);
+  return params.ret;
+}
+
+WINEMETAL_API uint64_t
+WMTGetCachePath(const char *path, uint64_t version, char *buffer, uint64_t size) {
+  struct unixcall_get_cache_path params;
+  WMT_MEMPTR_SET(params.path, path);
+  params.version = version;
+  WMT_MEMPTR_SET(params.buffer, buffer);
+  params.size = size;
+  params.ret_length = 0;
+  UNIX_CALL(WMTUnixGetCachePath, &params);
+  return params.ret_length;
+}
+
+WINEMETAL_API bool
 WMTSetMetalShaderCachePath(const char *path) {
   struct unixcall_setmetalcachepath params;
   WMT_MEMPTR_SET(params.path, path);

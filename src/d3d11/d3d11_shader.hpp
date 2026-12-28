@@ -9,6 +9,7 @@
 #include "sha1/sha1_util.hpp"
 #include "log/log.hpp"
 #include "mullion_shader_cache.hpp"
+#include "util_sha256.hpp"
 #include <variant>
 
 struct MTL_COMPILED_SHADER {
@@ -245,6 +246,15 @@ public:
   virtual bool GetShader(MTL_COMPILED_SHADER *pShaderData) = 0;
 };
 
+// what a shader is outside this process: its bytecode's digests, without the bytecode
+struct ShaderIdentity {
+  uint32_t stage = 0; // D3D10_SB_TOKENIZED_PROGRAM_TYPE
+  uint32_t byte_length = 0;
+  Sha1Digest sha1{};
+  Sha256Digest sha256{};
+  bool operator==(const ShaderIdentity &) const = default;
+};
+
 class Shader {
   ShaderReflection info_;
   uint64_t uav_writes_ = 0;
@@ -288,7 +298,11 @@ public:
                                  (IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(formats[0]))) || variant.blend[0].blend);
     return get_shader(variant);
   }
-  virtual const Sha1Digest& sha1() = 0;
+  virtual const ShaderIdentity &identity() = 0;
+  const Sha1Digest &
+  sha1() {
+    return identity().sha1;
+  }
   virtual void dump() = 0;
 
   virtual WMT::Reference<WMT::DispatchData> find_cached_variant(Sha1Digest &key) = 0;

@@ -11,6 +11,7 @@
 #include "d3d11_context_state.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline_cache.hpp"
+#include "d3d11_prewarm.hpp"
 #include "d3d11_private.h"
 #include "d3d11_query.hpp"
 #include "d3d11_swapchain.hpp"
@@ -374,6 +375,91 @@ private:
   UINT64 allowed_ = 0, denied_ = 0, discarded_ = 0;
   BOOL mute_ = FALSE;
 };
+
+class MTLD3D11Prewarm final : public IMullionPrewarm {
+public:
+  MTLD3D11Prewarm(IUnknown *container, MTLD3D11PipelineCacheBase &pipelines, UINT metal_version) :
+      container_(container),
+      pipelines_(pipelines),
+      metal_version_(metal_version) {}
+
+  HRESULT STDMETHODCALLTYPE
+  QueryInterface(REFIID riid, void **ppvObject) final {
+    return container_->QueryInterface(riid, ppvObject);
+  }
+  ULONG STDMETHODCALLTYPE AddRef() final { return container_->AddRef(); }
+  ULONG STDMETHODCALLTYPE Release() final { return container_->Release(); }
+
+  HRESULT STDMETHODCALLTYPE
+  GetCacheInfo(MULLION_PREWARM_CACHE_INFO *pInfo) final {
+    if (!pInfo || pInfo->Size != sizeof(*pInfo))
+      return E_INVALIDARG;
+    auto &shaders = pipelines_.GetShaderCache().path();
+    auto &recipes = replay::RecipeStore::getInstance().path();
+    *pInfo = {
+        .Size = sizeof(*pInfo),
+        .RecipeSchema = replay::kRecipeSchema,
+        .AirconvVersion = AIRCONV_VERSION,
+        .MetalVersion = metal_version_,
+        .ShaderStoreVersion = ShaderCacheVersion(),
+    };
+    WMTGetCachePath(nullptr, 0, pInfo->MetalCachePath, sizeof(pInfo->MetalCachePath));
+    if (!shaders.empty())
+      WMTGetCachePath(shaders.c_str(), ShaderCacheVersion(), pInfo->ShaderStorePath, sizeof(pInfo->ShaderStorePath));
+    if (!recipes.empty())
+      WMTGetCachePath(recipes.c_str(), 0, pInfo->RecipeStorePath, sizeof(pInfo->RecipeStorePath));
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  LoadSeed(const void *pSeed, UINT64 Size, const BYTE Sha256[32]) final {
+    if (!Sha256)
+      return E_INVALIDARG;
+    Sha256Digest digest;
+    std::copy_n(Sha256, digest.size(), digest.begin());
+    return pipelines_.Replay().LoadSeed(pSeed, Size, digest);
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  ProvideShader(const void *pBytecode, UINT64 Size) final {
+    return pipelines_.Replay().ProvideShader(pBytecode, Size);
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  EnqueueReplay(UINT *pQueued) final {
+    UINT queued = pipelines_.Replay().Enqueue();
+    if (pQueued)
+      *pQueued = queued;
+    return queued ? S_OK : S_FALSE;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  PollProgress(MULLION_PREWARM_PROGRESS *pProgress) final {
+    if (!pProgress || pProgress->Size != sizeof(*pProgress))
+      return E_INVALIDARG;
+    pipelines_.Replay().Progress(*pProgress);
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  Cancel() final {
+    pipelines_.Replay().Cancel();
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  Flush() final {
+    // both, also when the first fails
+    bool shaders = pipelines_.GetShaderCache().flush(), recipes = replay::RecipeStore::getInstance().flush();
+    return shaders && recipes ? S_OK : E_FAIL;
+  }
+
+private:
+  IUnknown *container_;
+  MTLD3D11PipelineCacheBase &pipelines_;
+  UINT metal_version_;
+};
+
 class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLSwapChainFactory {
 friend class MTLD3D11DXGIDevice;
 public:
@@ -397,6 +483,7 @@ public:
     );
     commandlist_pool_ = InitializeCommandListPool(this);
     pipeline_cache_ = InitializePipelineCache(this);
+    prewarm_ = std::make_unique<MTLD3D11Prewarm>(container, *pipeline_cache_, UINT(device_.metalVersion()));
     rasterizer_states_.CreateStateObject(&kDefaultRasterizerDesc, &default_rasterizer_state_);
     default_rasterizer_state_->Release();
     context_ = InitializeImmediateContext(this, device_.queue());
@@ -1488,6 +1575,16 @@ public:
     return S_OK;
   };
 
+  void
+  RecordRecipe(const MTL_GRAPHICS_PIPELINE_DESC &desc, const replay::SamplerFacts &samplers) override {
+    replay::RecipeStore::getInstance().record(replay::RecipeOf(desc, samplers));
+  }
+
+  void
+  RecordRecipe(const MTL_COMPUTE_PIPELINE_DESC &desc) override {
+    replay::RecipeStore::getInstance().record(replay::RecipeOf(desc));
+  }
+
   Device &GetMullionDevice() override { return device_; };
 
   void CreateCommandList(ID3D11CommandList** pCommandList) final {
@@ -1610,6 +1707,7 @@ private:
 
   std::unique_ptr<MTLD3D11CommandListPoolBase> commandlist_pool_;
   std::unique_ptr<MTLD3D11PipelineCacheBase> pipeline_cache_;
+  std::unique_ptr<MTLD3D11Prewarm> prewarm_;
 
   Device& device_;
   /** ensure destructor called first */
@@ -1695,6 +1793,11 @@ public:
 
     if (riid == __uuidof(ID3D11Multithread)) {
       *ppvObject = ref_and_cast<ID3D11Multithread>(&d3d11_device_.d3dmt_);
+      return S_OK;
+    }
+
+    if (riid == __uuidof(IMullionPrewarm)) {
+      *ppvObject = ref(d3d11_device_.prewarm_.get());
       return S_OK;
     }
 

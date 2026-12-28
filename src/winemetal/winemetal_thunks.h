@@ -478,6 +478,25 @@ struct unixcall_cache_set {
   obj_handle_t value_data;
 };
 
+struct unixcall_store_flush {
+  obj_handle_t store;
+  uint64_t ret_success;
+};
+
+struct unixcall_recipejournal_merge {
+  obj_handle_t journal;
+  struct WMTConstMemoryPointer batch;
+  uint64_t length;
+};
+
+struct unixcall_get_cache_path {
+  struct WMTConstMemoryPointer path;
+  uint64_t version;
+  struct WMTMemoryPointer buffer;
+  uint64_t size;
+  uint64_t ret_length;
+};
+
 struct unixcall_remove_other_versions {
   struct WMTConstMemoryPointer stem, kept;
 };

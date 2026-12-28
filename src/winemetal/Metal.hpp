@@ -1654,6 +1654,34 @@ public:
   set(const K &key, DispatchData value) {
     set(reinterpret_cast<const void *>(&key), sizeof(key), value);
   };
+
+  bool
+  flush() {
+    return WMTStoreFlush(handle);
+  };
+};
+
+class RecipeJournal : public Object {
+public:
+  static Reference<RecipeJournal>
+  alloc_init(const char *path) {
+    return Reference<RecipeJournal>(RecipeJournal_alloc_init(path));
+  };
+
+  void
+  merge(const void *batch, uint64_t length) {
+    RecipeJournal_merge(handle, batch, length);
+  };
+
+  Reference<DispatchData>
+  load() {
+    return Reference<DispatchData>(RecipeJournal_load(handle));
+  };
+
+  bool
+  flush() {
+    return WMTStoreFlush(handle);
+  };
 };
 
 inline Reference<Object>

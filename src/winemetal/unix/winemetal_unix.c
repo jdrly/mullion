@@ -5515,6 +5515,11 @@ NTSTATUS _CacheWriter_alloc_init(void *obj);
 NTSTATUS _CacheWriter_set(void *obj);
 NTSTATUS _WMTSetMetalShaderCachePath(void *obj);
 NTSTATUS _WMTRemoveOtherVersions(void *obj);
+NTSTATUS _WMTStoreFlush(void *obj);
+NTSTATUS _RecipeJournal_alloc_init(void *obj);
+NTSTATUS _RecipeJournal_merge(void *obj);
+NTSTATUS _RecipeJournal_load(void *obj);
+NTSTATUS _WMTGetCachePath(void *obj);
 
 // the Metal descriptor of a WMTAccelerationStructureInfo, autoreleased
 static MTLAccelerationStructureDescriptor *
@@ -8413,6 +8418,11 @@ const void *__wine_unix_call_funcs[] = {
     &_MetalView_waitUntilVisible,
     &_WMTSetThreadQoS,
     &_WMTGetScreenTiming,
+    &_WMTStoreFlush,
+    &_RecipeJournal_alloc_init,
+    &_RecipeJournal_merge,
+    &_RecipeJournal_load,
+    &_WMTGetCachePath,
 };
 
 #ifndef MULLION_NATIVE
@@ -8641,6 +8651,11 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MetalView_waitUntilVisible,
     &_WMTSetThreadQoS,
     &_WMTGetScreenTiming,
+    &_WMTStoreFlush,
+    &_RecipeJournal_alloc_init,
+    &_RecipeJournal_merge,
+    &_RecipeJournal_load,
+    &_WMTGetCachePath,
 };
 _Static_assert(sizeof(__wine_unix_call_wow64_funcs) / sizeof(__wine_unix_call_wow64_funcs[0]) == WMTUnixCallCount,
                "32-bit bridge call count");

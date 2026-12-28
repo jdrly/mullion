@@ -1,5 +1,6 @@
 #pragma once
 #include "d3d11_input_layout.hpp"
+#include "d3d11_pipeline_replay.hpp"
 #include "d3d11_state_object.hpp"
 
 namespace mullion {
@@ -29,6 +30,8 @@ public:
   virtual void
   GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc, MTLCompiledTessellationMeshPipeline **ppPipeline) = 0;
   virtual void GetComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc, MTLCompiledComputePipeline **ppPipeline) = 0;
+  virtual replay::PipelineReplay &Replay() = 0;
+  virtual ShaderCache &GetShaderCache() = 0;
 };
 
 std::unique_ptr<MTLD3D11PipelineCacheBase>

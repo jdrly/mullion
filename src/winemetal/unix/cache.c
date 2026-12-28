@@ -6,6 +6,7 @@
 #include "sqlite3.h"
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
+#include "mullion_recipes.h"
 
 @interface CacheReader : NSObject
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
@@ -15,6 +16,15 @@
 @interface CacheWriter : NSObject
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
 - (void)set:(NSData *)key value:(dispatch_data_t)value;
+- (bool)flush;
+@end
+
+// recipes_d3d11.db (mullion_recipes.h)
+@interface RecipeJournal : NSObject
+- (instancetype)initWithPath:(NSString *)path;
+- (void)merge:(NSData *)batch;
+- (dispatch_data_t)load;
+- (bool)flush;
 @end
 
 // a connection to the store with the lookup prepared on it. connections are opened without SQLite's own mutexes, so
@@ -100,8 +110,19 @@ name_version(NSString *name, NSString *stem) {
   return rest[0] == 'v' ? strtoull(rest + 1, NULL, 10) : 0;
 }
 
+static dispatch_queue_t writes(void);
+
+// the converter a shader store's version names (ShaderCacheVersion: AIRCONV_VERSION above 48 bits of a hash). 0 for a
+// version that is a plain number, as the pipeline archives' are
+static uint64_t
+converter_of(uint64_t version) {
+  return version >> 48;
+}
+
 // no version reads what another stored, so a store that kept each grew by a whole version's conversions at every new
-// one: the files beside `stem` whose names start as its does and not as `kept`'s go, those of older versions. a newer
+// one: the files beside `stem` whose names start as its does and not as `kept`'s go, those of older versions. the
+// stores of the same AIRCONV_VERSION and another hash are neither older nor newer: they go once no process has them
+// open, after the writes under way. a newer
 // version's stay: two runtimes of different Mullions can share a game's cache (MetalSharp's FEX and x86_64 builds),
 // and the older one would otherwise remove the newer one's at every switch between them. a process that still has
 // one open keeps it until it ends
@@ -110,9 +131,23 @@ remove_other_versions(NSString *stem, NSString *kept) {
   NSString *directory = [stem stringByDeletingLastPathComponent];
   NSString *stem_name = [stem lastPathComponent], *kept_name = [kept lastPathComponent];
   uint64_t version = name_version(kept_name, stem_name);
-  for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil])
-    if ([name hasPrefix:stem_name] && ![name hasPrefix:kept_name] && name_version(name, stem_name) < version)
-      unlink([[directory stringByAppendingPathComponent:name] fileSystemRepresentation]);
+  for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil]) {
+    if (![name hasPrefix:stem_name] || [name hasPrefix:kept_name])
+      continue;
+    uint64_t other = name_version(name, stem_name);
+    NSString *path = [directory stringByAppendingPathComponent:name];
+    if (converter_of(version) && converter_of(other) == converter_of(version)) {
+      if ([name.pathExtension isEqualToString:@"db"]) {
+        [path retain];
+        dispatch_async(writes(), ^{
+          remove_unused_store([path fileSystemRepresentation]);
+          [path release];
+        });
+      }
+    } else if (other < version) {
+      unlink([path fileSystemRepresentation]);
+    }
+  }
 }
 
 @implementation CacheReader
@@ -191,6 +226,7 @@ remove_other_versions(NSString *stem, NSString *kept) {
   sqlite3 *_db;
   sqlite3_stmt *_stmt, *_delete_stmt;
   int _lock_fd;
+  bool _failed; // a write since the last flush, on the queue
 }
 - (void)write:(NSData *)key value:(dispatch_data_t)value;
 @end
@@ -324,6 +360,7 @@ writes(void) {
     if (errno == EINTR)
       continue;
     NSLog(@"[CacheWriter] Failed to lock DB: %s", strerror(errno));
+    _failed = true;
     return;
   }
   sqlite3_stmt *stmt = value ? _stmt : _delete_stmt;
@@ -341,14 +378,25 @@ writes(void) {
     if (rc == SQLITE_DONE)
       rc = reset;
   }
-  if (rc != SQLITE_OK)
+  if (rc != SQLITE_OK) {
     NSLog(@"[CacheWriter] Failed to write (%d): %s", rc, sqlite3_errmsg(_db));
+    _failed = true;
+  }
 
   // reset leaves SQLITE_STATIC bindings in place. end both borrows before the block releases the key and data.
   sqlite3_clear_bindings(stmt);
   if (flat)
     dispatch_release(flat);
   flock(_lock_fd, LOCK_UN);
+}
+
+- (bool)flush {
+  __block bool stored;
+  dispatch_sync(writes(), ^{
+    stored = !_failed;
+    _failed = false;
+  });
+  return stored;
 }
 
 - (void)dealloc {
@@ -360,6 +408,77 @@ writes(void) {
     sqlite3_close(_db);
   if (_lock_fd >= 0)
     close(_lock_fd);
+  [super dealloc];
+}
+
+@end
+
+@interface RecipeJournal () {
+  struct recipe_store _store; // used on the writes' queue only, once it is open
+  uint64_t _opened;
+  bool _failed; // a batch since the last flush, on the queue
+}
+@end
+
+@implementation RecipeJournal
+
+- (instancetype)initWithPath:(NSString *)path {
+  if ((self = [super init])) {
+    NSString *resolved = resolve_cache_dir(path, true);
+    _opened = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!resolved || !recipe_store_open(&_store, [resolved fileSystemRepresentation])) {
+      NSLog(@"[RecipeJournal] Failed to open %@", resolved);
+      [self release];
+      return nil;
+    }
+  }
+  return self;
+}
+
+- (void)merge:(NSData *)batch {
+  int64_t use_ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _opened) / 1000000;
+  [batch retain];
+  RecipeJournal *journal = [self retain];
+  dispatch_async(writes(), ^{
+    if (!recipe_store_merge(&journal->_store, batch.bytes, batch.length, use_ms)) {
+      NSLog(@"[RecipeJournal] Failed to write: %s", sqlite3_errmsg(journal->_store.db));
+      journal->_failed = true;
+    }
+    [batch release];
+    [journal release];
+  });
+}
+
+static void
+append_rows(void *context, const void *bytes, size_t size) {
+  [(NSMutableData *)context appendBytes:bytes length:size];
+}
+
+- (dispatch_data_t)load {
+  NSMutableData *rows = [[NSMutableData alloc] init];
+  __block bool loaded;
+  dispatch_sync(writes(), ^{
+    loaded = recipe_store_load(&_store, append_rows, rows);
+    if (!loaded)
+      NSLog(@"[RecipeJournal] Failed to read: %s", sqlite3_errmsg(_store.db));
+  });
+  dispatch_data_t result =
+      loaded ? dispatch_data_create(rows.bytes, rows.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT) : nil;
+  [rows release];
+  return result;
+}
+
+- (bool)flush {
+  __block bool stored;
+  dispatch_sync(writes(), ^{
+    stored = !_failed;
+    _failed = false;
+  });
+  return stored;
+}
+
+- (void)dealloc {
+  recipe_store_close(&_store);
   [super dealloc];
 }
 
@@ -430,10 +549,70 @@ _WMTRemoveOtherVersions(void *obj) {
   return 0;
 }
 
+int
+_WMTStoreFlush(void *obj) {
+  struct unixcall_store_flush *params = obj;
+  params->ret_success = [(CacheWriter *)params->store flush];
+  return 0;
+}
+
+int
+_RecipeJournal_alloc_init(void *obj) {
+  struct unixcall_cache_alloc_init *params = obj;
+  @autoreleasepool {
+    params->ret_cache =
+        (obj_handle_t)[[RecipeJournal alloc] initWithPath:[NSString stringWithUTF8String:params->path.ptr]];
+  }
+  return 0;
+}
+
+int
+_RecipeJournal_merge(void *obj) {
+  struct unixcall_recipejournal_merge *params = obj;
+  NSData *batch = [[NSData alloc] initWithBytes:params->batch.ptr length:params->length];
+  [(RecipeJournal *)params->journal merge:batch];
+  [batch release];
+  return 0;
+}
+
+int
+_RecipeJournal_load(void *obj) {
+  struct unixcall_generic_obj_obj_ret *params = obj;
+  params->ret = (obj_handle_t)[(RecipeJournal *)params->handle load];
+  return 0;
+}
+
+#ifndef MULLION_NO_PRIVATE_API
+extern NSString* MTLGetShaderCachePath();
+#endif
+
+int
+_WMTGetCachePath(void *obj) {
+  struct unixcall_get_cache_path *params = obj;
+  params->ret_length = 0;
+  @autoreleasepool {
+    NSString *path = nil;
+    if (params->path.ptr) {
+      path = resolve_cache_dir([NSString stringWithUTF8String:params->path.ptr], true);
+      if (path && params->version)
+        path = versioned(path, params->version);
+    } else {
+#ifndef MULLION_NO_PRIVATE_API
+      path = MTLGetShaderCachePath();
+#endif
+    }
+    const char *bytes = path.UTF8String;
+    if (bytes && strlen(bytes) < params->size) {
+      params->ret_length = strlen(bytes);
+      memcpy(params->buffer.ptr, bytes, params->ret_length + 1);
+    }
+  }
+  return 0;
+}
+
 #ifndef MULLION_NO_PRIVATE_API
 
 extern void MTLSetShaderCachePath(NSString* path);
-extern NSString* MTLGetShaderCachePath();
 
 // Metal keeps a working folder ("gpuarchiver-" and six digits) in its cache folder for every binary archive that is
 // added to, and leaves it there when the archive and its process are gone (macOS 27.3, 1.6 MB each). every process

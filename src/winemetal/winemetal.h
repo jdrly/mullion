@@ -2403,6 +2403,20 @@ WINEMETAL_API obj_handle_t CacheWriter_alloc_init(const char *path, uint64_t ver
 
 WINEMETAL_API void CacheWriter_set(obj_handle_t writer, const void *key, uint64_t key_length, obj_handle_t value);
 
+// waits until what was given to a CacheWriter or a RecipeJournal so far is stored. false when a write since the last
+// flush failed
+WINEMETAL_API bool WMTStoreFlush(obj_handle_t store);
+
+// the database of D3D11 pipeline recipes at `path`, which is as CacheWriter_alloc_init takes it, without a version.
+// batches and what load gives are rows of unix/mullion_recipes.h; a merge is queued as a CacheWriter's writes are
+WINEMETAL_API obj_handle_t RecipeJournal_alloc_init(const char *path);
+WINEMETAL_API void RecipeJournal_merge(obj_handle_t journal, const void *batch, uint64_t length);
+WINEMETAL_API obj_handle_t RecipeJournal_load(obj_handle_t journal);
+
+// the file a CacheWriter keeps `path` at `version` in (0: `path` alone), or for no path the folder Metal keeps its
+// pipelines in: its length, written to buffer with a 0 after it, or 0 when there is none or it doesn't fit
+WINEMETAL_API uint64_t WMTGetCachePath(const char *path, uint64_t version, char *buffer, uint64_t size);
+
 WINEMETAL_API bool WMTSetMetalShaderCachePath(const char *path);
 
 // removes the files in `stem`'s folder whose names start with its last part and not with `kept`'s: what other
@@ -2818,7 +2832,8 @@ enum { WMTUnixSampledEncoder = 167, WMTUnixDiagWrite, WMTUnixDispatchDataBytes, 
        WMTUnixRemoveOtherVersions, WMTUnixGetMemoryState, WMTUnixResidencySetRequestResidency,
        WMTUnixDeviceTemporalScalerSupport, WMTUnixDeviceNewFrameInterpolator, WMTUnixCommandBufferFrameInterpolate,
        WMTUnixMetalViewIsOccluded, WMTUnixMetalViewWaitVisible,
-       WMTUnixSetThreadQoS, WMTUnixGetScreenTiming, WMTUnixCallCount };
+       WMTUnixSetThreadQoS, WMTUnixGetScreenTiming, WMTUnixStoreFlush, WMTUnixRecipeJournalNew,
+       WMTUnixRecipeJournalMerge, WMTUnixRecipeJournalLoad, WMTUnixGetCachePath, WMTUnixCallCount };
 WINEMETAL_API obj_handle_t MTLCommandBuffer_sampledCommandEncoder(obj_handle_t cmdbuf, enum WMTSampledEncoder type,
                                                                   const struct WMTSampleBufferAttachmentInfo *samples,
                                                                   const struct WMTRenderPassInfo *render_info);

@@ -30,6 +30,7 @@ def region(text, first, last):
 
 
 context = read("d3d11_context_impl.cpp")
+states = read("d3d11_state_object.cpp")
 parts = {
     "PASS_ACCESS": [
         region(context, "  struct FragmentAccess {", "  static constexpr size_t kFragmentAccessLinear = 32;"),
@@ -63,6 +64,14 @@ parts = {
     "CARRY_UPLOADS": [region(context, "    // only a draw directly after the boundary upload", "std::move(carry);")],
     "PRIVATE_SAMPLED": [region(read("d3d11_texture_device.cpp"), "    texture->private_sampled =", ";")],
     "SOURCE_RENDERED": [one("source_rendered", r"\.source_rendered = ([^\n]*),\n", context)],
+    "ORDINARY_PIPELINE": [
+        member(context, name)
+        for name in ("UnneededSamplerEmulations", "PixelSamplerFacts", "FinalizeCurrentRenderPipeline")
+    ],
+    "BLEND_STATE": [member(states, "PipelineHash"), member(states, "PipelineEqual")],
+    "BLEND_STATE_WORDS": [region(states, "    for (unsigned i = 0; i < 8; i++) {\n      auto &t = desc_",
+                                 "!!desc_.AlphaToCoverageEnable) << 1;")],
+    "BLEND_STATE_NORMALIZED": [region(states, "  D3D11_BLEND_DESC1 desc_normalized", "\n  }")],
     "SHADER": [region(read("d3d11_shader.cpp"), "Shader::Shader(ShaderReflection &&info)", "\n}")],
     "COMPUTE_PIPELINE": [
         one("compute", r"^class MTLCompiledComputePipelineImpl\n(?:(?!^\};).)*?(^  ThreadpoolWork \*RunThreadpoolWork"

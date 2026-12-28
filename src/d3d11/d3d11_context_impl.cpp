@@ -38,6 +38,7 @@
 #include "d3d11_context_state.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
+#include "d3d11_pipeline_replay.hpp"
 #include "d3d11_query.hpp"
 #include "mullion_buffer.hpp"
 #include "mullion_context.hpp"
@@ -6852,6 +6853,19 @@ public:
     return SM50_SHADER_FLAG(kSamplerEmulations & ~needed);
   }
 
+  // what its recipe keeps of them
+  replay::SamplerFacts
+  PixelSamplerFacts() {
+    replay::SamplerFacts facts;
+    if (auto shader = GetManagedShader<PipelineStage::Pixel>()) {
+      auto &ps = shader->reflection();
+      facts.used = ps.SamplerSlotMask | ps.PixelShader.BiasedSamplers | ps.PixelShader.ImplicitSamplers;
+      for (const auto &[slot, entry] : state_.ShaderStages[PipelineStage::Pixel].Samplers)
+        facts.bind(slot, entry.Sampler->sampler()->metadata);
+    }
+    return facts;
+  }
+
   template <bool IndexedDraw>
   void
   InitializeGraphicsPipelineDesc(MTL_GRAPHICS_PIPELINE_DESC &Desc) {
@@ -7039,6 +7053,8 @@ public:
     if (FAILED(device->CreateTessellationMeshPipeline(&pipelineDesc, &pipeline))) {
       return DrawCallStatus::Invalid;
     }
+    if (!pipeline->recorded.exchange(true))
+      device->RecordRecipe(pipelineDesc, {});
 
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
       auto render_encoder = enc.currentRenderEncoder();
@@ -7096,6 +7112,8 @@ public:
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
     device->CreateGeometryPipeline(&pipelineDesc, &pipeline);
+    if (!pipeline->recorded.exchange(true))
+      device->RecordRecipe(pipelineDesc, {});
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
       auto render_encoder = enc.currentRenderEncoder();
       render_encoder->use_geometry = 1;
@@ -7162,8 +7180,17 @@ public:
 
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
+    // Metal numbers its vertices, so one pipeline draws with any index buffer and with none
+    pipelineDesc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
 
     MTLCompiledGraphicsPipeline *pipeline = RecentGraphicsPipeline(pipelineDesc);
+    if (!pipeline->recorded.load(std::memory_order_relaxed))
+      EmitST([=, samplers = PixelSamplerFacts(), device = device](ArgumentEncodingContext &) {
+        MTL_COMPILED_GRAPHICS_PIPELINE built{};
+        pipeline->GetPipeline(&built); // may block
+        if (built.PipelineState && !pipeline->recorded.exchange(true))
+          device->RecordRecipe(*pipeline->description, samplers);
+      });
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
       if (enc.pipelineStatisticsActive())
         enc.currentRenderEncoder()->statistics_separate_rasterization = false;
@@ -7529,6 +7556,13 @@ public:
     MTL_COMPUTE_PIPELINE_DESC desc{CS};
     device->CreateComputePipeline(&desc, &pipeline);
 
+    if (!pipeline->recorded.load(std::memory_order_relaxed))
+      EmitST([=, device = device](ArgumentEncodingContext &) {
+        MTL_COMPILED_COMPUTE_PIPELINE built{};
+        pipeline->GetPipeline(&built); // may block
+        if (built.PipelineState && !pipeline->recorded.exchange(true))
+          device->RecordRecipe(desc);
+      });
     EmitST([pso = std::move(pipeline),
             tg_size = WMTSize{CS->reflection().ThreadgroupSize[0],
                               CS->reflection().ThreadgroupSize[1],

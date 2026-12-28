@@ -104,6 +104,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.StencilFormat);
     state.add(v.DepthUnorm24);
     state.add((size_t)v.TopologyClass);
+    state.add(v.RasterizationEnabled);
     state.add((size_t)v.IndexBufferFormat);
     state.add((size_t)v.GSStripTopology);
     state.add((size_t)v.SampleMask);
@@ -169,6 +170,8 @@ namespace mullion {
 
 class MTLCompiledGraphicsPipeline : public ThreadpoolWork {
 public:
+  // a draw with it was recorded in this session (MTLD3D11Device::RecordRecipe)
+  std::atomic_bool recorded = false;
   /**
   NOTE: the current thread is blocked if it's not ready
    */
@@ -178,17 +181,20 @@ public:
 
 class MTLCompiledComputePipeline : public ThreadpoolWork {
 public:
+  std::atomic_bool recorded = false;
   virtual void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pComputePipeline) = 0;
 };
 
 class MTLCompiledGeometryPipeline : public ThreadpoolWork {
 public:
+  std::atomic_bool recorded = false;
   const MTL_GRAPHICS_PIPELINE_DESC *description;
   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGeometryPipeline, bool statistics = false) = 0;
 };
 
 class MTLCompiledTessellationMeshPipeline : public ThreadpoolWork {
 public:
+  std::atomic_bool recorded = false;
   const MTL_GRAPHICS_PIPELINE_DESC *description;
   virtual void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline, bool statistics = false) = 0;
 };
