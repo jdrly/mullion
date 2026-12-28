@@ -632,7 +632,12 @@ Seeds() {
   EXPECT(refused([](Recipe &r) { r.blend.RenderTarget[7].RenderTargetWriteMask = 1, r.color_count = 1; }));
   EXPECT(refused([](Recipe &r) { r.blend.RenderTarget[0].BlendEnable = 1, r.blend.RenderTarget[0].SrcBlend = {}; }));
   EXPECT(refused([](Recipe &r) { r.layout->first ^= 1u << 31; }));
-  EXPECT(refused([](Recipe &r) { r.layout = {1, {{0, 0, 0, 43, D3D11_INPUT_PER_VERTEX_DATA, 0}}}; }));
+  // the attribute formats no DXGI format has, which the converter can't read
+  for (uint32_t format = 0; format <= 0x102; format++) {
+    static const std::set<uint32_t> kNone{0, 2, 5, 8, 11, 14, 17, 20, 23, 26, 43, 44, 0x102};
+    EXPECT(refused([&](Recipe &r) { r.layout = {1, {{0, 0, 0, format, D3D11_INPUT_PER_VERTEX_DATA, 0}}}; }) ==
+           (kNone.contains(format) || (format > 55 && format < 0x100)));
+  }
   EXPECT(refused([](Recipe &r) { r.layout = {1, {{32, 0, 0, 1, D3D11_INPUT_PER_VERTEX_DATA, 0}}}; }));
   EXPECT(refused([](Recipe &r) { r.samplers.bound = ~r.samplers.used & 0xffff; }));
   EXPECT(refused([](Recipe &r) { r.samplers = {.used = 1, .bound = 0, .metadata = {1}}; }));

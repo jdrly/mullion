@@ -12,8 +12,8 @@ struct MULLION_PREWARM_PROGRESS;
 // recipes: what the pipelines a game draws with are made of, without its shaders' bytecode. they are recorded at a
 // pipeline's first draw in a session and kept in recipes_d3d11.db (unix/mullion_recipes.h) in the shader cache's
 // folder, which outlives converters and macOS versions: a recipe holds only what the game asked for, and the
-// pipeline's variants are derived again by the build that replays it. ordinary graphics pipelines and compute pipelines have one,
-// those with a geometry, hull or domain shader or stream output don't
+// pipeline's variants are derived again by the build that replays it. ordinary graphics
+// pipelines and compute pipelines have one, those with a geometry, hull or domain shader or stream output don't
 namespace mullion::replay {
 
 // what the records below hold and mean

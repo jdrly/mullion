@@ -253,7 +253,7 @@ class PipelineCache final : public MTLD3D11PipelineCacheBase, replay::PipelineRe
     sm50_shader_t sm50 = nullptr;
     if (!scache_.getReflection(sha1, info)) {
       sm50_error_t err;
-      MTL_SHADER_REFLECTION reflection;
+      MTL_SHADER_REFLECTION reflection{};
       if (SM50Initialize(pBytecode, BytecodeLength, &sm50, &reflection, &err)) {
         ERR("Failed to initialize shader: ", SM50GetErrorMessageString(err));
         SM50FreeError(err);
@@ -536,7 +536,8 @@ class PipelineCache final : public MTLD3D11PipelineCacheBase, replay::PipelineRe
   HasShader(const ShaderIdentity &identity) override {
     auto shader = FindShader(identity.sha1);
     // as AddPixelShader, which refuses a shader with SV_InnerCoverage
-    return shader && shader->identity() == identity && !shader->reflection().PixelShader.InnerCoverage;
+    return shader && shader->identity() == identity &&
+           (identity.stage != microsoft::D3D10_SB_PIXEL_SHADER || !shader->reflection().PixelShader.InnerCoverage);
   }
 
   bool

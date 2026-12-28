@@ -127,6 +127,12 @@ task_scheduler<Task>::worker_func() {
             continuation_buffer.push_back(itr->second);
           }
           task_continuation_.erase(range.first, range.second);
+          // before it is done: its owner can submit it again from then on
+          if (bulk_count_.load()) {
+            std::lock_guard<mullion::mutex> worker_lock(worker_mutex_);
+            bulk_.erase(task);
+            bulk_count_.store(bulk_.size());
+          }
           task_trait.set_done(continuation);
         }
         {
@@ -139,8 +145,6 @@ task_scheduler<Task>::worker_func() {
               task_continuation_queue_.push(task);
             }
           }
-          bulk_.erase(task);
-          bulk_count_.store(bulk_.size());
         }
         worker_cond_.notify_all();
         continuation_buffer.clear();

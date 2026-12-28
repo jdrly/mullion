@@ -256,6 +256,22 @@ Bulk() {
   }
 }
 
+// a task that is done is its owner's again
+static void
+BulkAgain() {
+  Work work;
+  work.run = [](Work *self) { return self; };
+  Scheduler scheduler;
+  for (unsigned i = 0; i < 20000; i++) {
+    work.done = false;
+    scheduler.submit_bulk(&work);
+    for (unsigned spins = 0; !work.done && spins < 100000; spins++)
+      std::this_thread::yield();
+    EXPECT(Soon([&] { return work.done.load(); }));
+  }
+  EXPECT(work.runs == 20000);
+}
+
 // replayed pipelines share shaders with the drawn ones, and draws ask for the replayed: everything ends, once
 static void
 BulkBesideDraws() {
@@ -292,6 +308,7 @@ main() {
   LeavesOneCore();
   Dependencies();
   Bulk();
+  BulkAgain();
   BulkBesideDraws();
   Shutdown();
   // one that never had a task

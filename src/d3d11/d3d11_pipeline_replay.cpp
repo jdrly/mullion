@@ -150,6 +150,30 @@ LayoutRecord(const Layout &layout) {
   return std::move(w.bytes);
 }
 
+// those a DXGI format gives (mullion_format.cpp), which are all the converter reads (pull_vec4_from_addr_checked)
+bool
+VertexFormat(uint32_t format) {
+  switch (format) {
+  case WMTAttributeFormatUChar3:
+  case WMTAttributeFormatChar3:
+  case WMTAttributeFormatUChar3Normalized:
+  case WMTAttributeFormatChar3Normalized:
+  case WMTAttributeFormatUShort3:
+  case WMTAttributeFormatShort3:
+  case WMTAttributeFormatUShort3Normalized:
+  case WMTAttributeFormatShort3Normalized:
+  case WMTAttributeFormatHalf3:
+  case 43: // no format of Metal's
+  case 44:
+    return false;
+  case WMTAttributeFormatUInt1010102:
+  case WMTAttributeFormatUChar4Normalized_BGRX:
+    return true;
+  default:
+    return format > WMTAttributeFormatInvalid && format <= WMTAttributeFormatFloatRGB9E5;
+  }
+}
+
 Layout
 ReadLayout(Reader &r) {
   Layout layout{r.u32(), {}};
@@ -164,11 +188,8 @@ ReadLayout(Reader &r) {
     uint32_t step = r.u32();
     element.StepFunction = step ? D3D11_INPUT_PER_INSTANCE_DATA : D3D11_INPUT_PER_VERTEX_DATA;
     element.InstanceStepRate = r.u32();
-    bool format = (element.Format > WMTAttributeFormatInvalid && element.Format <= WMTAttributeFormatFloatRGB9E5 &&
-                   element.Format != 43 && element.Format != 44) ||
-                  element.Format == WMTAttributeFormatUInt1010102 ||
-                  element.Format == WMTAttributeFormatUChar4Normalized_BGRX;
-    r.ok &= element.Index < kMaxElements && element.Slot < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && format &&
+    r.ok &= element.Index < kMaxElements && element.Slot < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT &&
+            VertexFormat(element.Format) &&
             step <= D3D11_INPUT_PER_INSTANCE_DATA;
     slots |= r.ok ? 1u << element.Slot : 0;
     layout.second.push_back(element);
