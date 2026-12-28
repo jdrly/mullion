@@ -243,6 +243,10 @@ endif
 
 subdir('libs')
 subdir('src')
+# it runs beside the arm64 engine's games, and no other build has a use for it
+if mullion_crossbuild and cpu_family == 'aarch64'
+subdir('tools/prewarm')
+endif
 
 if get_option('enable_tests')
 subdir('tests')

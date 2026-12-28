@@ -200,7 +200,7 @@ Then one Mac builds both trees of one commit, once the host tests have passed, a
 
 | In the archive | What it is |
 |---|---|
-| `aarch64-windows/` | `d3d11.dll`, `dxgi.dll`, `d3d10core.dll` and `winemetal.dll` as ARM64X, for arm64 processes and, through ARM64EC, the game's x64 ones |
+| `aarch64-windows/` | `d3d11.dll`, `dxgi.dll`, `d3d10core.dll` and `winemetal.dll` as ARM64X, for arm64 processes and, through ARM64EC, the game's x64 ones, and `mullion-prewarm.exe`, below, built the same way |
 | `i386-windows/` | the same four for 32-bit processes |
 | `aarch64-unix/winemetal.so` | the Metal bridge for both, arm64, signed ad hoc |
 | `VERSION` | see below |
@@ -285,6 +285,12 @@ A helper process replays them through `IMullionPrewarm` (`src/d3d11/d3d11_prewar
 5. `PollProgress`, `Cancel` and `Flush` say how far it is, stop it, and wait until what was converted is stored.
 
 A recipe that doesn't say what a shader needs of a sampler is skipped, never guessed.
+
+`mullion-prewarm.exe` (`tools/prewarm/mullion_prewarm.cpp`, whose header has its arguments, output and exit status) is
+that process. It takes the shaders from `gw2-shader-extract`, the app's helper, on stdin. An arm64 process runs its ARM64
+half and the DLLs' ARM64 halves, so FEX translates nothing. It fills the caches the game reads only when it starts with
+the game's bundle, the game's `MULLION_SHADER_CACHE_PATH`, and `MULLION_USE_DEFAULT_METAL_CACHE=1` for both. Those are
+upstream's variables. Without them each program has folders of its own, named after its exe.
 
 ## Building it yourself
 
