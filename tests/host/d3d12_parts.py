@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# writes what Direct3D 12's queue does with work it never runs, how a pipeline's compile is queued, and who makes and
-# reads a texture's cast twin, which only a Windows compiler takes whole, as they are into a header, in sections a test
-# includes one at a time (#define PART_...):
+# writes what Direct3D 12's queue does with work it never runs, how a pipeline's compile is queued, who makes and reads
+# a texture's cast twin, and how a new depth texture gets its zeros, which only a Windows compiler takes whole, as they
+# are into a header, in sections a test includes one at a time (#define PART_...):
 # `d3d12_parts.py <d3d12_command_queue.cpp> <d3d12_device.hpp> <d3d12_device.cpp> <d3d12_pipeline_graphics.cpp>
 # <d3d12_texture.cpp> <d3d12_command_list.cpp> <header>`
 import re
@@ -74,6 +74,10 @@ sections = {
     "PLAIN_PIPELINE": [
         one(graphics, "vertex_function", r"^      if \(!vs_func\)\n        return [^\n]*\n"
                                          r"(      info\.vertex_function = .*?)^    \} else \{\n"),
+    ],
+    # the zeros of a new committed depth or stencil texture
+    "ZERO_DEPTH_STENCIL": [
+        one(texture, "ZeroDepthStencil", r"^static bool\nZeroDepthStencil\(.*?^\}\n"),
     ],
     # a view's cast twin, and where a command list asks for it: as a render pass starts, and before and after a copy
     "RESOLVE_CAST_TWIN": [

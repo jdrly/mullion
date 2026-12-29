@@ -110,6 +110,15 @@ test('host_cast_twin', executable('host_cast_twin',
      cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers', '-fno-sanitize=vptr'],
      link_args : ['-Wl,-dead_strip'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# the zeros a new committed depth or stencil texture gets, with Metal faked (d3d12_texture.cpp)
+test('host_zero_depth_stencil', executable('host_zero_depth_stencil',
+     ['zero_depth_stencil.cpp', '../../src/mullion/mullion_format.cpp', d3d12_parts],
+     include_directories : [mullion_include_path, mullion_native_include_path,
+                            include_directories('../../src/mullion', '../../src/winemetal', '../../src/util')],
+     # log.hpp's, which only a Windows compiler knows
+     cpp_args : ['-D__cdecl=', '-Wno-missing-field-initializers'], link_args : ['-Wl,-dead_strip'],
+     dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # a pipeline list as it is read, and what is known of its pipelines from launch to launch (d3d12_pipeline_list.hpp)
 test('host_pipeline_list', executable('host_pipeline_list', ['pipeline_list.cpp', '../../src/d3d12/d3d12_pipeline_list.cpp',
                                       '../../src/util/util_string.cpp', '../../src/util/sha1/sha1_util.cpp',
