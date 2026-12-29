@@ -2877,7 +2877,7 @@ public:
     info.memory.set(nullptr);
     WMT::Reference<WMT::Buffer> buffer = device_->GetMTLDevice().newBuffer(info);
     if (!buffer) {
-      ERR("D3D12 frame failed: ", path, ": readback allocation failed");
+      ERR("D3D12 frame failed: ", str::redactPath(path), ": readback allocation failed");
       return;
     }
     auto resource = static_cast<MTLD3D12Resource *>(backbuffer);
@@ -2901,7 +2901,7 @@ public:
         present();
       // Metal 4's completion comes when the GPU is done, before the status does (SettleFeedback): only an error fails
       if (cmdbuf.status() == WMTCommandBufferStatusError) {
-        ERR("D3D12 frame failed: ", path, ": GPU work failed");
+        ERR("D3D12 frame failed: ", str::redactPath(path), ": GPU work failed");
         return;
       }
       std::ofstream file(str::topath(path.c_str()).c_str(), std::ios::binary);
@@ -2911,9 +2911,9 @@ public:
         file.write((const char *)pixels + uint64_t(y) * footprint.Footprint.RowPitch, row);
       file.close();
       if (!file)
-        ERR("D3D12 frame failed: ", path, ": file could not be written");
+        ERR("D3D12 frame failed: ", str::redactPath(path), ": file could not be written");
       else
-        Logger::info(str::format("D3D12 frame written: ", path));
+        Logger::info(str::format("D3D12 frame written: ", str::redactPath(path)));
     };
   }
 

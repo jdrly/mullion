@@ -338,7 +338,7 @@ MTLD3D12PipelineState::DumpShaders(std::initializer_list<D3D12_SHADER_BYTECODE> 
     }
     auto path = dir + "\\" + hash + ".dxbc";
     std::ofstream(path, std::ios::binary).write((const char *)Shader.pShaderBytecode, Shader.BytecodeLength);
-    DEBUG("Dumped shader ", path);
+    DEBUG("Dumped shader ", str::redactPath(path));
   }
 }
 

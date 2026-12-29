@@ -5,6 +5,7 @@
 #include <sys/time.h>
 #include "sqlite3.h"
 #include "mullion_cache_write.h"
+#include "mullion_redact.h"
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 
@@ -319,7 +320,7 @@ writes(void) {
     NSString *lockPath = [dbPath stringByAppendingString:@"-lock"];
     _lock_fd = open([lockPath fileSystemRepresentation], O_RDWR | O_CREAT, 0666);
     if (_lock_fd < 0) {
-      NSLog(@"[CacheWriter] Failed to open file for locking %@", lockPath);
+      NSLog(@"[CacheWriter] Failed to open file for locking %@", @(WMTRedactPath(lockPath.UTF8String).text));
       [self release];
       return nil;
     }
@@ -617,7 +618,8 @@ limit_cache_folders(NSString *cache) {
           for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:folder error:nil])
             if (![name isEqualToString:@"mullion.lock"])
               [[NSFileManager defaultManager] removeItemAtPath:[folder stringByAppendingPathComponent:name] error:nil];
-          NSLog(@"[mullion] the Metal caches past %llu MB: emptied %@ (%llu MB)", limit >> 20, folder,
+          NSLog(@"[mullion] the Metal caches past %llu MB: emptied %@ (%llu MB)", limit >> 20,
+                @(WMTRedactPath(folder.stringByDeletingLastPathComponent.UTF8String).text),
                 [entry[2] unsignedLongLongValue] >> 20);
           total -= [entry[2] unsignedLongLongValue];
         }
@@ -641,7 +643,7 @@ _WMTSetMetalShaderCachePath(void *obj) {
     remove_archive_folders(resolved_path);
     limit_cache_folders(resolved_path);
   } else {
-    NSLog(@"[mullion] Metal keeps its pipeline cache in %@", MTLGetShaderCachePath());
+    NSLog(@"[mullion] Metal keeps its pipeline cache in %@", @(WMTRedactPath(MTLGetShaderCachePath().UTF8String).text));
   }
   [path release];
   return 0;
@@ -650,7 +652,7 @@ _WMTSetMetalShaderCachePath(void *obj) {
 #else
 
 int
-WMTSetMetalShaderCachePath(void *obj) {
+_WMTSetMetalShaderCachePath(void *obj) {
   struct unixcall_setmetalcachepath *params = obj;
   params->ret_success = 0;
   return 0;
