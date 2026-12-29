@@ -18,6 +18,11 @@ test('host_display_cache', executable('host_display_cache', 'display_cache.cpp',
 test('host_window_occlusion', executable('host_window_occlusion', 'window_occlusion.cpp',
                                          include_directories : include_directories('../../src/winemetal'),
                                          override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# a timed wait ends at its time and not at a wakeup before (thread.hpp's Windows branch), with Win32 faked
+test('host_condition_variable', executable('host_condition_variable', 'condition_variable.cpp',
+     include_directories : [mullion_native_include_path, include_directories('../../src/util')],
+     dependencies : dependency('threads', native : true), override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host')
 # which waits for a fence are warned of, and when (d3d12_outstanding_waits.hpp)
 test('host_outstanding_waits', executable('host_outstanding_waits', 'outstanding_waits.cpp',
      dependencies : dependency('threads', native : true), override_options : ['cpp_std=c++20'], native : true),

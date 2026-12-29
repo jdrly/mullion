@@ -946,12 +946,18 @@ private:
       std::string encoders;
       for (auto count : inflight.encoders)
         encoders += std::to_string(count) + " ";
+      const auto status = uint64_t(inflight.cmdbuf.status());
+      const bool presents = inflight.presents;
+      // a dump writes megabytes, and the completion thread takes the lock for each command buffer (Watched): the slot
+      // is read above, while that thread cannot reset it
+      lock.unlock();
       WARN("command buffer ", seq, " of queue ", this, " has not completed for ", StuckTime().count(),
-          " ms; Metal's status of it is ", uint64_t(inflight.cmdbuf.status()), " (2 committed, 3 scheduled); encoders by kind: ",
-          encoders, inflight.presents ? "and a present" : "");
+          " ms; Metal's status of it is ", status, " (2 committed, 3 scheduled); encoders by kind: ", encoders,
+          presents ? "and a present" : "");
       FLIGHT_IN(Gpu, "queue %p: command buffer %llu has not completed in %lld ms, status %llu", this, seq,
-             int64_t(StuckTime().count()), uint64_t(inflight.cmdbuf.status()));
+             int64_t(StuckTime().count()), status);
       WMTFlightDump("a stuck command buffer");
+      lock.lock();
       watch_changed_.wait(lock, [&] { return watch_stop_ || watched_seq_ != seq; });
     }
   }
