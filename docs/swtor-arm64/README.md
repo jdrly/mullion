@@ -32,6 +32,18 @@ ID macOS gives anew at every start, so each restart lost every converted shader.
 `86f1be23`. Pipeline archives and libraries have `ShaderCacheVersion()` in place of `AIRCONV_VERSION`, so where
 `docs/gw2/README.md` says the archives are still named by `AIRCONV_VERSION`, that is `gw2-on-mac`.
 
+**The pipeline archive says only what is true of it.** A pipeline was noted as archived before Metal had taken it and
+before its file was written, so one that failed was compiled again at every start and never kept. It is noted now once
+both succeeded, and Metal's error is in the log. A file that can't be written is removed and its number used again,
+since a launch reads the files up to the first number that is missing. Pipelines made with the depth bounds test
+emulated are noted apart from those made without it.
+
+**`d3d12.pipelineList` names a file of pipelines to make ahead of play**, empty by default.
+[`PIPELINE-LIST.md`](PIPELINE-LIST.md) has its format and says when a launch does what.
+
+**A sample mask that covers every sample counts as none.** With one sample, 0xff kept each pixel shader from being the
+one Metal compiles for no mask, and from testing depth early.
+
 **The depth bounds test runs only for a range that can reject something.** GPUs before Apple10 have no such test, and
 Mullion runs a kernel over the depth buffer in its place. For [0, 1], the range a list starts with, it doesn't any more.
 

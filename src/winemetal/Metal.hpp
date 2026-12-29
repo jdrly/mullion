@@ -1,6 +1,7 @@
 #pragma once
 
 #include "./winemetal.h"
+#include "./winemetal_archive.h"
 #include <array>
 #include <cstddef>
 #include <string>
@@ -1189,15 +1190,18 @@ public:
 
 class BinaryArchive : public Object {
 public:
-  // false when Metal faulted writing it: the archive is then not to be used or released (MTLBinaryArchive_serialize)
+  // false when Metal faulted writing it: the archive is then not to be used or released (MTLBinaryArchive_serialize).
+  // the archive is written when it is true and there is no error. no file is left where Metal reports an error, and
+  // none by a null archive, which removes what a fault left
   bool
   serialize(const char *url, Reference<Error> &error) {
     return MTLBinaryArchive_serialize(handle, url, error.out());
   }
 
-  void
-  add(Object pipeline) {
-    MTLBinaryArchive_add(handle, pipeline.handle);
+  // false when Metal did not take it
+  bool
+  add(Object pipeline, Reference<Error> &error) {
+    return MTLBinaryArchive_addPipeline(handle, pipeline.handle, error.out());
   }
 };
 

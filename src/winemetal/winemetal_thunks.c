@@ -5,6 +5,7 @@
 #endif
 
 #include "winemetal_thunks.h"
+#include "winemetal_archive.h"
 #include <wineunixlib.h>
 #include "assert.h"
 #include "string.h"
@@ -1446,12 +1447,17 @@ MTLBinaryArchive_serialize(obj_handle_t archive, const char *url, obj_handle_t *
   return !status;
 }
 
-WINEMETAL_API void
-MTLBinaryArchive_add(obj_handle_t archive, obj_handle_t pipeline) {
-  struct unixcall_generic_obj_obj_noret params;
-  params.handle = archive;
-  params.arg = pipeline;
-  UNIX_CALL(WMTUnixBinaryArchiveAdd, &params);
+WINEMETAL_API bool
+MTLBinaryArchive_addPipeline(obj_handle_t archive, obj_handle_t pipeline, obj_handle_t *err_out) {
+  struct unixcall_mtlbinaryarchive_add params;
+  params.archive = archive;
+  params.pipeline = pipeline;
+  params.ret_error = NULL_OBJECT_HANDLE;
+  // a fault in Metal is the call's status, as MTLBinaryArchive_serialize's is
+  NTSTATUS status = WINE_UNIX_CALL(WMTUnixBinaryArchiveAdd, &params);
+  if (err_out)
+    *err_out = status ? NULL_OBJECT_HANDLE : params.ret_error;
+  return !status && !params.ret_error;
 }
 
 WINEMETAL_API obj_handle_t

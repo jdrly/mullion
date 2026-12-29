@@ -4411,6 +4411,18 @@ CREATES(_MTLDevice_newBinaryArchive)(void *obj) {
   return STATUS_SUCCESS;
 }
 
+// what a call of an archive's reports: Metal's error when it says it failed, or one that says so when Metal gives none
+static obj_handle_t
+archive_error(BOOL done, NSError *err) {
+  if (done)
+    return NULL_OBJECT_HANDLE;
+  if (err)
+    return (obj_handle_t)[err retain];
+  return (
+      obj_handle_t
+  )[[NSError alloc] initWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorInternalError userInfo:nil];
+}
+
 // the archive's calls run on its own thread, which has no pool: what they autorelease is drained here, or it lives as
 // long as the thread (the descriptor its getter returns, with the pipeline's functions and compiled variants)
 static NTSTATUS
@@ -4424,8 +4436,11 @@ _MTLBinaryArchive_serialize(void *obj) {
     // straight to the archive's file: Metal writes a new file in its place (a new inode) when the archive gained
     // pipelines, and writes nothing and succeeds when it gained none, so a file of our own renamed over the
     // archive's was not there to rename then, and the rename's failure read as a failed write
-    [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
-    params->ret_error = (obj_handle_t)[err retain];
+    BOOL written = [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
+    params->ret_error = archive_error(written, err);
+    // an unfinished file would end the archive at the next launch, which reads its files up to the first Metal refuses
+    if (!written)
+      unlink(url.fileSystemRepresentation);
     [url release];
     [path_str release];
   }
@@ -4434,27 +4449,29 @@ _MTLBinaryArchive_serialize(void *obj) {
 
 static NTSTATUS
 _MTLBinaryArchive_add(void *obj) {
-  struct unixcall_generic_obj_obj_noret *params = obj;
+  struct unixcall_mtlbinaryarchive_add *params = obj;
   @autoreleasepool {
-    id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)params->handle;
-    id pipeline = (id)params->arg, descriptor = objc_getAssociatedObject(pipeline, &archive_descriptor);
+    id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)params->archive;
+    id pipeline = (id)params->pipeline, descriptor = objc_getAssociatedObject(pipeline, &archive_descriptor);
     NSError *err = nil;
+    BOOL added = NO;
     // the archives the pipeline was looked up in are not asked again: one of them may have been lost to a fault in
     // Metal since, and holds whoever asks it
     [descriptor setBinaryArchives:nil];
     if ([descriptor isKindOfClass:MTLRenderPipelineDescriptor.class])
-      [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
+      added = [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
     else if ([descriptor isKindOfClass:MTLComputePipelineDescriptor.class])
-      [archive addComputePipelineFunctionsWithDescriptor:descriptor error:&err];
+      added = [archive addComputePipelineFunctionsWithDescriptor:descriptor error:&err];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     else if (@available(macOS 15, *)) {
       if ([descriptor isKindOfClass:MTLMeshRenderPipelineDescriptor.class])
-        [archive addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
+        added = [archive addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
       else if ([descriptor isKindOfClass:MTLTileRenderPipelineDescriptor.class])
-        [archive addTileRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
+        added = [archive addTileRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
     }
 #endif
     objc_setAssociatedObject(pipeline, &archive_descriptor, nil, OBJC_ASSOCIATION_RETAIN);
+    params->ret_error = archive_error(added, err);
   }
   return STATUS_SUCCESS;
 }

@@ -18,6 +18,7 @@
 
 #include "d3d12_device.hpp"
 #include "d3d12_pipeline.hpp"
+#include "d3d12_sample_mask.hpp"
 #include "mullion_format.hpp"
 #include "mullion_stream_output.hpp"
 #include "mullion_shader_cache.hpp"
@@ -1867,6 +1868,10 @@ public:
         kept |= (sample_mask >> 2 * i & 3 ? 1u : 0u) << i;
       sample_mask = kept;
     }
+    // a forced sample count's mask is the target's (D3D11.3 3.5.6.2), so it stays
+    auto raster_samples = mesh ? mesh_info.raster_sample_count : info.raster_sample_count;
+    if (!pDesc->RasterizerState.ForcedSampleCount)
+      sample_mask = EffectiveSampleMask(sample_mask, raster_samples);
     // a plain pipeline's vertex shader converts on a compile thread while this one converts the pixel shader, and is
     // taken below (Wait converts it here when no compile thread has begun it). it reads these locals: on any return
     // before that, the guard drops or finishes it first
@@ -1987,10 +1992,7 @@ public:
 
     // without a pixel shader, one that only does the tests a pixel shader would, and keeps the samples of a sample
     // mask that leaves some of the rasterizer's out (D3D11.3 17.17: "SampleMask is always applied")
-    auto raster_samples = mesh ? mesh_info.raster_sample_count : info.raster_sample_count;
-    uint32_t all_samples = raster_samples >= 32 ? ~0u : (1u << raster_samples) - 1;
-    if ((sample_mask & all_samples) == all_samples)
-      sample_mask = ~0u;
+    sample_mask = EffectiveSampleMask(sample_mask, raster_samples);
     // a hull's that tests the depth bounds or keeps a sample mask discards, so it writes the depth as a conservative
     // pixel shader that discards does
     if (((conservative && !conservative_hull) || depth_bounds_emulated || sample_mask != ~0u || culls) && !ps_func &&

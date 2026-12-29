@@ -887,13 +887,19 @@ public:
   Archived(Info info, WMT::Reference<WMT::Error> &error, Make make, const Sha1Digest &pipeline) {
     std::shared_lock lock(archive_lock);
     auto archives = PipelineArchives();
-    if (archives.empty())
+    if (!archive_kept_)
       return make(info, error);
-    info.binary_archives_for_lookup.set(archives.data());
-    info.num_binary_archives_for_lookup = archives.size();
-    info.fail_on_binary_archive_miss = true;
-    if (auto found = make(info, error))
-      return found;
+    auto &disk = DiskLookup::OfThread();
+    if (disk.only)
+      archives = archives.first(archives_read_);
+    if (!archives.empty()) {
+      info.binary_archives_for_lookup.set(archives.data());
+      info.num_binary_archives_for_lookup = archives.size();
+      info.fail_on_binary_archive_miss = true;
+      if (auto found = make(info, error))
+        return found;
+    }
+    disk.missed++;
     // the miss compiles without the archives, so not under the lock: a write waiting for it would hold every lookup
     // behind it for a whole compile (a shared lock waits while a whole one is waited for)
     lock.unlock();
@@ -908,12 +914,31 @@ public:
       ArchivePipeline(made, pipeline);
     return made;
   }
+  // a thread that asks what the next launch will find looks only in the shards that earlier launches wrote, and counts
+  // the pipelines that are in none (replay::Prebuild)
+  struct DiskLookup {
+    bool only = false;
+    uint32_t missed = 0;
+    static DiskLookup &
+    OfThread() {
+      static thread_local DiskLookup lookup;
+      return lookup;
+    }
+  };
   // the device's archive in shards, the last one added to, opened on a compile thread when the device is made; none
   // without a shader cache (ShaderCacheDirectory)
   virtual std::span<const obj_handle_t> PipelineArchives() = 0;
   // a pipeline made with keep_for_binary_archive, for the archive's thread to add, and the key of the D3D12 pipeline
   // it is made for (PipelineKey), recorded once its file is written (InArchive)
   virtual void ArchivePipeline(WMT::Object pipeline, const Sha1Digest &key) = 0;
+  // writes what was given to ArchivePipeline before this call. true when the archive's files hold every pipeline this
+  // process has given it
+  virtual bool FlushArchive() = 0;
+  // the archive's files that are written, which the next launch reads up to the first that is missing or damaged; none
+  // when the program has no archive
+  virtual std::optional<uint32_t> ArchiveFiles() = 0;
+  // a D3D12 pipeline's key, with what of the device's its Metal pipelines are made by beside its description
+  virtual Sha1Digest ArchiveKey(const Sha1Digest &key) = 0;
   // whether the archive holds a Metal pipeline made for a D3D12 pipeline of this key
   virtual bool InArchive(const Sha1Digest &key) = 0;
   // Metal's compile of a D3D12 pipeline of this key ahead of its first draw, on the compile threads, unless the
@@ -927,6 +952,10 @@ public:
   }
   // pipelines are looked up under it shared, and the archive is written under it whole
   mullion::shared_mutex archive_lock;
+  // the shards earlier launches wrote, the first of PipelineArchives
+  size_t archives_read_ = 0;
+  // whether the program has an archive, which may have no shard for a while: one is written, and Metal made no next
+  bool archive_kept_ = false;
   // Metal 4's flexible pipelines (MULLION_D3D12_FLEXIBLE=1 turns them on): one pipeline of each state but its targets'
   // formats, write masks and blending, compiled once while a pipeline holds it, and its specializations to those
   struct Flexible {

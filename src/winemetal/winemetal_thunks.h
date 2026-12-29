@@ -462,6 +462,12 @@ struct unixcall_mtlbinaryarchive_serialize {
   obj_handle_t ret_error;
 };
 
+struct unixcall_mtlbinaryarchive_add {
+  obj_handle_t archive;
+  obj_handle_t pipeline;
+  obj_handle_t ret_error;
+};
+
 struct unixcall_cache_alloc_init {
   struct WMTConstMemoryPointer path;
   uint64_t version;
