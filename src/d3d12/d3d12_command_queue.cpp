@@ -857,7 +857,7 @@ private:
     WMT::Reference<WMT::Buffer> sparse_mappings{};
     std::shared_ptr<Gate> gate{};
     std::shared_ptr<GPURecordChecks> records{};
-    HANDLE semaphore{};
+    LatencySemaphore semaphore{};
     std::function<void()> completed{};
     std::vector<std::tuple<WMT::Reference<WMT::Buffer>, std::span<const uint32_t>, bool>> omitted{};
     // the timestamp queries the command buffer samples: the device's counter sample buffer it holds until it
@@ -992,7 +992,7 @@ private:
           if (allocator)
             allocator->pending--;
         if (inflight.semaphore)
-          ReleaseSemaphore(inflight.semaphore, 1, nullptr);
+          ReleaseSemaphore(inflight.semaphore.get(), 1, nullptr);
         inflight = {};
         retired_.Reach(internal_seq);
         inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
@@ -1160,8 +1160,8 @@ private:
         inflight.completed();
       if (inflight.semaphore) {
         if (diag::profile)
-          diag::LatencyReleased(inflight.semaphore);
-        ReleaseSemaphore(inflight.semaphore, 1, nullptr);
+          diag::LatencyReleased(inflight.semaphore.get());
+        ReleaseSemaphore(inflight.semaphore.get(), 1, nullptr);
       }
 
       inflight = {};
@@ -2815,7 +2815,7 @@ public:
   HRESULT
   Present(
       IUnknown *swapchain, Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey view,
-      HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
+      const LatencySemaphore &latency, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
       std::vector<PresentCopy> copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded
   ) override {
     if (device_->NamesPasses()) {
@@ -2825,19 +2825,19 @@ public:
     auto state = presenter->synchronizeLayerProperties();
     state.layer_props.display_sync_enabled = after > 0;
     if (Holding() &&
-        Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, hLantecyWaitable, after,
+        Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, latency, after,
               id, number, state, previous = Com(previous), copies, scaler = Rc(scaler),
               upscaled = WMT::Reference<WMT::Texture>(upscaled), occluded] {
           // the application was told the frame is queued, so one with no command buffer gives its count back here
           if (FAILED(Commit(
-                  presenter, backbuffer.ptr(), view, state, hLantecyWaitable, after, id, number, previous.ptr(), copies,
+                  presenter, backbuffer.ptr(), view, state, latency, after, id, number, previous.ptr(), copies,
                   scaler.ptr(), upscaled, occluded
               )))
-            ReleaseSemaphore(hLantecyWaitable, 1, nullptr);
+            ReleaseSemaphore(latency.get(), 1, nullptr);
         }))
       return S_OK;
     return Commit(
-        presenter, backbuffer, view, state, hLantecyWaitable, after, id, number, previous, copies, scaler, upscaled,
+        presenter, backbuffer, view, state, latency, after, id, number, previous, copies, scaler, upscaled,
         occluded
     );
   }
@@ -2924,7 +2924,7 @@ public:
   HRESULT
   Commit(
       Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey shown, const Presenter::PresentState &state,
-      HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
+      const LatencySemaphore &latency, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
       const std::vector<PresentCopy> &copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded
   ) {
     Trace("Present");
@@ -2969,7 +2969,7 @@ public:
         DumpFrame(backbuffer, *scope.inflight, id, number);
         scope.inflight->settles = true;
       }
-      scope.inflight->semaphore = hLantecyWaitable;
+      scope.inflight->semaphore = latency;
       scope.inflight->presents = true;
       capture_.frame(device_->GetMTLDevice(), number + 1);
       return S_OK;
@@ -3021,7 +3021,7 @@ public:
       DumpFrame(backbuffer, *scope.inflight, id, number);
       scope.inflight->settles = true;
     }
-    scope.inflight->semaphore = hLantecyWaitable;
+    scope.inflight->semaphore = latency;
     scope.inflight->presents = true;
     // the work after this present is frame number + 1
     capture_.frame(device_->GetMTLDevice(), number + 1);

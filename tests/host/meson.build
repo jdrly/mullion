@@ -23,6 +23,10 @@ test('host_condition_variable', executable('host_condition_variable', 'condition
      include_directories : [mullion_native_include_path, include_directories('../../src/util')],
      dependencies : dependency('threads', native : true), override_options : ['cpp_std=c++20'], native : true),
      suite : 'host')
+# a frame on its way keeps its swap chain's semaphore (d3d12_latency.hpp), with Win32 faked
+test('host_latency_semaphore', executable('host_latency_semaphore', 'latency_semaphore.cpp',
+     include_directories : mullion_native_include_path, dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # a present waits a bounded time for a drawable, and the last release frees the presenter (mullion_presenter.hpp), with
 # the bridge faked as far as a present calls it: what else the source needs goes with its unused functions
 test('host_presenter', executable('host_presenter', 'presenter.cpp',
