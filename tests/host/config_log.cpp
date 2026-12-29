@@ -1,10 +1,13 @@
 // contract: players share their logs, so a path in one shows its last component at most, and never the user's name:
-// neither from the helpers (util_string.hpp) nor in any line the configuration writes, whether the path is a value or
-// the configuration file's own. the program still gets the value whole.
+// neither from the helpers (util_string.hpp, and unix/mullion_redact.h, which gives the same) nor in any line the
+// configuration writes, whether the path is a value or the configuration file's own. the program still gets the value
+// whole.
 #include "config/config.hpp"
 #include "log/log.hpp"
+#include "unix/mullion_redact.h"
 #include "util_env.hpp"
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -77,18 +80,31 @@ paths() {
       {"", ""},
       {" ", ""},
   };
-  for (auto [path, want] : cases)
+  for (auto [path, want] : cases) {
     expect(str::redactPath(path), want);
+    expect(WMTRedactPath(path).text, want);
+  }
+  expect(WMTRedactPath(nullptr).text, "");
+  // the bridge's has room for so much and shows nothing of what is longer
+  auto longest = "/Users/alice/" + std::string(kRedactedPathMax - 1 - strlen("/Users/alice/"), 'a');
+  expect(WMTRedactPath(longest.c_str()).text, str::redactPath(longest));
+  expect(WMTRedactPath((longest + "a").c_str()).text, "<redacted>");
 }
 
 static void
 texts() {
-  expect(str::redactText(R"(Error Domain=Archive Code=3 "no space at file:///Users/alice/A B/c.metallib" UserInfo={x})"),
-         R"(Error Domain=Archive Code=3 "no space at <redacted>)");
-  expect(str::redactText(R"(open 'Z:\Users\alice\c' failed)"), "open '<redacted>");
-  expect(str::redactText("/Users/alice/c is missing"), "<redacted>");
-  expect(str::redactText("Metal faulted"), "Metal faulted");
-  expect(str::redactText(""), "");
+  const std::pair<const char *, const char *> cases[] = {
+      {R"(Error Domain=Archive Code=3 "no space at file:///Users/alice/A B/c.metallib" UserInfo={x})",
+       R"(Error Domain=Archive Code=3 "no space at <redacted>)"},
+      {R"(open 'Z:\Users\alice\c' failed)", "open '<redacted>"},
+      {"/Users/alice/c is missing", "<redacted>"},
+      {"Metal faulted", "Metal faulted"},
+      {"", ""},
+  };
+  for (auto [text, want] : cases) {
+    expect(str::redactText(text), want);
+    expect(WMTRedactText(text).text, want);
+  }
 }
 
 int

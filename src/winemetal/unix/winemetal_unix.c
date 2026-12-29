@@ -23,6 +23,7 @@
 #include "mullion_heat_prof.h"
 #include "mullion_occlusion.h"
 #include "mullion_placement.h"
+#include "mullion_redact.h"
 #include "display_cache.h"
 
 typedef int NTSTATUS;
@@ -2020,10 +2021,10 @@ _MTLCaptureManager_startCapture(void *obj) {
   // a capture that does not start says why in <trace>.error.txt (and on stderr): Metal starts none without
   // MTL_CAPTURE_ENABLED=1 in the process's environment, or where the trace already exists
   if (![manager startCaptureWithDescriptor:desc error:&error]) {
-    NSString *why = [NSString stringWithFormat:@"Metal did not start the capture (trace documents supported: %d): %@\n",
+    NSString *why = [NSString stringWithFormat:@"Metal did not start the capture (trace documents supported: %d): %@",
                                                (int)[manager supportsDestination:desc.destination],
                                                error ? error.localizedDescription : @"no error given"];
-    fprintf(stderr, "mullion: %s", why.UTF8String);
+    fprintf(stderr, "mullion: %s\n", WMTRedactText(why.UTF8String).text);
     [why writeToFile:[path_str stringByAppendingString:@".error.txt"] atomically:YES encoding:NSUTF8StringEncoding
                error:nil];
   }
@@ -5917,7 +5918,8 @@ _WMTTraceWrite(void *obj) {
       [files moveItemAtPath:path toPath:previous error:nil];
       trace_file = directory.length ? fopen(path.fileSystemRepresentation, "w") : NULL;
       if (!trace_file)
-        fprintf(stderr, "mullion: trace log in '%s': %s\n", directory.UTF8String, strerror(errno));
+        fprintf(stderr, "mullion: trace log in '%s': %s\n", WMTRedactPath(directory.UTF8String).text,
+                strerror(errno));
       else {
         NSString *date = [NSDateFormatter localizedStringFromDate:[NSDate date]
                                                         dateStyle:NSDateFormatterShortStyle
@@ -5987,7 +5989,7 @@ _WMTFlightWrite(void *obj) {
     }
     fclose(file);
     fprintf(stderr, "mullion: flight record of %s in %s\n", (const char *)params->reason.ptr,
-            path.fileSystemRepresentation);
+            WMTRedactPath(path.UTF8String).text);
     return STATUS_SUCCESS;
   }
 }

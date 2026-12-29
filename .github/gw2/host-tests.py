@@ -48,6 +48,9 @@ PARTS = {
     "d3d11_parts": ["d3d11/d3d11_context_impl.cpp"],
     "d3d12_parts": ["d3d12/d3d12_command_queue.cpp", "d3d12/d3d12_device.hpp", "d3d12/d3d12_device.cpp",
                     "d3d12/d3d12_pipeline_graphics.cpp", "d3d12/d3d12_texture.cpp", "d3d12/d3d12_command_list.cpp"],
+    "log_paths_parts": ["winemetal/unix/cache.c", "winemetal/unix/winemetal_unix.c", "mullion/mullion_capture.cpp",
+                        "mullion/mullion_diag.hpp", "d3d12/d3d12_pipeline_graphics.cpp",
+                        "d3d12/d3d12_command_queue.cpp"],
     "metal4_parts": ["winemetal/unix/winemetal_unix.c"],
 }
 

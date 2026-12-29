@@ -13,9 +13,20 @@ test('host_app_profiles', executable('host_app_profiles', ['app_profiles.cpp', '
 # what the configuration logs has no folder of the user's in it (config.cpp, util_string.cpp)
 test('host_config_log', executable('host_config_log', ['config_log.cpp', '../../src/util/config/config.cpp',
                                    '../../src/util/util_string.cpp'],
-     include_directories : [mullion_native_include_path, include_directories('../../src/util')],
+     include_directories : [mullion_native_include_path, include_directories('../../src/util', '../../src/winemetal')],
      # log.hpp's, which only a Windows compiler knows
      cpp_args : ['-D__cdecl='], override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# nor has what the bridge, captures, profiles and dumps log
+log_paths_parts = custom_target(input : ['log_paths_parts.py', '../../src/winemetal/unix/cache.c',
+                                         '../../src/winemetal/unix/winemetal_unix.c',
+                                         '../../src/mullion/mullion_capture.cpp', '../../src/mullion/mullion_diag.hpp',
+                                         '../../src/d3d12/d3d12_pipeline_graphics.cpp',
+                                         '../../src/d3d12/d3d12_command_queue.cpp'],
+                                output : 'log_paths_parts.hpp',
+                                command : [find_program('python3', native : true), '-I', '@INPUT@', '@OUTPUT@'])
+test('host_log_paths', executable('host_log_paths', ['log_paths.cpp', log_paths_parts, '../../src/util/util_string.cpp'],
+     include_directories : [mullion_native_include_path, include_directories('../../src/util', '../../src/winemetal')],
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_window_placement', executable('host_window_placement', 'window_placement.cpp',
                                          include_directories : include_directories('../../src/winemetal'),
                                          override_options : ['cpp_std=c++20'], native : true), suite : 'host')
@@ -342,7 +353,8 @@ test('host_diag_profile', find_program('python3', native : true), args : files('
 test('host_diag_statistics', find_program('python3', native : true), args : files('diag_statistics.py'), suite : 'host')
 # a profile's snapshots of the GPU driver's statistics, read once a second on a thread of its own (mullion_diag.hpp),
 # with the bridge faked
-test('host_diag_background', executable('host_diag_background', 'diag_background.cpp',
+test('host_diag_background', executable('host_diag_background', ['diag_background.cpp',
+                                             '../../src/util/util_string.cpp'],
      include_directories : [mullion_native_include_path, include_directories('../../src/winemetal', '../../src/util')],
      # log.hpp's, which only a Windows compiler knows
      cpp_args : ['-D__cdecl=', '-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),

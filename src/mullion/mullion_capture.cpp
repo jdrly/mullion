@@ -85,7 +85,7 @@ struct Capture {
       trigger_path = "Z:" + trigger_path;
     }
     if (!trigger_path.empty())
-      WARN("Mullion capture: a capture starts when ", trigger_path, " appears");
+      WARN("Mullion capture: a capture starts when ", str::redactPath(trigger_path), " appears");
 #ifdef _WIN32
     if (auto key = env::getEnvVar("MULLION_CAPTURE_KEY"); !key.empty()) {
       if (ParseCaptureKey(key))
@@ -289,7 +289,7 @@ CaptureState::frame(WMT::Device device, uint64_t frame) {
     if (!directory.empty() && directory.back() != '/' && directory.back() != '\\')
       directory += '\\';
     auto fileUrl = env::getUnixPath(directory + env::getExeBaseName() + "_F." + std::to_string(frame) + filename);
-    WARN("A new capture of ", capture.frame_count, " frame(s) will be saved to ", fileUrl);
+    WARN("A new capture of ", capture.frame_count, " frame(s) will be saved to ", str::redactPath(fileUrl));
     info.output_url.set(fileUrl.c_str());
     WMT::CaptureManager::sharedCaptureManager().startCapture(info);
     break;
