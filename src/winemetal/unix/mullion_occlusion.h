@@ -48,6 +48,11 @@ static inline bool WMTOcclusionStateSet(struct WMTOcclusionState *s, bool occlud
   return prev;
 }
 
+// what macOS says of the window the state is of, which there may be none of; nothing once the state is released
+static inline void WMTOcclusionStateReport(struct WMTOcclusionState *s, bool has_window, bool visible) {
+  if (!WMT_OCCL_LOAD(&s->released)) WMTOcclusionStateSet(s, has_window && !visible);
+}
+
 static inline void WMTOcclusionStateRelease(struct WMTOcclusionState *s) {
   pthread_mutex_lock(&s->wake_mutex);
   WMT_OCCL_STORE(&s->released, true);
