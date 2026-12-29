@@ -105,6 +105,40 @@ FormatsAllow(MTLD3D12Device *Device, const D3D12_RESOURCE_DESC &Desc, std::span<
   return true;
 }
 
+// the zeros D3D12 makes a new committed resource of (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED lifts that), which Metal doesn't
+// promise: below Apple10 a new private compressed texture can read 0xffffffff before its first write, a depth of NaN
+// and a stencil of 255. done before the application has the texture, so no list or queue can come first. false when the
+// GPU did not do it
+static bool
+ZeroDepthStencil(MTLD3D12Device *Device, Texture *New) {
+  static auto &queue = *new WMT::Reference<WMT::CommandQueue>(Device->GetMTLDevice().newCommandQueue(4));
+  const auto planes = DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(New->pixelFormat())));
+  auto pool = WMT::MakeAutoreleasePool();
+  auto cmdbuf = queue.commandBuffer();
+  for (unsigned mip = 0; mip < New->miplevelCount(); mip++)
+    for (unsigned slice = 0; slice < New->arrayLength(); slice++) {
+      WMTRenderPassInfo info;
+      WMT::InitializeRenderPassInfo(info);
+      if (planes & D3D12_CLEAR_FLAG_DEPTH) {
+        info.depth.texture = New->current()->texture();
+        info.depth.store_action = WMTStoreActionStore;
+        info.depth.level = mip;
+        info.depth.slice = slice;
+        info.depth.clear_depth = 0.0f;
+      }
+      if (planes & D3D12_CLEAR_FLAG_STENCIL) {
+        info.stencil.texture = New->current()->texture();
+        info.stencil.store_action = WMTStoreActionStore;
+        info.stencil.level = mip;
+        info.stencil.slice = slice;
+      }
+      cmdbuf.renderCommandEncoder(info).endEncoding();
+    }
+  cmdbuf.commit();
+  cmdbuf.waitUntilCompleted();
+  return cmdbuf.status() == WMTCommandBufferStatusCompleted;
+}
+
 HRESULT
 PopulateWMTTextureInfo(
     MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane,
@@ -637,16 +671,17 @@ public:
         return FAIL(E_INVALIDARG);
       Flags<TextureAllocationFlag> flags = {};
       // a committed texture the CPU never reaches is private: Metal keeps its contents compressed from the start, where
-      // a shared texture is so only once the GPU writes it (a placed texture has its heap's storage mode). below Apple9
-      // a new private compressed texture reads sentinel texels before its first write, not zeros: a committed one that
-      // must be zeroed stays shared there, unless uncompressed, lossy or shared across processes (private only)
+      // a shared texture is so only once the GPU writes it (a placed texture has its heap's storage mode). below
+      // Apple10 a new private compressed texture reads sentinel texels before its first write, not zeros: a committed
+      // one that must be zeroed stays shared there, unless uncompressed, lossy or shared across processes (private
+      // only)
       WMTTextureInfo private_info = texture_info;
       private_info.options = WMTResourceStorageModePrivate;
       const bool zeroed_compressed_private =
           !pHeap && !pTexture && !(HeapFlags & (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED | D3D12_HEAP_FLAG_SHARED)) &&
           !(texture_info.usage & WMTTextureUsagePixelFormatView) &&
           !memory::Lossy(device_->GetMTLDevice(), private_info) &&
-          !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+          !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
       if ((!pHeap && !pTexture && !IsCpuVisibleHeap(pHeapProps) && !zeroed_compressed_private) ||
           (pHeap && pHeap->private_storage))
         flags.set(TextureAllocationFlag::CpuInvisible);
@@ -683,13 +718,10 @@ public:
       adopted.handle = pTexture ? pTexture->texture : NULL_OBJECT_HANDLE;
       static const bool pooling = env::getEnvVar("MULLION_D3D12_TEXTURE_POOL") != "0";
       // a small texture's memory is the kernel's to wire quickly, and Metal suballocates it where the device's count
-      // shows nothing: only textures of 256 KiB and more are pooled. committed RTs and DSVs without CREATE_NOT_ZEROED
-      // are also pooled and lazily zeroed if read before a full clear or discard
-      const bool target =
-          desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+      // shows nothing: only textures of 256 KiB and more are pooled
       bool pooled = pooling && poolable_ && !pHeap && !Reserved && !pTexture && planes == 1 &&
                           flags.test(TextureAllocationFlag::CpuInvisible) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED) &&
-                          ((HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) || target) &&
+                          (HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) &&
                           !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
       pooled = pooled && device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info).size >= kPooledTextureSize;
       uint64_t reused_size = 0;
@@ -702,8 +734,6 @@ public:
       if (reused) {
         std::vector<TextureViewRef> retired;
         storage->rename(std::move(reused), retired);
-        if (!(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED))
-          storage->needs_zero.store(true, std::memory_order_release);
         // a capture names it by its new owner, or by none
         LabelForCapture(storage->current()->texture().handle, L"");
       } else
@@ -711,6 +741,9 @@ public:
                                                  {})
                         : pHeap ? storage->allocate(flags, pHeap->heap, offset) : storage->allocate(flags));
       if (!storage->current()->texture())
+        return FAIL(E_OUTOFMEMORY);
+      if (!pHeap && !pTexture && !Reserved && !(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) &&
+          (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !ZeroDepthStencil(device_, storage.ptr()))
         return FAIL(E_OUTOFMEMORY);
       if (pooled) {
         // a reused allocation keeps the size it was counted at

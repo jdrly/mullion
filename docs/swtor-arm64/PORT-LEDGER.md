@@ -47,25 +47,19 @@ Direct3D 12. For a change to the shared code the last column has its disposition
 | `567a8db6` | What a copy or dispatch writes after a discard, in the pass open at it, is loaded | ported `567a8db6`, without its lines for `4b457e19`, which isn't here | not needed: Direct3D 12 alone |
 | `b5423448`, `1d589083` | GPU tests of the discards above | ported `b5423448`, `1d589083` | not needed: Direct3D 12 alone |
 | `7b04df73` | A lookup finds a shader whose write to the store is still queued | ported `7b04df73`, below | owed: not filed |
-| `6940ef6b` | Zeroes a reused render target before a clear of part of it | owed: not filed, with `9a0e1c80` | not needed: Direct3D 12 alone |
-| `9a0e1c80` | The first list to run zeroes a reused render target, not the first recorded | owed: not filed, below | not needed: Direct3D 12 alone |
+| `6940ef6b` | Zeroes a reused render target before a clear of part of it | not needed: no such target takes a released one's memory here, below | not needed: Direct3D 12 alone |
+| `9a0e1c80` | The first list to run zeroes a reused render target, not the first recorded | not needed: as for `6940ef6b` | not needed: Direct3D 12 alone |
 | `65a69e92` | One Metal pipeline for each set of targets a Direct3D 12 pipeline writes | owed: not filed, below | not needed: Direct3D 12 alone |
 
-**`6940ef6b` and `9a0e1c80` need a pull request of their own, with a GPU run.**
+**`6940ef6b` and `9a0e1c80` repair something this branch no longer does.** A committed render target or depth buffer that
+must start as zeros could take a released one's memory, and was zeroed while lists were recorded, in an order that need
+not be the one they run in. `9a0e1c80` moves that to the queue. Here such a texture gets memory of its own instead, so
+there is nothing to order. The price is a new allocation each time one is made again.
 
-- `6940ef6b` alone moves the zeroing before a clear of one plane. The mark that asks for it stays on a texture whose
-  draws went to one mip or layer of several, or to a target its pass began by discarding. A stencil clear would then end
-  the open pass and wipe the depth just drawn, where today it stays in the pass. `9a0e1c80` is what takes the mark at
-  those draws.
-- `9a0e1c80` moves the zeroing from recording to the queue. Its code there is written for the submissions of `fa71c767`
-  and `86cb6853`, which aren't here: this branch's queue commits plain lists of passes. It also makes the queue wait
-  for an open `Wait` before it commits a list that uses such a texture, and the client ends itself after a stall of
-  300 ms. Only its GPU test shows that the order is right.
-
-**`65a69e92` needs one too.** It makes the pipelines of mixed passes with Metal 4's compiler while the queue is Metal 3's,
-which is what SWTOR runs on, and its limits come from measurements on an M5 Max. It is a matter of speed, not of
-correctness. It also changes `winemetal.h`, which the converter includes, so the codegen id would change and every
-shader convert again.
+**`65a69e92` needs a pull request of its own, with a GPU run.** It makes the pipelines of mixed passes with Metal 4's
+compiler while the queue is Metal 3's, which is what SWTOR runs on, and its limits come from measurements on an M5 Max.
+It is a matter of speed, not of correctness. It also changes `winemetal.h`, which the converter includes, so the codegen
+id would change and every shader convert again.
 
 ## The codegen id
 

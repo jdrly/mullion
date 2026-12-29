@@ -24,19 +24,25 @@ expect(bool ok, const char *app, const char *option, const char *what) {
 
 int
 main() {
-  const char *options[] = {"d3d12.metal4", "d3d12.raytracing", "d3d12.reportUMA"};
+  const struct {
+    const char *name;
+    bool value;
+  } options[] = {
+      {"d3d12.metal4", false}, {"d3d12.raytracing", false}, {"d3d12.reportUMA", false}, {"d3d12.fixedSamplers", true}
+  };
   for (auto app : {R"(C:\Games\SWTOR\swtor\retailclient\swtor_RC2.exe)", R"(Z:\swtor\SWTOR_rc2.EXE)"})
-    for (auto option : options) {
-      expect(!Config::getAppConfig(app).getOption<bool>(option, true), app, option, "is not off");
+    for (auto [option, value] : options) {
+      expect(Config::getAppConfig(app).getOption<bool>(option, !value) == value, app, option,
+             value ? "is not on" : "is not off");
       Config user;
-      user.setOption(option, "True");
+      user.setOption(option, value ? "False" : "True");
       user.merge(Config::getAppConfig(app));
-      expect(user.getOption<bool>(option, false), app, option, "is not the user's");
+      expect(user.getOption<bool>(option, value) != value, app, option, "is not the user's");
     }
   for (auto app : {R"(C:\Guild Wars 2\Gw2-64.exe)", R"(C:\swtor\swtor.exe)", R"(C:\swtor\my_swtor_RC2.exe)",
                    R"(C:\swtor\swtor_RC2xexe)", R"(C:\swtor\swtor_RC2.exe.bak)", R"(C:\swtor_RC2.exe\launcher.exe)",
                    R"(C:\Games\helldivers2.exe)"})
-    for (auto option : options) {
+    for (auto [option, value] : options) {
       auto config = Config::getAppConfig(app);
       // unset: each caller's own default comes back
       expect(config.getOption<bool>(option, true) && !config.getOption<bool>(option, false), app, option, "is set");

@@ -17,11 +17,12 @@ handles need 64 bits, so `i386-windows/` has only the Direct3D 10 and 11 files. 
 **`swtor_RC2.exe` has a built-in profile** (`src/util/config/config.cpp`). No other program gets it, which
 `tests/host/app_profiles.cpp` checks:
 
-| Option | Why it is `False` |
-|---|---|
-| `d3d12.metal4` | Direct3D 12 stays on Metal 3 until testers on an M2 and M3 have run it on Metal 4 |
-| `d3d12.raytracing` | The default I settled on in `swtor-on-mac`. The device then reports feature level 12_1 |
-| `d3d12.reportUMA` | The default I settled on in `swtor-on-mac`. It also gives custom heaps the memory pool of a discrete GPU |
+| Option | Value | Why |
+|---|---|---|
+| `d3d12.metal4` | `False` | Direct3D 12 stays on Metal 3 until testers on an M2 and M3 have run it on Metal 4 |
+| `d3d12.raytracing` | `False` | The default I settled on in `swtor-on-mac`. The device then reports feature level 12_1 |
+| `d3d12.reportUMA` | `False` | The default I settled on in `swtor-on-mac`. It also gives custom heaps the memory pool of a discrete GPU |
+| `d3d12.fixedSamplers` | `True` | Pipelines emulate for a sampler only what one written so far needs, also where a root signature says samplers may change late. The GPU has less to do, and pipelines compile faster. `mullion.conf` says what it relies on |
 
 A line in `mullion.conf` or `MULLION_CONFIG` wins over the profile, and upstream's variables `MULLION_D3D12_METAL4`,
 `MULLION_D3D12_RAYTRACING` and `MULLION_D3D12_UMA` win over both. To try Metal 4: `MULLION_D3D12_METAL4=1`.
@@ -30,6 +31,14 @@ A line in `mullion.conf` or `MULLION_CONFIG` wins over the profile, and upstream
 ID macOS gives anew at every start, so each restart lost every converted shader. It is named by its model now, upstream's
 `86f1be23`. Pipeline archives and libraries have `ShaderCacheVersion()` in place of `AIRCONV_VERSION`, so where
 `docs/gw2/README.md` says the archives are still named by `AIRCONV_VERSION`, that is `gw2-on-mac`.
+
+**The depth bounds test runs only for a range that can reject something.** GPUs before Apple10 have no such test, and
+Mullion runs a kernel over the depth buffer in its place. For [0, 1], the range a list starts with, it doesn't any more.
+
+**A new committed render target or depth buffer starts as zeros of its own.** It never takes the memory of a released one
+unless it is made with `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`. Depth buffers are cleared on the GPU before the client gets
+them. A color texture that Metal would compress stays in shared memory on every GPU before Apple10, where Metal's own
+new private memory can show as magenta.
 
 **A frame held behind a fence gives its latency count back** when it gets no command buffer, which can happen on
 Metal 4 once the device is lost.
@@ -58,7 +67,7 @@ no clock read, and one call into the bridge for the whole process.
 
 [ADR 0002](../gw2/adr/0002-no-gw2-switches.md) holds: the built files read no `MULLION_*` variable that upstream's
 `f75e0684` doesn't have, and `.github/gw2/switches.py` fails the build otherwise. With Direct3D 12 built, that covers
-its variables too. The three options above are lines of the configuration, not variables.
+its variables too. The four options above are lines of the configuration, not variables.
 
 ## The build
 

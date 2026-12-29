@@ -1,0 +1,12 @@
+# tests the range of [0, 1] too, which drops what is drawn over a depth buffer nothing has written
+# family 9
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1319,7 +1319,6 @@ public:
+     // in has them for this range and nothing has written depth since. the default range, all of [0, 1], tests nothing,
+     // as Metal's own test does not there: every depth is in it, and one nothing has written yet must not fail
+     bool bounds_tested = pso_graphics_->depth_bounds_emulated && pso_graphics_->dsv_mask && dsv.Texture &&
+-                         !(depth_bounds_[0] <= 0.0f && depth_bounds_[1] >= 1.0f) &&
+                          (DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)) & 1);
+     bool bounds_found = false;
+     if (bounds_tested && depth_bounds_[0] > depth_bounds_[1])

@@ -1377,6 +1377,10 @@ bool PopulateWMTSamplerInfo(
     WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLER_DESC const &Desc, bool IntegerBorder = false
 );
 
+// d3d12.fixedSamplers (mullion.conf): the application writes a sampler that needs an emulation before it records what
+// reads it, and no shader of it gives a bias of its own to an anisotropic sampler
+bool FixedSamplers();
+
 // the device's sampler of a description, made when the device has none: Metal's sampler states, and what a shader
 // reads beside them. E_OUTOFMEMORY when Metal makes none
 HRESULT GetSampler(
