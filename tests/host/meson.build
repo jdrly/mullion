@@ -36,6 +36,31 @@ test('host_presenter', executable('host_presenter', 'presenter.cpp',
      cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers', '-fno-sanitize=vptr'],
      link_args : ['-Wl,-dead_strip'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# what Direct3D 12's queue and device do with work that never runs, which only a Windows compiler takes whole
+d3d12_parts = custom_target(input : ['d3d12_parts.py', '../../src/d3d12/d3d12_command_queue.cpp',
+                                     '../../src/d3d12/d3d12_device.hpp', '../../src/d3d12/d3d12_device.cpp'],
+                            output : 'd3d12_parts.hpp',
+                            command : [find_program('python3', native : true), '-I', '@INPUT@', '@OUTPUT@'])
+test('host_queue_ends', executable('host_queue_ends', ['queue_ends.cpp', d3d12_parts],
+     include_directories : [mullion_native_include_path, include_directories('../../src/util')],
+     cpp_args : ['-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# what a Metal 4 command buffer leaves for the next (winemetal_unix.c), whose Objective-C only Apple's compiler takes
+metal4_parts = custom_target(input : ['metal4_parts.py', '../../src/winemetal/unix/winemetal_unix.c'],
+                             output : 'metal4_parts.hpp',
+                             command : [find_program('python3', native : true), '-I', '@INPUT@', '@OUTPUT@'])
+test('host_metal4_buffers', executable('host_metal4_buffers', ['metal4_buffers.cpp', metal4_parts],
+     include_directories : include_directories('../../src/winemetal'),
+     # of what is left out of its functions
+     cpp_args : ['-Wno-missing-field-initializers', '-Wno-unused-variable', '-Wno-unused-but-set-variable'],
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# Direct3D 12's passes share no name with mullion_context.hpp's (d3d12_command_encoder.hpp)
+test('host_pass_types', executable('host_pass_types', 'pass_types.cpp',
+     include_directories : [mullion_include_path, mullion_native_include_path,
+                            include_directories('../../src/mullion', '../../src/winemetal', '../../src/util')],
+     # log.hpp's, which only a Windows compiler knows; vptr checks would name types of the functions that go
+     cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers', '-fno-sanitize=vptr'],
+     link_args : ['-Wl,-dead_strip'], override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # which waits for a fence are warned of, and when (d3d12_outstanding_waits.hpp)
 test('host_outstanding_waits', executable('host_outstanding_waits', 'outstanding_waits.cpp',
      dependencies : dependency('threads', native : true), override_options : ['cpp_std=c++20'], native : true),

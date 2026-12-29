@@ -26,6 +26,15 @@
 
 namespace mullion {
 
+class MTLD3D12QueryHeap;
+struct AccelerationStructure;
+struct AccelerationStructureInputs;
+struct IndirectRenderCommandData;
+
+// mullion_context.hpp has passes of these names, and its objects are in this DLL too: two types of one name share their
+// implicit functions, and the linker keeps one of each (~RenderEncoderData)
+inline namespace d3d12 {
+
 enum class EncoderType {
   Null,
   Clear,
@@ -45,8 +54,6 @@ enum class EncoderType {
 };
 // how many kinds there are: the last one's number and one
 constexpr size_t kEncoderTypes = size_t(EncoderType::Upscale) + 1;
-
-class MTLD3D12QueryHeap;
 
 struct Stamp {
   MTLD3D12QueryHeap *heap;
@@ -197,8 +204,6 @@ struct ComputePartsEncoderData : ComputeEncoderData {
   const D3D12_DISPATCH_ARGUMENTS *indirect = nullptr;
   uint64_t at_once;
 };
-struct AccelerationStructure;
-struct AccelerationStructureInputs;
 
 // a build or a copy fills a structure when the queue gets to it: its inputs are then `kept`, or those `from` has
 struct AccelerationStructureFilled {
@@ -268,4 +273,5 @@ struct ResolveTimestampsData : EncoderData {
   uint64_t dst_offset;
 };
 
+} // namespace d3d12
 }; // namespace mullion

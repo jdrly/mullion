@@ -37,7 +37,8 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
 #endif
   drawables_ = std::make_shared<Drawables>();
   drawables_->layer = layer_;
-  mullion::thread([drawables = drawables_] { Drawables::Run(drawables); }).detach();
+  // a thread's closure stays (ThreadFn), so it gives away what it holds
+  mullion::thread([drawables = drawables_]() mutable { Drawables::Run(std::move(drawables)); }).detach();
 }
 
 Presenter::~Presenter() {
@@ -49,7 +50,7 @@ Presenter::~Presenter() {
 }
 
 void
-Presenter::Drawables::Run(const std::shared_ptr<Drawables> &self) {
+Presenter::Drawables::Run(std::shared_ptr<Drawables> self) {
   env::setThreadName("mullion-drawable-thread");
   std::unique_lock lock(self->mutex);
   for (;;) {
@@ -73,9 +74,6 @@ Presenter::Drawables::Run(const std::shared_ptr<Drawables> &self) {
     self->state = Answered;
     self->changed.notify_all();
   }
-  // a thread's closure stays (ThreadFn): what it holds does not
-  self->drawable = nullptr;
-  self->layer = nullptr;
 }
 
 WMT::Reference<WMT::MetalDrawable>
@@ -373,6 +371,10 @@ template WMT::Reference<WMT::MetalDrawable> Presenter::encodeCommands(
 
 void
 Presenter::drawToWindow(double after) {
+  // a frame its layer had no drawable for was dropped, and there is no other to pace: a wait here only holds up the
+  // completions behind it
+  if (layer_)
+    return;
   std::this_thread::sleep_until(window_last_draw_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                                         std::chrono::duration<double>(after)
                                                     ));

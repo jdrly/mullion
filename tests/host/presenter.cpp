@@ -153,6 +153,11 @@ MTLCommandEncoder_endEncoding(obj_handle_t) {}
 // a frame that reaches a window through GDI, and a labelled one, which are none of these
 #define UNUSED                                                                                                         \
   { std::abort(); }
+BOOL GetClientRect(HWND, RECT *) UNUSED
+HDC GetDCEx(HWND, void *, DWORD) UNUSED
+int ReleaseDC(HWND, HDC) UNUSED
+int SetStretchBltMode(HDC, int) UNUSED
+int StretchDIBits(HDC, int, int, int, int, int, int, int, int, const void *, const BITMAPINFO *, UINT, DWORD) UNUSED
 obj_handle_t MTLDevice_newTexture(obj_handle_t, WMTTextureInfo *) UNUSED
 obj_handle_t MTLDevice_newBuffer(obj_handle_t, WMTBufferInfo *) UNUSED
 obj_handle_t MTLCommandBuffer_blitCommandEncoder(obj_handle_t) UNUSED
@@ -240,6 +245,11 @@ main() {
     for (int i = 0; i < 5; i++)
       EXPECT(!frames.Present() && frames.took >= 25ms);
     EXPECT(Asked() == 21 && counted == 20);
+    // nor does what a queue runs once such a frame's work is done wait a sync interval for each of them
+    auto done = Clock::now();
+    for (int i = 0; i < 3; i++)
+      frames.presenter->drawToWindow(1);
+    EXPECT(Clock::now() - done < kDeadline);
 
     // it comes after all: the next frame shows it, and the one after asks again
     Hold(false), Until(false);

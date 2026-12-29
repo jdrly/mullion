@@ -39,8 +39,15 @@ host_metal_target
 THREADED = set("""
 host_residency host_metal4 host_display_cache host_window_occlusion host_outstanding_waits host_heat_prof host_cache_write
 host_encoder_relation host_resource_initializer host_diag_background host_allocation_refs
-host_condition_variable host_latency_semaphore host_presenter
+host_condition_variable host_latency_semaphore host_presenter host_queue_ends
 """.split())
+
+# meson.build's custom targets: the headers the scripts of these names write, and what of src/ they read
+PARTS = {
+    "d3d11_parts": ["d3d11/d3d11_context_impl.cpp"],
+    "d3d12_parts": ["d3d12/d3d12_command_queue.cpp", "d3d12/d3d12_device.hpp", "d3d12/d3d12_device.cpp"],
+    "metal4_parts": ["winemetal/unix/winemetal_unix.c"],
+}
 
 # macOS's commands that tests/run.py asks for the machine: free memory, the pressure's level (1 is normal), names.
 # footprint's answer names no process, so the tests running take no memory
@@ -156,9 +163,10 @@ def main():
         sys.exit("no tests to run")
     print(f"not run: {' '.join(sorted(set(tests) - set(chosen)))}", flush=True)
     with tempfile.TemporaryDirectory(prefix="host-tests-") as build:
-        subprocess.run([sys.executable, "-I", os.path.join(HOST, "d3d11_parts.py"),
-                        os.path.join(ROOT, "src/d3d11/d3d11_context_impl.cpp"), os.path.join(build, "d3d11_parts.hpp")],
-                       check=True)
+        for parts, sources in PARTS.items():
+            subprocess.run([sys.executable, "-I", os.path.join(HOST, parts + ".py"),
+                            *(os.path.join(ROOT, "src", f) for f in sources), os.path.join(build, parts + ".hpp")],
+                           check=True)
         for command in "sysctl", "sw_vers", "footprint":
             with open(os.path.join(build, command), "w", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o755)) as f:
                 f.write(MACOS)
