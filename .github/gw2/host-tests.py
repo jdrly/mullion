@@ -39,6 +39,7 @@ host_metal_target
 THREADED = set("""
 host_residency host_metal4 host_display_cache host_window_occlusion host_outstanding_waits host_heat_prof host_cache_write
 host_encoder_relation host_resource_initializer host_diag_background host_allocation_refs
+host_condition_variable host_latency_semaphore host_presenter
 """.split())
 
 # macOS's commands that tests/run.py asks for the machine: free memory, the pressure's level (1 is normal), names.

@@ -38,9 +38,14 @@ Metal 4 once the device is lost.
 value the fence has, the time and the number of waits. The client ends itself after 300 ms, so a warning at the fence's
 arrival would never be written. It covers `ID3D12Fence::SetEventOnCompletion`, with an event or without.
 
+**A frame without a drawable is dropped, and never holds up a fence.** macOS can keep a drawable back for a second while
+a window leaves the screen, and the client ends itself when a fence is 300 ms late. Each swap chain asks for its
+drawables on a thread of its own: a present waits up to 100 ms for one, and up to 33 ms more while an older request is
+still open. A drawable that comes late shows the next frame it fits. Direct3D 11 presents through the same code.
+
 **A window nobody sees presents slower**: Present waits 33 ms for a covered window and 100 ms for a minimized one,
-where it waited for one refresh. It goes on as soon as macOS shows the window again. A window that is seen is never
-slowed, focused or not. Direct3D 11 has the same waits here.
+where it waited for one refresh. It goes on as soon as macOS shows the window again, which the bridge also watches for
+`winemac.drv`'s own views. A window that is seen is never slowed, focused or not. Direct3D 11 has the same waits here.
 
 **MetalFX upscaling pauses while there is nothing to upscale.** With `d3d12.metalSpatialUpscale` on, a window no larger
 than its buffers has no scaler and no upscaled texture, and gets both again within 16 frames of growing.

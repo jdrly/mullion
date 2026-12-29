@@ -142,6 +142,30 @@ int main() {
     WMTOcclusionStateDestroy(&s);
   }
 
+  // 5. What macOS says of a view's window: hidden, no window, seen, and nothing after the release.
+  {
+    WMTOcclusionState s;
+    WMTOcclusionStateInit(&s);
+    WMTOcclusionStateReport(&s, true, true);
+    check("report_seen", !WMTOcclusionStateIsOccluded(&s));
+    WMTOcclusionStateReport(&s, true, false);
+    check("report_hidden", WMTOcclusionStateIsOccluded(&s) && !WMTOcclusionStateWaitUntilVisible(&s, 0));
+    WMTOcclusionStateReport(&s, false, false);
+    check("report_no_window", !WMTOcclusionStateIsOccluded(&s));
+    WMTOcclusionStateReport(&s, true, false);
+    std::atomic<bool> seen{false};
+    std::thread presenting([&] { seen = WMTOcclusionStateWaitUntilVisible(&s, 20000); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    auto t0 = Clock::now();
+    WMTOcclusionStateReport(&s, true, true);
+    presenting.join();
+    check("report_wakes", seen && ms_since(t0) < 5000);
+    WMTOcclusionStateRelease(&s);
+    WMTOcclusionStateReport(&s, true, false);
+    check("report_released", !WMTOcclusionStateIsOccluded(&s));
+    WMTOcclusionStateDestroy(&s);
+  }
+
   if (failures) return 1;
   std::puts("window_occlusion: all cases passed");
   return 0;

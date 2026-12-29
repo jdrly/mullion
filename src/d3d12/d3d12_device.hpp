@@ -22,6 +22,7 @@
 #include "d3d12_deferred_pipeline.hpp"
 #include "d3d12_descriptor_heap.hpp"
 #include "d3d12_device_interfaces.hpp"
+#include "d3d12_latency.hpp"
 #include "d3d12_recording_arena.hpp"
 #include "dxgi1_2.h"
 #include "dxgi_interfaces.h"
@@ -168,12 +169,13 @@ extern const std::string dump_frames;
 
 class MTLD3D12CommandQueue : public ID3D12CommandQueue {
 public:
+  // `latency`, the swap chain's semaphore, is given a count when the frame is done: the frame keeps its handle open.
   // `swapchain` owns the presenter and what it draws with: a present the queue holds back keeps it. `copies` take
   // `previous` onto every slice of `backbuffer` first; `view` of it is shown, upscaled into `upscaled` by `scaler`
   // (MetalFX) where they are given
   virtual HRESULT Present(
       IUnknown *swapchain, Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey view,
-      HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous = nullptr,
+      const LatencySemaphore &latency, double after, uint64_t id, uint64_t number, ID3D12Resource *previous = nullptr,
       std::vector<PresentCopy> copies = {}, SpatialScaler *scaler = nullptr, WMT::Texture upscaled = {},
       bool occluded = false
   ) = 0;

@@ -139,7 +139,7 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IMTLDXGISwapChain, MTLD3
   SwapChainSettings settings_;
   D3D12_RESOURCE_DESC backbuffer_desc_;
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
-  HANDLE present_semaphore_;
+  LatencySemaphore present_semaphore_;
   // Presents that went ahead without a frame's count (PresentFrame)
   uint32_t latency_owed_ = 0;
   std::unique_ptr<CpuFence> frame_latency_fence_;
@@ -245,8 +245,7 @@ public:
     // the semaphore's most (PresentFrame takes it back)
     bool waitable = desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     frame_latency = waitable ? kSwapchainLatency : kPresentLatency;
-    present_semaphore_ =
-        CreateSemaphore(nullptr, frame_latency, waitable ? DXGI_MAX_SWAP_CHAIN_BUFFERS : LONG_MAX, nullptr);
+    present_semaphore_ = MakeLatencySemaphore(frame_latency, waitable ? DXGI_MAX_SWAP_CHAIN_BUFFERS : LONG_MAX);
 
     if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
       frame_latency_fence_ = std::make_unique<CpuFence>();
@@ -295,8 +294,7 @@ public:
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
     if (diag::profile)
-      diag::LatencyClosed(present_semaphore_);
-    CloseHandle(present_semaphore_);
+      diag::LatencyClosed(present_semaphore_.get());
   };
 
   HRESULT
@@ -971,14 +969,14 @@ public:
     bool took = false;
     if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
       // the counts of frames that went ahead without one: taken back as their frames give them
-      while (latency_owed_ && WaitForSingleObject(present_semaphore_, 0) == WAIT_OBJECT_0)
+      while (latency_owed_ && WaitForSingleObject(present_semaphore_.get(), 0) == WAIT_OBJECT_0)
         latency_owed_--;
       auto held = [&] {
         return queue_->HoldsWork() || (presentation_queue_ && presentation_queue_->HoldsWork()) ||
                (!present_queues_.empty() && static_cast<MTLD3D12CommandQueue *>(present_queues_[current_buffer_].queue.ptr())->HoldsWork());
       };
       for (uint64_t start = GetTickCount64(), held_since = 0;;) {
-        if (WaitForSingleObject(present_semaphore_, 4) == WAIT_OBJECT_0) {
+        if (WaitForSingleObject(present_semaphore_.get(), 4) == WAIT_OBJECT_0) {
           took = true;
           break;
         }
@@ -990,13 +988,13 @@ public:
         }
       }
       if (took && diag::profile)
-        diag::LatencyTaken(present_semaphore_);
+        diag::LatencyTaken(present_semaphore_.get());
     }
     // a frame the queue did not take never gives its count back
     bool queued = false;
     auto unqueued = [&](HRESULT result) {
       if (took && !queued)
-        ReleaseSemaphore(present_semaphore_, 1, nullptr);
+        ReleaseSemaphore(present_semaphore_.get(), 1, nullptr);
       return result;
     };
     // a window the picture keeps its size in may have another size by now
@@ -1064,7 +1062,7 @@ public:
     }
     if (began) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
-      diag::LatencyPresented(present_semaphore_);
+      diag::LatencyPresented(present_semaphore_.get());
     }
 
     return hr;
@@ -1134,8 +1132,8 @@ public:
     }
     if (max_latency > frame_latency) {
       if (diag::profile)
-        diag::LatencyReleased(present_semaphore_);
-      ReleaseSemaphore(present_semaphore_, max_latency - frame_latency, nullptr);
+        diag::LatencyReleased(present_semaphore_.get());
+      ReleaseSemaphore(present_semaphore_.get(), max_latency - frame_latency, nullptr);
     }
     frame_latency = max_latency;
 
@@ -1161,11 +1159,13 @@ public:
     HANDLE result = nullptr;
     HANDLE processHandle = GetCurrentProcess();
 
-    if (!DuplicateHandle(processHandle, present_semaphore_, processHandle, &result, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+    if (!DuplicateHandle(
+            processHandle, present_semaphore_.get(), processHandle, &result, 0, FALSE, DUPLICATE_SAME_ACCESS
+        )) {
       return nullptr;
     }
     if (diag::profile)
-      diag::LatencyTaken(present_semaphore_);
+      diag::LatencyTaken(present_semaphore_.get());
 
     return result;
   };

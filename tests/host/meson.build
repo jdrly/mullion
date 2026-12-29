@@ -18,6 +18,24 @@ test('host_display_cache', executable('host_display_cache', 'display_cache.cpp',
 test('host_window_occlusion', executable('host_window_occlusion', 'window_occlusion.cpp',
                                          include_directories : include_directories('../../src/winemetal'),
                                          override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# a timed wait ends at its time and not at a wakeup before (thread.hpp's Windows branch), with Win32 faked
+test('host_condition_variable', executable('host_condition_variable', 'condition_variable.cpp',
+     include_directories : [mullion_native_include_path, include_directories('../../src/util')],
+     dependencies : dependency('threads', native : true), override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host')
+# a frame on its way keeps its swap chain's semaphore (d3d12_latency.hpp), with Win32 faked
+test('host_latency_semaphore', executable('host_latency_semaphore', 'latency_semaphore.cpp',
+     include_directories : mullion_native_include_path, dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# a present waits a bounded time for a drawable, and the last release frees the presenter (mullion_presenter.hpp), with
+# the bridge faked as far as a present calls it: what else the source needs goes with its unused functions
+test('host_presenter', executable('host_presenter', 'presenter.cpp',
+     include_directories : [mullion_include_path, mullion_native_include_path,
+                            include_directories('../../src/mullion', '../../src/winemetal', '../../src/util')],
+     # log.hpp's, which only a Windows compiler knows; vptr checks would name types of the functions that go
+     cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers', '-fno-sanitize=vptr'],
+     link_args : ['-Wl,-dead_strip'], dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # which waits for a fence are warned of, and when (d3d12_outstanding_waits.hpp)
 test('host_outstanding_waits', executable('host_outstanding_waits', 'outstanding_waits.cpp',
      dependencies : dependency('threads', native : true), override_options : ['cpp_std=c++20'], native : true),
