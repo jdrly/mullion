@@ -151,7 +151,7 @@ private:
     WMTColorSpace colorspace;
     WMT::Reference<WMT::MetalDrawable> drawable;
 
-    static void Run(const std::shared_ptr<Drawables> &self);
+    static void Run(std::shared_ptr<Drawables> self);
     WMT::Reference<WMT::MetalDrawable> Next(const PresentState &state);
   };
   std::shared_ptr<Drawables> drawables_;

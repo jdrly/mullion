@@ -6274,6 +6274,8 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   struct WMTMetal4BindingCounts bindings;
   struct WMTMetal4Feedback feedback;
   bool finished;
+  // its commands have begun and are yet to end
+  bool begun;
   dispatch_group_t feedback_ready;
   id<MTLDrawable> drawable;
   id<MTLEvent> wait_event;
@@ -6313,6 +6315,9 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
   bool overlaps;
   // the pass copied or filled: a timestamp written after that alone is not after it (metal4_stamp_after_blits)
   bool blits;
+  // a pipeline is set. one that could not be built is set as none: the draws and dispatches after it are left out
+  // until another is set, in whichever call they come (Presenter::encodeCommands makes a call for each command)
+  bool pipeline;
 }
 @end
 
@@ -6378,6 +6383,29 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   return metal4_pool(queue, &key);
 }
 
+// the slots the buffer's encoders have set in the tables of the stages from `first` up to `end` go back to nothing: an
+// encoder takes each slot it has not set for empty, as in a new table (metal4_buffer)
+static void
+API_AVAILABLE(macos(26.0)) metal4_clear_tables(MullionMetal4Buffer *owner, unsigned first, unsigned end) {
+  for (unsigned stage = first; stage < end; stage++) {
+    id<MTL4ArgumentTable> table = owner->tables[stage];
+    if (table) {
+      uint64_t mask = owner->buffers_mask[stage];
+      while (mask) {
+        unsigned i = (unsigned)__builtin_ctzll(mask);
+        mask &= mask - 1;
+        [table setAddress:0 atIndex:i];
+      }
+      for (unsigned i = 64; i < owner->buffers_set[stage]; i++)
+        [table setAddress:0 atIndex:i];
+      for (unsigned i = 0; i < owner->textures_set[stage]; i++)
+        [table setTexture:(MTLResourceID){0} atIndex:i];
+    }
+    owner->buffers_mask[stage] = 0;
+    owner->buffers_set[stage] = owner->textures_set[stage] = 0;
+  }
+}
+
 @implementation MullionMetal4Buffer
 // a debug group is the command buffer's, so none of its encoders is open
 - (void)pushDebugGroup:(NSString *)name {
@@ -6404,32 +6432,27 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
     [state->encoder updateFence:fence
              afterEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure];
   [state->encoder endEncoding];
+  metal4_clear_tables(self, Metal4ComputeBinding, Metal4BindingStageCount);
   compute = nil;
   compute_aliases = false;
   stamp_heap = 0;
 }
 - (void)dealloc {
+  // one never committed (every one after a removed device, a cancelled gate's) or that failed as it was encoded still
+  // has its commands open, and its compute encoder: an allocator takes no other buffer's commands before they end
+  if (begun) {
+    [self closeCompute];
+    [buffer endCommandBuffer];
+  }
   dispatch_release(feedback_ready);
   // the GPU is done with the commands once the buffer's feedback came, and never had those of one not committed
   bool done = finished || feedback.status < WMTCommandBufferStatusCommitted;
   MullionMetal4Parts *parts = done && residency ? [[MullionMetal4Parts alloc] init] : nil;
   if (parts) {
-    // the next buffer's passes start as with new tables, as a render pass leaves them (MTL4CommandEncoder_endEncoding)
+    // the next buffer's passes start as with new tables, as the encoders leave them
+    metal4_clear_tables(self, 0, Metal4BindingStageCount);
     for (unsigned stage = 0; stage < Metal4BindingStageCount; stage++) {
-      id<MTL4ArgumentTable> table = tables[stage];
-      if (table) {
-        uint64_t mask = buffers_mask[stage];
-        while (mask) {
-          unsigned i = (unsigned)__builtin_ctzll(mask);
-          mask &= mask - 1;
-          [table setAddress:0 atIndex:i];
-        }
-        for (unsigned i = 64; i < buffers_set[stage]; i++)
-          [table setAddress:0 atIndex:i];
-        for (unsigned i = 0; i < textures_set[stage]; i++)
-          [table setTexture:(MTLResourceID){0} atIndex:i];
-      }
-      parts->tables[stage] = table;
+      parts->tables[stage] = tables[stage];
       tables[stage] = nil;
     }
     // a set gives its allocations up at its next commit
@@ -6666,6 +6689,7 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       return STATUS_SUCCESS;
     }
     [state->buffer beginCommandBufferWithAllocator:state->allocator];
+    state->begun = true;
     state->queue_resident = !p->residency;
     if (p->residency)
       [state->buffer useResidencySet:(id<MTLResidencySet>)p->residency];
@@ -6950,24 +6974,7 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
     }
     state->samples.sample_buffer = 0;
     if (state->render) {
-      MullionMetal4Buffer *owner = state->owner;
-      for (unsigned stage = 0; stage < Metal4ComputeBinding; stage++) {
-        id<MTL4ArgumentTable> table = owner->tables[stage];
-        if (table) {
-          uint64_t mask = owner->buffers_mask[stage];
-          while (mask) {
-            unsigned i = (unsigned)__builtin_ctzll(mask);
-            mask &= mask - 1;
-            [table setAddress:0 atIndex:i];
-          }
-          for (unsigned i = 64; i < owner->buffers_set[stage]; i++)
-            [table setAddress:0 atIndex:i];
-          for (unsigned i = 0; i < owner->textures_set[stage]; i++)
-            [table setTexture:(MTLResourceID){0} atIndex:i];
-        }
-        owner->buffers_mask[stage] = 0;
-        owner->buffers_set[stage] = owner->textures_set[stage] = 0;
-      }
+      metal4_clear_tables(state->owner, 0, Metal4ComputeBinding);
       [state->encoder endEncoding];
     } else if (!p->arg)
       [state->owner closeCompute];
@@ -6991,6 +6998,7 @@ _MTL4CommandBuffer_commit(void *obj) {
     [state closeCompute];
     [state->residency commit];
     [state->buffer endCommandBuffer];
+    state->begun = false;
     dispatch_group_enter(state->feedback_ready);
     MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
     if (!options) {
@@ -7038,6 +7046,10 @@ _MTL4CommandBuffer_feedback(void *obj) {
   return STATUS_SUCCESS;
 }
 
+// how long a wait for a buffer's event goes on before it looks for an error, whose event may never be signaled: a caller
+// may give up on a fence long before a second is over
+enum { kMetal4ErrorCheckMS = 10 };
+
 static NTSTATUS
 _MTL4CommandBuffer_waitUntilCompleted(void *obj) {
   if (@available(macOS 26.0, *)) {
@@ -7048,7 +7060,7 @@ _MTL4CommandBuffer_waitUntilCompleted(void *obj) {
           break;
       }
       // an error's feedback also ends the wait if the GPU cannot signal its event
-      if ([state->event waitUntilSignaledValue:state->value timeoutMS:NSEC_PER_SEC / NSEC_PER_MSEC]) {
+      if ([state->event waitUntilSignaledValue:state->value timeoutMS:kMetal4ErrorCheckMS]) {
         dispatch_group_wait(state->feedback_ready, DISPATCH_TIME_FOREVER);
         break;
       }
@@ -7067,7 +7079,7 @@ _MTL4CommandBuffer_waitForGPU(void *obj) {
           break;
       }
       // the queue signals the event after the buffer's work; an error's feedback ends the wait if it cannot
-      if ([state->event waitUntilSignaledValue:state->value timeoutMS:NSEC_PER_SEC / NSEC_PER_MSEC])
+      if ([state->event waitUntilSignaledValue:state->value timeoutMS:kMetal4ErrorCheckMS])
         break;
     }
   }
@@ -7362,8 +7374,6 @@ API_AVAILABLE(macos(26.0)) metal4_draw_geometry_indirect_parts(
 static void
 API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
   id<MTL4RenderCommandEncoder> encoder = (id<MTL4RenderCommandEncoder>)state->encoder;
-  // a pipeline that could not be built is set as none: the draws after it are left out until another is set
-  bool pipeline = true;
   obj_handle_t last_ib = 0;
   MTLGPUAddress last_ib_addr = 0;
   NSUInteger last_ib_len = 0;
@@ -7371,7 +7381,7 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
   struct wmtcmd_render_setrasterizerstate last_rs = {0};
   while (next && !state->owner->feedback.error) {
     enum WMTRenderCommandType type = next->type;
-    if (!pipeline &&
+    if (!state->pipeline &&
         ((type >= WMTRenderCommandDraw && type <= WMTRenderCommandDrawMeshThreadgroupsIndirect) ||
          (type >= WMTRenderCommandMullionGeometryDraw && type <= WMTRenderCommandMullionGeometryDrawIndexedIndirect) ||
          type == WMTRenderCommandMullionMeshDraw ||
@@ -7481,7 +7491,7 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     case WMTRenderCommandSetPSO: {
       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
       metal4_resident(state->owner, (id<MTLRenderPipelineState>)body->pso);
-      if ((pipeline = body->pso))
+      if ((state->pipeline = body->pso))
         [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
       break;
     }
@@ -7774,7 +7784,15 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
   id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
   MTLSize threadgroup_size = state->threadgroup;
   while (next && !state->owner->feedback.error) {
-    switch ((enum WMTComputeCommandType)next->type) {
+    enum WMTComputeCommandType type = next->type;
+    if (!state->pipeline &&
+        (type == WMTComputeCommandDispatch || type == WMTComputeCommandDispatchIndirect ||
+         type == WMTComputeCommandDispatchThreads || type == WMTComputeCommandDispatchPart ||
+         type == WMTComputeCommandExecuteCommandsInBuffer || type == WMTComputeCommandExecuteCommandsInBufferIndirect)) {
+      next = next->next.ptr;
+      continue;
+    }
+    switch (type) {
     default:
       assert(!next->type && "unhandled compute command type");
       break;
@@ -7838,7 +7856,8 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
     }
     case WMTComputeCommandSetPSO: {
       struct wmtcmd_compute_setpso *body = (struct wmtcmd_compute_setpso *)next;
-      [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
+      if ((state->pipeline = body->pso))
+        [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
       threadgroup_size.width = body->threadgroup_size.width;
       threadgroup_size.height = body->threadgroup_size.height;
       threadgroup_size.depth = body->threadgroup_size.depth;
@@ -7883,6 +7902,8 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
       metal4_resident(state->owner, (id<MTLVisibleFunctionTable>)body->table);
       [metal4_table(state, Metal4ComputeBinding) setResource:[(id<MTLVisibleFunctionTable>)body->table gpuResourceID]
                                                atBufferIndex:body->index];
+      // a slot of the table's buffers, which the encoder's end empties with them (metal4_clear_tables)
+      state->owner->buffers_mask[Metal4ComputeBinding] |= 1ull << body->index;
       break;
     }
     case WMTComputeCommandWaitForFence: {

@@ -875,7 +875,7 @@ private:
     };
     std::vector<Resolve> resolves{};
     // the allocators of the lists the command buffer is the last of
-    std::vector<Com<MTLD3D12CommandAllocator>> allocators{};
+    std::vector<PendingAllocator> allocators{};
     // MULLION_D3D12_GPU_ERRORS: the passes with indirect commands and where their resolvers keep their largest numbers
     std::vector<std::pair<std::string, const RenderEncoderData::Most *>> most{};
     // how many encoders of each kind it has, and whether it presents: what a report of one that does not complete says
@@ -988,9 +988,6 @@ private:
       wait_while(inflight.gate->closed, true);
       // a cancelled gate's: it never runs, and nothing of the queue's follows it
       if (inflight.cmdbuf.status() < WMTCommandBufferStatusCommitted) {
-        for (auto &allocator : inflight.allocators)
-          if (allocator)
-            allocator->pending--;
         if (inflight.semaphore)
           ReleaseSemaphore(inflight.semaphore.get(), 1, nullptr);
         inflight = {};
@@ -1153,9 +1150,7 @@ private:
         std::lock_guard lock(feedback_mutex_);
         unsettled_.emplace_back(inflight.cmdbuf, internal_seq);
       }
-      for (auto &allocator : inflight.allocators)
-        if (allocator)
-          allocator->pending--;
+      inflight.allocators.clear();
       if (inflight.completed)
         inflight.completed();
       if (inflight.semaphore) {
@@ -1362,6 +1357,8 @@ public:
     inflight_cmdbuf_seq_.fetch_add(1);
     inflight_cmdbuf_seq_.notify_one();
     inflight_cmdbuf_wait_thread_.join();
+    // an error Metal has yet to give is the device's still
+    SettleFeedback(true);
     {
       std::lock_guard<mullion::mutex> watch(watch_mutex_);
       watch_stop_ = true;
@@ -1619,12 +1616,11 @@ public:
       }
     // what the lists recorded, which is theirs no longer: the application may record them again at once
     std::vector<EncoderData *> recorded(Count);
-    std::vector<Com<MTLD3D12CommandAllocator>> allocators(Count);
+    std::vector<PendingAllocator> allocators(Count);
     for (UINT i = 0; i < Count; i++) {
       auto list = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
       recorded[i] = list->entry;
-      if ((allocators[i] = list->recorded_on))
-        allocators[i]->pending++;
+      allocators[i] = list->recorded_on;
     }
     Trace("ExecuteCommandLists of ", Count);
     FLIGHT_HEAVY(Sync, "queue %p: ExecuteCommandLists of %llu", this, uint64_t(Count));
@@ -1635,12 +1631,12 @@ public:
         diag::Write(diag::Line("span", "execute", recorded.size(), GetCurrentThreadId(), began, diag::Now() - began));
     };
     // the queue's thread encodes the lists, so the application's thread goes on recording
-    Hold(work, true);
+    Hold(std::move(work), true);
     Trace("ExecuteCommandLists returns");
   }
 
   void
-  Commit(const std::vector<EncoderData *> &recorded, std::vector<Com<MTLD3D12CommandAllocator>> &&allocators = {}) {
+  Commit(const std::vector<EncoderData *> &recorded, std::vector<PendingAllocator> &&allocators = {}) {
     // "calling ExecuteCommandLists twice in succession ... guarantees that the first workload (A) finishes before the
     // second workload (B)": the call's first pass waits for all before it
     order_next_ = true;
@@ -1648,7 +1644,7 @@ public:
     // the lists' allocators stay, and count the lists as pending, until the last command buffer of theirs completes
     struct Keeps {
       CommittingScope &scope;
-      std::vector<Com<MTLD3D12CommandAllocator>> allocators;
+      std::vector<PendingAllocator> allocators;
       ~Keeps() { scope.inflight->allocators = std::move(allocators); }
     } keeps{scope, std::move(allocators)};
     if constexpr (Metal4)

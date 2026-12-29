@@ -254,6 +254,17 @@ Atomic64Reported() {
   static const bool reported = env::getEnvVar("MULLION_D3D12_ATOMIC64") != "0";
   return reported;
 }
+// d3d12.raytracing = False or MULLION_D3D12_RAYTRACING=0: none, for an application whose ray tracing is its own choice
+// (DXR spec, "Ray tracing is a feature an application checks for"); its pipelines link every shader and compile
+// longest. the device then reaches 12_1: 12_2 has ray tracing tier 1.1, so an application that asks for 12_2 is refused
+static bool
+RaytracingReported() {
+  static const bool reported = [] {
+    auto set = env::getEnvVar("MULLION_D3D12_RAYTRACING");
+    return set.empty() ? Config::getInstance().getOption<bool>("d3d12.raytracing", true) : set != "0";
+  }();
+  return reported;
+}
 // D3D12 devices are singletons per adapter, adapters the same when their LUIDs are (Microsoft Learn,
 // D3D12CreateDevice, Remarks): the device of each LUID, while the application holds it. the list holds no reference;
 // a device leaves it as it is destroyed
@@ -510,6 +521,9 @@ public:
     null_buffer_address_ = null_info.gpu_address;
     RegisterResidency(null_buffer_);
 
+    // only the shaders of an application that is told of ray tracing read the structure of nothing
+    if (!RaytracingReported())
+      return S_OK;
     // the structure of nothing has no instances: their count is the zero its header has for their address, and the
     // buffer Metal wants them in is one it then reads nothing of. it is built here, on a queue of its own
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS no_instances{D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL};
@@ -1229,15 +1243,7 @@ public:
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS5 *>(pFeatureData);
       out->SRVOnlyTiledResourceTier3 = FALSE;
       out->RenderPassesTier = D3D12_RENDER_PASS_TIER_0;
-      // d3d12.raytracing = False or MULLION_D3D12_RAYTRACING=0: none, for an application whose ray tracing is its own
-      // choice (DXR spec, "Ray tracing is a feature an application checks for"); its pipelines link every shader and
-      // compile longest. the device then reaches 12_1: 12_2 has ray tracing tier 1.1, so an application that asks for
-      // 12_2 is refused
-      static const bool rays = [] {
-        auto set = env::getEnvVar("MULLION_D3D12_RAYTRACING");
-        return set.empty() ? Config::getInstance().getOption<bool>("d3d12.raytracing", true) : set != "0";
-      }();
-      out->RaytracingTier = rays ? D3D12_RAYTRACING_TIER_1_1 : D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+      out->RaytracingTier = RaytracingReported() ? D3D12_RAYTRACING_TIER_1_1 : D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS7: {

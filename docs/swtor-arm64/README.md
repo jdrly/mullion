@@ -50,7 +50,21 @@ arrival would never be written. It covers `ID3D12Fence::SetEventOnCompletion`, w
 **A frame without a drawable is dropped, and never holds up a fence.** macOS can keep a drawable back for a second while
 a window leaves the screen, and the client ends itself when a fence is 300 ms late. Each swap chain asks for its
 drawables on a thread of its own: a present waits up to 100 ms for one, and up to 33 ms more while an older request is
-still open. A drawable that comes late shows the next frame it fits. Direct3D 11 presents through the same code.
+still open. A drawable that comes late shows the next frame it fits. A dropped frame doesn't wait out its sync interval.
+Direct3D 11 presents through the same code.
+
+**An error shows at once, and work that never ran is forgotten.** A wait on Metal 4 looks for an error every 10 ms, where
+one whose event never came was noticed up to a second late. A queue that is released waits for what Metal still has to
+say of its work, so a late error still removes the device. A list that never ran, because its queue was released behind
+a Wait or the device was removed, no longer counts as in flight on its allocator. A Metal 4 command buffer that is never
+committed is ended before another takes its allocator, which Apple's debug layer crashed on.
+
+**A Metal 4 encoder starts from nothing.** A compute encoder no longer reads a buffer, function table or texture an
+earlier one left in a slot. Without a pipeline, because one couldn't be built, draws and dispatches are left out. They
+crashed, or ran with the pipeline before.
+
+**Without ray tracing, the device builds nothing for it.** The empty acceleration structure took a Metal 3 queue and a
+wait for the GPU at every start. Only the shaders of a program that is offered ray tracing read it.
 
 **A window nobody sees presents slower**: Present waits 33 ms for a covered window and 100 ms for a minimized one,
 where it waited for one refresh. It goes on as soon as macOS shows the window again, which the bridge also watches for

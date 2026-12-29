@@ -61,6 +61,22 @@ compiler while the queue is Metal 3's, which is what SWTOR runs on, and its limi
 It is a matter of speed, not of correctness. It also changes `winemetal.h`, which the converter includes, so the codegen
 id would change and every shader convert again.
 
+## My own changes to the shared code
+
+What I changed here first, and what becomes of it on `gw2-on-mac`. Its bridge has the same Metal 4 code, which its
+Direct3D 11 can run on.
+
+| Change | Where | `gw2-on-mac` |
+|---|---|---|
+| A wait looks for an error every 10 ms, not every second | `winemetal_unix.c` | owed: not filed |
+| A command buffer that is never committed is ended before another takes its allocator | `winemetal_unix.c` | owed: not filed |
+| Draws and dispatches without a pipeline are left out, in whichever call they come | `winemetal_unix.c` | owed: not filed |
+| A compute encoder leaves no slot of its argument table set, a function table's included | `winemetal_unix.c` | owed: not filed |
+| A frame dropped for want of a drawable waits out no sync interval, and the drawable thread's closure keeps nothing | `mullion_presenter.cpp`, `.hpp` | owed: not filed, with `fbfdb033`, whose thread it is |
+
+`tests/host/metal4_buffers.cpp` and `metal4_parts.py` test the first four and go with them. None of these changes the
+codegen id.
+
 ## The codegen id
 
 `06a142e3` changes the converter's sources, and with them the `MULLION_CODEGEN_ID` that keys the shader cache. Both ids

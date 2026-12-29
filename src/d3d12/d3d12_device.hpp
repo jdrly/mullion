@@ -165,6 +165,30 @@ public:
   ) = 0;
 };
 
+// a submitted list's use of its allocator, for as long as the queue has the list: until its last command buffer
+// completes, or the queue ends with the list still held
+class PendingAllocator {
+  Com<MTLD3D12CommandAllocator> allocator_;
+
+public:
+  PendingAllocator(MTLD3D12CommandAllocator *allocator = nullptr) : allocator_(allocator) {
+    if (allocator_)
+      allocator_->pending++;
+  }
+  PendingAllocator(const PendingAllocator &other) : PendingAllocator(other.allocator_.ptr()) {}
+  PendingAllocator(PendingAllocator &&other) noexcept : allocator_(std::move(other.allocator_)) {}
+  PendingAllocator &
+  operator=(PendingAllocator other) noexcept {
+    std::swap(allocator_, other.allocator_);
+    return *this;
+  }
+  ~PendingAllocator() {
+    if (allocator_)
+      allocator_->pending--;
+  }
+  MTLD3D12CommandAllocator *ptr() const { return allocator_.ptr(); }
+};
+
 extern const std::string dump_frames;
 
 class MTLD3D12CommandQueue : public ID3D12CommandQueue {
