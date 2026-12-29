@@ -1,7 +1,7 @@
 // contract: players share their logs, so a path in one shows its last component at most, and never the user's name:
 // neither from the helpers (util_string.hpp, and unix/mullion_redact.h, which gives the same) nor in any line the
 // configuration writes, whether the path is a value or the configuration file's own. the program still gets the value
-// whole.
+// whole, and a number only where the text is one that fits.
 #include "config/config.hpp"
 #include "log/log.hpp"
 #include "unix/mullion_redact.h"
@@ -107,10 +107,69 @@ texts() {
   }
 }
 
+template <typename T>
+static void
+number(const std::string &text, T want) {
+  Config config;
+  config.setOption("number", text);
+  // what getOption keeps where the text is no number
+  auto got = config.getOption<T>("number", T(7));
+  if (got != want)
+    failures++, printf("\"%s\" is %.9g, want %.9g\n", text.c_str(), double(got), double(want));
+}
+
+static void
+numbers() {
+  const std::pair<const char *, int32_t> integers[] = {
+      {"0", 0},
+      {"-0", 0},
+      {"0060", 60},
+      {"-60", -60},
+      {"2147483647", INT32_MAX},
+      {"-2147483648", INT32_MIN},
+      {"2147483648", 7},
+      {"-2147483649", 7},
+      {"4294967297", 7},
+      {"99999999999999999999", 7},
+      {"", 7},
+      {"-", 7},
+      {"--1", 7},
+      {"+1", 7},
+      {" 1", 7},
+      {"1x", 7},
+      {"0x10", 7},
+  };
+  for (auto [text, want] : integers)
+    number(text, want);
+
+  const std::pair<std::string, float> floats[] = {
+      {"2", 2.0f},
+      {"-1.5", -1.5f},
+      {"0.1", 0.1f},
+      {"1.3333", 1.3333f},
+      {"16777217.5", 16777217.5f},
+      {"20000000000000000000", 2e19f},
+      {"0.5" + std::string(400, '0'), 0.5f},
+      {"0." + std::string(400, '3'), 1.0f / 3},
+      {"1" + std::string(39, '0'), 7.0f},
+      {"-1" + std::string(400, '0'), 7.0f},
+      {"", 7.0f},
+      {"-", 7.0f},
+      {".5", 7.0f},
+      {"1.", 7.0f},
+      {"1.5x", 7.0f},
+      {"1e3", 7.0f},
+      {"nan", 7.0f},
+  };
+  for (auto &[text, want] : floats)
+    number(text, want);
+}
+
 int
 main() {
   paths();
   texts();
+  numbers();
 
   auto root = std::filesystem::temp_directory_path() / ("mullion-config-log-" + std::to_string(getpid()));
   auto folder = root / "Users/alice/Application Support";
@@ -155,6 +214,24 @@ main() {
   logs("Config: 'd3d12.pipelineList' is set twice, to '<redacted>/env.bin' by MULLION_CONFIG and to "
        "'<redacted>/seed.bin' by a later one");
   logs_no_folder();
+
+  // the value kept is the first one's, and so is the source
+  logged.clear();
+  given.logOptions();
+  logs("  d3d12.pipelineList = <redacted>/env.bin (from MULLION_CONFIG)");
+  logs("  d3d12.raytracing = False (from <redacted>/game.conf)");
+
+  logged.clear();
+  environment["MULLION_CONFIG"] =
+      R"(;;d3d12.pipelineList="Z:\Users\alice;b\one;two.bin";d3d12.metal4=True;d3d12.raytracing="a;";)";
+  auto quoted = Config::getUserConfig();
+  quoted.logOptions();
+  logs("Found config env: d3d12.pipelineList=<redacted>/one;two.bin;d3d12.metal4=True;d3d12.raytracing=a;");
+  logs("  d3d12.pipelineList = <redacted>/one;two.bin (from MULLION_CONFIG)");
+  logs("  d3d12.metal4 = True (from MULLION_CONFIG)");
+  logs("  d3d12.raytracing = a; (from MULLION_CONFIG)");
+  logs_no_folder();
+  expect(quoted.getOption<std::string>("d3d12.pipelineList"), R"(Z:\Users\alice;b\one;two.bin)");
 
   std::filesystem::remove_all(root);
   printf("config log: %s\n", failures ? "failed" : "passed");

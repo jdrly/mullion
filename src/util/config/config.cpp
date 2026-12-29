@@ -9,11 +9,13 @@
  */
 
 #include <array>
+#include <charconv>
 #include <fstream>
 #include <sstream>
 #include <iostream>
 #include <regex>
 #include <utility>
+#include <vector>
 #include <cmath>
 
 #include "config.hpp"
@@ -100,6 +102,26 @@ namespace mullion {
   }
 
 
+  /// The parts of \c line between semicolons, but for those inside quotes, without the empty ones
+  static std::vector<std::string> splitOptions(const std::string& line) {
+    std::vector<std::string> options(1);
+    bool insideString = false;
+
+    for (char ch : line) {
+      if (ch == '"')
+        insideString = !insideString;
+
+      if (ch == ';' && !insideString)
+        options.emplace_back();
+      else
+        options.back() += ch;
+    }
+
+    std::erase(options, "");
+    return options;
+  }
+
+
   struct ConfigContext {
     bool active;
   };
@@ -175,7 +197,8 @@ namespace mullion {
              where != m_sources.end() && !where->second.empty() ? where->second : "an earlier source",
              " and to '", str::redactPath(pair.second), "' by a later one");
       }
-      m_options.insert(pair);
+      if (!m_options.insert(pair).second)
+        continue;
       auto source = other.m_sources.find(pair.first);
       if (source != other.m_sources.end())
         m_sources.insert_or_assign(pair.first, source->second);
@@ -230,31 +253,15 @@ namespace mullion {
   bool Config::parseOptionValue(
     const std::string&  value,
           int32_t&      result) {
-    if (value.size() == 0)
+    int32_t intval = 0;
+    const char* end = value.data() + value.size();
+
+    // Takes a '-', but no '+'
+    auto [last, error] = std::from_chars(value.data(), end, intval);
+    if (error != std::errc() || last != end)
       return false;
 
-    // Parse sign, don't allow '+'
-    int32_t sign = 1;
-    size_t start = 0;
-
-    if (value[0] == '-') {
-      sign = -1;
-      start = 1;
-    }
-
-    // Parse absolute number
-    int32_t intval = 0;
-
-    for (size_t i = start; i < value.size(); i++) {
-      if (value[i] < '0' || value[i] > '9')
-        return false;
-
-      intval *= 10;
-      intval += value[i] - '0';
-    }
-
-    // Apply sign and return
-    result = sign * intval;
+    result = intval;
     return true;
   }
 
@@ -277,7 +284,7 @@ namespace mullion {
     }
 
     // Parse integer part
-    uint64_t intPart = 0;
+    double number = 0.0;
 
     if (value[pos] == '.')
       return false;
@@ -292,32 +299,30 @@ namespace mullion {
       if (value[pos] < '0' || value[pos] > '9')
         return false;
 
-      intPart *= 10;
-      intPart += value[pos] - '0';
+      number *= 10;
+      number += value[pos] - '0';
       pos += 1;
     }
 
     // Parse fractional part
-    uint64_t fractPart = 0;
-    uint64_t fractDivisor = 1;
+    double fractDivisor = 1.0;
 
     while (pos < value.size()) {
       if (value[pos] < '0' || value[pos] > '9')
         return false;
 
       fractDivisor *= 10;
-      fractPart *= 10;
-      fractPart += value[pos] - '0';
+      number += (value[pos] - '0') / fractDivisor;
       pos += 1;
     }
 
-    // Compute final number, not super accurate but this should do
-    result = float((double(fractPart) / double(fractDivisor)) + double(intPart));
+    // Not super accurate but this should do
+    float parsed = float(negate ? -number : number);
+    if (!std::isfinite(parsed))
+      return false;
 
-    if (negate)
-      result = -result;
-
-    return std::isfinite(result);
+    result = parsed;
+    return true;
   }
 
 
@@ -410,8 +415,9 @@ namespace mullion {
     if (!confLine.empty()) {
       // Inform the user that we parsing config from environment, might
       // help when debugging configuration issues
+      const auto options = splitOptions(confLine);
       std::string shown;
-      for (auto l : str::split(confLine, ";")) {
+      for (auto& l : options) {
         size_t assign = l.find('=');
         shown += (shown.empty() ? "" : ";") + str::redactPath(l.substr(0, assign));
         if (assign != l.npos)
@@ -421,8 +427,8 @@ namespace mullion {
 
       // the environment applies to this executable, whichever section the file ended in
       ctx.active = true;
-      for(auto l : str::split(confLine, ";"))
-        parseUserConfigLine(config, ctx, std::string(l.data(), l.size()), "MULLION_CONFIG");
+      for (auto& l : options)
+        parseUserConfigLine(config, ctx, l, "MULLION_CONFIG");
     }
 
     return config;
