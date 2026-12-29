@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-# writes what Direct3D 12's queue does with work it never runs, and how a pipeline's compile is queued, which only a
-# Windows compiler takes whole, as they are into a header, in sections a test includes one at a time (#define PART_...):
+# writes what Direct3D 12's queue does with work it never runs, how a pipeline's compile is queued, and who makes and
+# reads a texture's cast twin, which only a Windows compiler takes whole, as they are into a header, in sections a test
+# includes one at a time (#define PART_...):
 # `d3d12_parts.py <d3d12_command_queue.cpp> <d3d12_device.hpp> <d3d12_device.cpp> <d3d12_pipeline_graphics.cpp>
-# <header>`
+# <d3d12_texture.cpp> <d3d12_command_list.cpp> <header>`
 import re
 import sys
 
@@ -11,7 +12,7 @@ texts = []
 for source in sources:
     with open(source, encoding="utf-8") as f:
         texts.append(f.read())
-queue, device_hpp, device, graphics = texts
+queue, device_hpp, device, graphics, texture, command_list = texts
 
 
 def one(text, name, pattern):
@@ -74,6 +75,14 @@ sections = {
         one(graphics, "vertex_function", r"^      if \(!vs_func\)\n        return [^\n]*\n"
                                          r"(      info\.vertex_function = .*?)^    \} else \{\n"),
     ],
+    # a view's cast twin, and where a command list asks for it: as a render pass starts, and before and after a copy
+    "RESOLVE_CAST_TWIN": [
+        one(texture, "ResolveCastTwin", r"^  HRESULT\n  ResolveCastTwin\(.*?^  \}\n"),
+    ],
+    "PASS_CAST_TWINS": [
+        one(command_list, "targets_", r"^      FoldClears\(render\);\n[^\n]*\n(      for .*?^      \}\n)"),
+    ],
+    "COPY_SYNC": [one(command_list, "CopySync", r"^  struct CopySync \{.*?^  \};\n")],
 }
 with open(header, "w", encoding="utf-8") as f:
     for name, parts in sections.items():
