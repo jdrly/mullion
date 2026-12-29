@@ -36,6 +36,40 @@ SmallResourceEstimate(const D3D12_RESOURCE_DESC &Desc, const MTL_DXGI_FORMAT_DES
   return size > UINT64_MAX ? UINT64_MAX : uint64_t(size);
 }
 
+// jdrly/mullion: the zeros a new committed resource starts as (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED lifts that), which
+// Metal doesn't promise: below Apple10 a private compressed texture can read as ones before its first write, a depth of
+// NaN and a stencil of 255. the GPU is done before the application has the texture, so none of its work can come first
+static void
+ZeroDepthStencil(MTLD3D12Device *Device, Texture *New) {
+  const auto planes = DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(New->pixelFormat())));
+  auto pool = WMT::MakeAutoreleasePool();
+  auto queue = Device->GetMTLDevice().newCommandQueue(1);
+  auto cmdbuf = queue.commandBuffer();
+  for (unsigned mip = 0; mip < New->miplevelCount(); mip++)
+    for (unsigned slice = 0; slice < New->arrayLength(); slice++) {
+      WMTRenderPassInfo info;
+      WMT::InitializeRenderPassInfo(info);
+      if (planes & D3D12_CLEAR_FLAG_DEPTH) {
+        info.depth.texture = New->current()->texture();
+        info.depth.store_action = WMTStoreActionStore;
+        info.depth.level = mip;
+        info.depth.slice = slice;
+        info.depth.clear_depth = 0.0f;
+      }
+      if (planes & D3D12_CLEAR_FLAG_STENCIL) {
+        info.stencil.texture = New->current()->texture();
+        info.stencil.store_action = WMTStoreActionStore;
+        info.stencil.level = mip;
+        info.stencil.slice = slice;
+      }
+      cmdbuf.renderCommandEncoder(info).endEncoding();
+    }
+  cmdbuf.commit();
+  cmdbuf.waitUntilCompleted();
+  if (cmdbuf.status() == WMTCommandBufferStatusError)
+    WARN("D3D12Texture: a new depth stencil texture could not be zeroed");
+}
+
 HRESULT
 PopulateWMTTextureInfo(MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane) {
   MTL_DXGI_FORMAT_DESC Format;
@@ -534,6 +568,9 @@ public:
                       : pHeap ? storage->allocate(flags, pHeap->heap, offset) : storage->allocate(flags));
       if (!storage->current()->texture())
         return FAIL(E_OUTOFMEMORY);
+      if (!pHeap && !pTexture && !Reserved && !(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) &&
+          (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+        ZeroDepthStencil(device_, storage.ptr());
       if (!pTexture && !plane)
         device_->TextureMade(desc_, texture_info);
       if (!pHeap)

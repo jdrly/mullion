@@ -1,0 +1,13 @@
+# takes a range that reaches one end of [0, 1] for all of it
+# family 9
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1324,7 +1324,7 @@ public:
+     // jdrly/mullion: a range over all of [0, 1] tests nothing, as Metal's own test doesn't there: every D3D12 depth is
+     // in it, but one nothing has written can read as NaN, which the kernel would fail
+     bool bounds_tested = pso_graphics_->depth_bounds_emulated && pso_graphics_->dsv_mask && dsv.Texture &&
+-                         !(depth_bounds_[0] <= 0.0f && depth_bounds_[1] >= 1.0f) &&
++                         !(depth_bounds_[0] <= 0.0f || depth_bounds_[1] >= 1.0f) &&
+                          (DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)) & 1);
+     bool bounds_found = false;
+     if (bounds_tested && depth_bounds_[0] > depth_bounds_[1])
