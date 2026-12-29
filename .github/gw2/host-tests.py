@@ -40,7 +40,7 @@ THREADED = set("""
 host_residency host_metal4 host_display_cache host_window_occlusion host_outstanding_waits host_heat_prof host_cache_write
 host_encoder_relation host_resource_initializer host_diag_background host_allocation_refs
 host_condition_variable host_latency_semaphore host_presenter host_queue_ends host_pipeline_archive
-host_pipeline_compile
+host_pipeline_compile host_thread_lifetime
 """.split())
 
 # meson.build's custom targets: the headers the scripts of these names write, and what of src/ they read
