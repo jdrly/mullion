@@ -303,7 +303,7 @@ std::unique_ptr<ListWork>
 OpenList(MTLD3D12Device *device, const std::string &path) {
   using namespace pipeline_list;
   auto refuse = [&](const std::string &why) {
-    WARN("d3d12.pipelineList: ", path, " is not used: ", why);
+    WARN(Refusal(path, why));
     return nullptr;
   };
   auto files = device->ArchiveFiles();

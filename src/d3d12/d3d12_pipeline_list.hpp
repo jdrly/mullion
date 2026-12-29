@@ -72,6 +72,9 @@ struct List {
 // value one Direct3D has, and every module name ModuleName's
 std::optional<List> Parse(std::string_view file, std::string &error);
 
+// what the log says of a list that is not used: its file, not its folder
+std::string Refusal(std::string_view path, std::string_view why);
+
 // whether `name` is a file's name and nothing else: no folder, drive, stream or device
 bool ModuleName(std::string_view name);
 

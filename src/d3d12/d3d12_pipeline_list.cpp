@@ -180,6 +180,11 @@ ReadState(Reader &r) {
 
 } // namespace
 
+std::string
+Refusal(std::string_view path, std::string_view why) {
+  return str::format("d3d12.pipelineList: ", str::redactPath(path), " is not used: ", why);
+}
+
 bool
 ModuleName(std::string_view name) {
   if (name.empty() || name.size() > 128 || name.front() == '.' || name.front() == ' ')

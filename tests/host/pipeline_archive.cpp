@@ -31,11 +31,17 @@
 #define EXPECT(what)                                                           \
   if (!(what))                                                                 \
   std::fprintf(stderr, "failed: line %d: %s\n", __LINE__, #what), std::_Exit(1)
-#define ERR(...) (void)mullion::str::format(__VA_ARGS__)
+static std::mutex logging;
+static std::string logged;
+#define ERR(...)                                                               \
+  do {                                                                         \
+    std::lock_guard lock(logging);                                             \
+    logged += mullion::str::format(__VA_ARGS__) + "\n";                        \
+  } while (0)
 
 using mullion::Sha1Digest;
 
-// SHA-1 and the strings' conversions, for keys and messages of the test's own
+// SHA-1, for keys of the test's own
 namespace mullion {
 struct Hashed {
   std::string bytes;
@@ -54,7 +60,6 @@ struct Hashed {
 };
 } // namespace mullion
 #define Sha1HashState Hashed
-std::string mullion::str::fromws(const WCHAR *) { return {}; }
 
 // Metal: the files, what each archive holds, and what goes wrong. a pipeline's
 // handle names it, kRefused's Metal does not take, and kFaulting's it faults on
@@ -81,11 +86,13 @@ void NSObject_release(obj_handle_t object) {
     EXPECT(references[object]-- > 0);
 }
 obj_handle_t NSObject_description(obj_handle_t) { return kText; }
+static constexpr char kDescription[] = "no space at /Users/alice/A B/c";
 uint64_t NSString_lengthOfBytesUsingEncoding(obj_handle_t, WMTStringEncoding) {
-  return 0;
+  return sizeof(kDescription) - 1;
 }
-uint32_t NSString_getCString(obj_handle_t, char *, uint64_t,
+uint32_t NSString_getCString(obj_handle_t, char *buffer, uint64_t size,
                              WMTStringEncoding) {
+  mullion::str::strlcpy(buffer, kDescription, size);
   return 1;
 }
 bool MTLDevice_supportsFamily(obj_handle_t, WMTGPUFamily family) {
@@ -224,6 +231,7 @@ static void Launch(bool empty = true) {
     files.clear();
   writing = Writes;
   makes_archives = true;
+  logged.clear();
 }
 
 static void Balanced() {
@@ -327,6 +335,17 @@ static void Unwritten(decltype(writing) how) {
   }
   EXPECT(files.size() == 2 &&
          mullion::ShaderCache::getInstance({}).kept.size() == 3);
+  // players share their logs: the archive's file, and Metal's words up to the
+  // path in them
+  EXPECT(logged.find(how == Fails
+                         ? "Failed to write the pipeline archive <redacted>/"
+                           "pipelines_310_v7_1.metallib: no space at "
+                           "<redacted>\n"
+                         : "Metal faulted writing the pipeline archive "
+                           "<redacted>/pipelines_310_v7_1.metallib\n") !=
+             logged.npos &&
+         logged.find("alice") == logged.npos &&
+         logged.find("cache/") == logged.npos);
   if (how == Faults) // which holds its archives for good
     references.clear();
 }
