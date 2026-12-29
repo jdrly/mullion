@@ -48,20 +48,32 @@ class ThreadFn : public RcObject {
   using Proc = std::function<void()>;
 
 public:
-  ThreadFn(Proc &&proc) : m_proc(std::move(proc)) {
+  ThreadFn(Proc &&proc) : m_proc(std::move(proc)) {}
+
+  ~ThreadFn() {
+    if (this->joinable())
+      std::terminate();
+  }
+
+  // RcObject only counts
+  void decRef() {
+    if (!RcObject::decRef())
+      delete this;
+  }
+
+  // The caller holds a reference: the thread may drop its own before
+  // CreateThread returns
+  void start() {
     // Reference for the thread function
     this->incRef();
 
     m_handle = ::CreateThread(nullptr, 0x100000, ThreadFn::threadProc, this,
                               STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
 
-    if (m_handle == nullptr)
+    if (m_handle == nullptr) {
+      this->decRef();
       throw MTLD3DError("Failed to create thread");
-  }
-
-  ~ThreadFn() {
-    if (this->joinable())
-      std::terminate();
+    }
   }
 
   void detach() {
@@ -93,7 +105,7 @@ public:
 
 private:
   Proc m_proc;
-  HANDLE m_handle;
+  HANDLE m_handle = nullptr;
 
   static DWORD WINAPI threadProc(void *arg) {
     auto thread = reinterpret_cast<ThreadFn *>(arg);
@@ -115,7 +127,9 @@ public:
   thread() {}
 
   explicit thread(std::function<void()> &&func)
-      : m_thread(new ThreadFn(std::move(func))) {}
+      : m_thread(new ThreadFn(std::move(func))) {
+    m_thread->start();
+  }
 
   thread(thread &&other) : m_thread(std::move(other.m_thread)) {}
 
@@ -330,10 +344,14 @@ public:
     default:
     case ThreadPriority::Normal:
       policy = SCHED_OTHER;
+      // macOS's default is the middle of the range, Linux's range is 0 alone
+      param.sched_priority = (::sched_get_priority_min(SCHED_OTHER) +
+                              ::sched_get_priority_max(SCHED_OTHER)) / 2;
       break;
     case ThreadPriority::Lowest:
 #ifdef __APPLE__
-      policy = SCHED_FIFO; /* No SCHED_IDLE on macOS */
+      policy = SCHED_OTHER; /* No SCHED_IDLE on macOS */
+      param.sched_priority = ::sched_get_priority_min(SCHED_OTHER);
 #else
       policy = SCHED_IDLE;
 #endif
