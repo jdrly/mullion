@@ -1320,8 +1320,11 @@ public:
       dirty_state_.set(DirtyState::GraphicsRootSignature);
     }
     // a draw that tests the depth bounds where the GPU cannot finds the samples that pass first, unless the pass it is
-    // in has them for this range and nothing has written depth since
+    // in has them for this range and nothing has written depth since.
+    // jdrly/mullion: a range over all of [0, 1] tests nothing, as Metal's own test doesn't there: every D3D12 depth is
+    // in it, but one nothing has written can read as NaN, which the kernel would fail
     bool bounds_tested = pso_graphics_->depth_bounds_emulated && pso_graphics_->dsv_mask && dsv.Texture &&
+                         !(depth_bounds_[0] <= 0.0f && depth_bounds_[1] >= 1.0f) &&
                          (DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)) & 1);
     bool bounds_found = false;
     if (bounds_tested && depth_bounds_[0] > depth_bounds_[1])
@@ -1700,13 +1703,12 @@ public:
       bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(words), 16), words, sizeof(words)));
       bytes.length = sizeof(words);
       bytes.index = SM50_BINDING_INDEX_DEPTH_BOUNDS;
-      if (bounds_tested) {
-        auto &buffer = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-        buffer.type = WMTRenderCommandSetFragmentBuffer;
-        buffer.buffer = depth_bounds_samples_;
-        buffer.offset = 0;
-        buffer.index = SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES;
-      }
+      // jdrly/mullion: the shader declares the samples' buffer, so a draw that doesn't test binds one too
+      auto &buffer = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      buffer.type = WMTRenderCommandSetFragmentBuffer;
+      buffer.buffer = bounds_tested ? depth_bounds_samples_.handle : device_->GetNullBufferHandle();
+      buffer.offset = 0;
+      buffer.index = SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES;
     }
     // coarse shading's rates and combiners, and its image's bytes (or none, but a buffer bound)
     if (coarse) {
