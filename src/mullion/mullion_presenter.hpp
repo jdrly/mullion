@@ -8,6 +8,7 @@
 #include "winemetal.h"
 #include "wsi_platform.hpp"
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <memory>
 
@@ -64,6 +65,14 @@ public:
       WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count,
       HWND window
   );
+  ~Presenter();
+
+  // RcObject only counts
+  void
+  decRef() {
+    if (!RcObject::decRef())
+      delete this;
+  }
 
   bool changeLayerProperties(
       DXGI_FORMAT format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
@@ -108,7 +117,7 @@ public:
       typename CommandBuffer,
       typename Encoder =
           decltype(std::declval<CommandBuffer>().renderCommandEncoder(std::declval<WMTRenderPassInfo &>()))>
-  WMT::MetalDrawable encodeCommands(
+  WMT::Reference<WMT::MetalDrawable> encodeCommands(
       CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
       std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
       std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id = 0,
@@ -126,6 +135,26 @@ public:
 
 private:
   void buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable);
+
+  // a layer's next drawable, taken on a thread of its own. nextDrawable waits up to a second for one the window server
+  // is done with, which it is not while the window leaves the screen, and a property that changes is set on AppKit's
+  // main thread, which may itself wait for the application's window thread. what the application waits for (a fence it
+  // has the queue signal after the present) is behind the present, so the present waits no longer than kWait: its frame
+  // is dropped then, as after a nil drawable. those after it wait kPace each until the layer has answered
+  struct Drawables {
+    static constexpr auto kWait = std::chrono::milliseconds(100), kPace = std::chrono::milliseconds(33);
+    mullion::mutex mutex;
+    mullion::condition_variable changed;
+    WMT::Reference<WMT::MetalLayer> layer; // which the thread may outlive its view with
+    enum { Idle, Asked, Answered, Ended } state = Idle;
+    WMTLayerProps props;
+    WMTColorSpace colorspace;
+    WMT::Reference<WMT::MetalDrawable> drawable;
+
+    static void Run(const std::shared_ptr<Drawables> &self);
+    WMT::Reference<WMT::MetalDrawable> Next(const PresentState &state);
+  };
+  std::shared_ptr<Drawables> drawables_;
 
   WMT::Device device_;
   WMT::MetalLayer layer_;

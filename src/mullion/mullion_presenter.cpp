@@ -4,6 +4,7 @@
 #include "mullion_format.hpp"
 #include "mullion_presenter.hpp"
 #include "mullion_diag.hpp"
+#include "util_env.hpp"
 #include "util_likely.hpp"
 #include "util_math.hpp"
 
@@ -22,6 +23,85 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
   layer_props_.display_sync_enabled = false;
   layer_props_.framebuffer_only = true;
   layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
+  if (!layer_)
+    return;
+#ifdef _WIN32
+  // the thread runs this module's code, and may still wait for a drawable when a program unloads the module
+  // (FreeLibrary) after its last swap chain: from the first layer on, the module stays
+  HMODULE module;
+  if (!GetModuleHandleExW(
+          GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+          reinterpret_cast<LPCWSTR>(&Drawables::Run), &module
+      ))
+    WARN("a program that unloads this module may crash, as it cannot be kept loaded: ", GetLastError());
+#endif
+  drawables_ = std::make_shared<Drawables>();
+  drawables_->layer = layer_;
+  mullion::thread([drawables = drawables_] { Drawables::Run(drawables); }).detach();
+}
+
+Presenter::~Presenter() {
+  if (!drawables_)
+    return;
+  std::lock_guard lock(drawables_->mutex);
+  drawables_->state = Drawables::Ended;
+  drawables_->changed.notify_all();
+}
+
+void
+Presenter::Drawables::Run(const std::shared_ptr<Drawables> &self) {
+  env::setThreadName("mullion-drawable-thread");
+  std::unique_lock lock(self->mutex);
+  for (;;) {
+    self->changed.wait(lock, [&] { return self->state == Asked || self->state == Ended; });
+    if (self->state == Ended)
+      break;
+    auto props = self->props;
+    auto colorspace = self->colorspace;
+    lock.unlock();
+    WMT::Reference<WMT::MetalDrawable> next;
+    {
+      auto pool = WMT::MakeAutoreleasePool();
+      self->layer.setProps(props);
+      self->layer.setColorSpace(colorspace);
+      next = self->layer.nextDrawable();
+    }
+    lock.lock();
+    if (self->state == Ended)
+      break;
+    self->drawable = std::move(next);
+    self->state = Answered;
+    self->changed.notify_all();
+  }
+  // a thread's closure stays (ThreadFn): what it holds does not
+  self->drawable = nullptr;
+  self->layer = nullptr;
+}
+
+WMT::Reference<WMT::MetalDrawable>
+Presenter::Drawables::Next(const PresentState &present) {
+  std::unique_lock lock(mutex);
+  auto answered = [&] { return state == Answered; };
+  const auto &want = present.layer_props;
+  // an earlier frame's, which was dropped: this one waits less, enough to pace a game whose window nobody sees
+  if (state == Asked && !changed.wait_for(lock, kPace, answered))
+    return {};
+  if (state == Answered) {
+    state = Idle;
+    auto late = std::move(drawable);
+    if (late && late.texture().width() == uint64_t(want.drawable_width) &&
+        late.texture().height() == uint64_t(want.drawable_height) &&
+        late.texture().pixelFormat() == want.pixel_format && colorspace == present.colorspace)
+      return late;
+  }
+  props = want;
+  colorspace = present.colorspace;
+  state = Asked;
+  changed.notify_all();
+  if (!changed.wait_for(lock, kWait, answered))
+    return {};
+  state = Idle;
+  return std::move(drawable);
 }
 
 bool
@@ -185,7 +265,7 @@ Presenter::synchronizeLayerProperties() {
 }
 
 template <typename CommandBuffer, typename Encoder>
-WMT::MetalDrawable
+WMT::Reference<WMT::MetalDrawable>
 Presenter::encodeCommands(
     CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
     std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
@@ -197,10 +277,7 @@ Presenter::encodeCommands(
   const auto &metadata = state.metadata;
   double width = state.layer_props.drawable_width;
   double height = state.layer_props.drawable_height;
-  layer_.setProps(state.layer_props);
-  layer_.setColorSpace(state.colorspace);
-
-  auto drawable = layer_ ? layer_.nextDrawable() : WMT::MetalDrawable{};
+  auto drawable = drawables_ ? drawables_->Next(state) : WMT::Reference<WMT::MetalDrawable>{};
   if (layer_ && !drawable)
     return {};
   auto number = ++frames_;
@@ -220,7 +297,7 @@ Presenter::encodeCommands(
     texture_info.array_length = 1;
     window_target_ = device_.newTexture(texture_info);
   }
-  WMT::Texture target = drawable ? drawable.texture() : window_target_;
+  WMT::Texture target = drawable ? drawable.texture() : WMT::Texture(window_target_);
 
   WMTRenderPassInfo info;
   WMT::InitializeRenderPassInfo(info);
@@ -284,11 +361,11 @@ Presenter::encodeCommands(
   return drawable;
 }
 
-template WMT::MetalDrawable Presenter::encodeCommands(
+template WMT::Reference<WMT::MetalDrawable> Presenter::encodeCommands(
     WMT::CommandBuffer, WMT::Texture, const PresentState &, std::function<void(WMT::RenderCommandEncoder)> &&,
     std::function<void(WMT::RenderCommandEncoder)> &&, uint64_t, unsigned *
 );
-template WMT::MetalDrawable Presenter::encodeCommands(
+template WMT::Reference<WMT::MetalDrawable> Presenter::encodeCommands(
     WMT::Metal4CommandBuffer, WMT::Texture, const PresentState &,
     std::function<void(WMT::Metal4RenderCommandEncoder)> &&, std::function<void(WMT::Metal4RenderCommandEncoder)> &&,
     uint64_t, unsigned *

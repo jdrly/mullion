@@ -23,6 +23,15 @@ test('host_condition_variable', executable('host_condition_variable', 'condition
      include_directories : [mullion_native_include_path, include_directories('../../src/util')],
      dependencies : dependency('threads', native : true), override_options : ['cpp_std=c++20'], native : true),
      suite : 'host')
+# a present waits a bounded time for a drawable, and the last release frees the presenter (mullion_presenter.hpp), with
+# the bridge faked as far as a present calls it: what else the source needs goes with its unused functions
+test('host_presenter', executable('host_presenter', 'presenter.cpp',
+     include_directories : [mullion_include_path, mullion_native_include_path,
+                            include_directories('../../src/mullion', '../../src/winemetal', '../../src/util')],
+     # log.hpp's, which only a Windows compiler knows; vptr checks would name types of the functions that go
+     cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers', '-fno-sanitize=vptr'],
+     link_args : ['-Wl,-dead_strip'], dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # which waits for a fence are warned of, and when (d3d12_outstanding_waits.hpp)
 test('host_outstanding_waits', executable('host_outstanding_waits', 'outstanding_waits.cpp',
      dependencies : dependency('threads', native : true), override_options : ['cpp_std=c++20'], native : true),
