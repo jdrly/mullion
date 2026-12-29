@@ -36,6 +36,15 @@ test('host_display_cache', executable('host_display_cache', 'display_cache.cpp',
 test('host_window_occlusion', executable('host_window_occlusion', 'window_occlusion.cpp',
                                          include_directories : include_directories('../../src/winemetal'),
                                          override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# the watch of a view winemac.drv made, over its release and the next swap chain (winemetal_unix.c)
+view_watch_parts = custom_target(input : ['view_watch_parts.py', '../../src/winemetal/unix/winemetal_unix.c'],
+                                 output : 'view_watch_parts.hpp',
+                                 depend_files : 'objc_parts.py',
+                                 command : [find_program('python3', native : true), '-I', '@INPUT@', '@OUTPUT@'])
+test('host_view_watch', executable('host_view_watch', ['view_watch.cpp', view_watch_parts],
+     include_directories : include_directories('../../src/winemetal'),
+     dependencies : dependency('threads', native : true), override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host')
 # a timed wait ends at its time and not at a wakeup before (thread.hpp's Windows branch), with Win32 faked
 test('host_condition_variable', executable('host_condition_variable', 'condition_variable.cpp',
      include_directories : [mullion_native_include_path, include_directories('../../src/util')],
@@ -114,6 +123,7 @@ test('host_sample_mask', executable('host_sample_mask', 'sample_mask.cpp',
 # what a Metal 4 command buffer leaves for the next (winemetal_unix.c), whose Objective-C only Apple's compiler takes
 metal4_parts = custom_target(input : ['metal4_parts.py', '../../src/winemetal/unix/winemetal_unix.c'],
                              output : 'metal4_parts.hpp',
+                             depend_files : 'objc_parts.py',
                              command : [find_program('python3', native : true), '-I', '@INPUT@', '@OUTPUT@'])
 test('host_metal4_buffers', executable('host_metal4_buffers', ['metal4_buffers.cpp', metal4_parts],
      include_directories : include_directories('../../src/winemetal'),

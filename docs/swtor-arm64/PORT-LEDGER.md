@@ -73,6 +73,7 @@ Direct3D 11 can run on.
 | Draws and dispatches without a pipeline are left out, in whichever call they come | `winemetal_unix.c` | owed: not filed |
 | A compute encoder leaves no slot of its argument table set, a function table's included | `winemetal_unix.c` | owed: not filed |
 | A frame dropped for want of a drawable waits out no sync interval, and the drawable thread's closure keeps nothing | `mullion_presenter.cpp`, `.hpp` | owed: not filed, with `fbfdb033`, whose thread it is |
+| A view winemac.drv gives again after its release is watched again, and a watch keeps no view alive | `winemetal_unix.c` | not needed: it has no `MullionViewWatch`, which came with `fbfdb033` |
 
 `tests/host/metal4_buffers.cpp` and `metal4_parts.py` test the first four and go with them. None of these changes the
 codegen id.
