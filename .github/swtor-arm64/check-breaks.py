@@ -22,8 +22,11 @@ def wrong(root):
         # --numstat alone would not try the patch
         git = subprocess.run(['git', 'apply', '--check', '--numstat', '-z', patch.resolve()], cwd=root,
                              capture_output=True, text=True)
-        others = [path for path in (line.split('\t', 2)[2] for line in git.stdout.split('\0') if line)
-                  if not path.startswith(SOURCES)]
+        # it names a renamed file by its new path only, and by its old one in reverse
+        reverse = subprocess.run(['git', 'apply', '--numstat', '-R', '-z', patch.resolve()], cwd=root,
+                                 capture_output=True, text=True)
+        paths = dict.fromkeys(line.split('\t', 2)[2] for line in (reverse.stdout + git.stdout).split('\0') if line)
+        others = [path for path in paths if not path.startswith(SOURCES)]
         if git.returncode:
             lines.append(f'{patch.name}: does not apply: {" ".join(git.stderr.split())}')
         elif others:
@@ -42,6 +45,10 @@ def self_test():
     def change(path, old='a'):
         return f'# a fault\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{old}\n+b\n'
 
+    def rename(old, new):
+        return (f'# a fault\ndiff --git a/{old} b/{new}\nsimilarity index 100%\n'
+                f'rename from {old}\nrename to {new}\n')
+
     cases = {
         'good': (change('src/a.cpp'), None),
         'libs': (change('libs/a.cpp'), None),
@@ -49,11 +56,14 @@ def self_test():
         'gone': (change('src/gone.cpp'), 'does not apply'),
         'empty': ('# a fault\n', 'does not apply'),
         'other': (change('src/a.cpp') + change('tests/breaks/x.txt'), 'changes tests/breaks/x.txt,'),
+        'renamed': (rename('src/a.cpp', 'libs/b.cpp'), None),
+        'renamed-in': (rename('README.md', 'src/foo.cpp'), 'changes README.md,'),
+        'renamed-out': (rename('src/a.cpp', 'foo.cpp'), 'changes foo.cpp,'),
     }
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         subprocess.run(['git', 'init', '-q', root], check=True)
-        for path in ('src/a.cpp', 'libs/a.cpp', 'tests/breaks/x.txt'):
+        for path in ('src/a.cpp', 'libs/a.cpp', 'tests/breaks/x.txt', 'README.md'):
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_text('a\n')
         for name, (text, _) in cases.items():
