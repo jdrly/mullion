@@ -34,7 +34,6 @@ env:
   COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
   # empty on a push, for which .github/swtor/breaks.py then leaves nothing out
   BASE: ${{ github.event.pull_request.base.sha }}
-  XCODE_VERSION: "27.2"
   # meson.build's -mmacosx-version-min for the native side, which LLVM is linked into
   MACOSX_DEPLOYMENT_TARGET: "15.0"
   MESON_VERSION: 1.12.1
@@ -161,7 +160,7 @@ jobs:
     needs: [lint]
     # Lint runs for pull requests only; !cancelled() lets this job run when Lint is skipped on push
     if: ${{ !cancelled() && (github.event_name == 'push' || (needs.lint.result == 'success' && needs.lint.outputs.build == 'true')) }}
-    runs-on: ${{ github.event_name == 'push' && 'xcode-27' || 'macos-26' }}
+    runs-on: macos-26
     timeout-minutes: 120
     outputs:
       date: ${{ steps.stage.outputs.date }}
@@ -175,14 +174,7 @@ jobs:
           submodules: true
           persist-credentials: false
       - name: Select Xcode
-        run: |
-          if [[ $GITHUB_EVENT_NAME == push ]]; then
-            sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
-            # airconv's and the command library's .metal sources need it; Xcode 26 and later ship without it
-            xcrun -f metal >/dev/null 2>&1 || { echo "Downloading the Metal toolchain"; xcodebuild -downloadComponent MetalToolchain; }
-          else
-            .github/select-xcode.sh
-          fi
+        run: .github/select-xcode.sh
       - name: Install meson
         run: pip3 install --break-system-packages "meson==$MESON_VERSION" "ninja==$NINJA_VERSION"
       - name: Script syntax
@@ -284,7 +276,7 @@ jobs:
         run: |
           { echo '### Compiler cache'; echo '```'; .github/swtor/ccache.zsh stats; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
 
-      # a different Xcode cannot use the push's cache. seed that pull request once per toolchain
+      # a push's cache serves only its own Xcode: when the image's changes, seed the pull request once
       - name: Save the compiler cache
         if: >-
           (github.event_name == 'push' && github.ref == 'refs/heads/swtor-on-mac') ||

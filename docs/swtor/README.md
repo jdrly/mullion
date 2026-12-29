@@ -996,11 +996,13 @@ into `swtor-on-mac`, so two of them can each pass and still break each other. Th
   instead of skipping it, and their breaks, four at a time. `ALL_CPP_TESTS` and `ALL_PY_TESTS` in `tools/verify.sh` are
   the list; a host test that isn't in it runs on macOS. It uses Python 3.14, as the macOS runner does: with the image's
   3.12, `tests/run.py` leaves its mark on the lock when a signal interrupts a `join()`, and `host_lock` fails.
-- **Build x86_64 (macOS)** (`build-macos`). I keep every non-ignored push on `xcode-27` with Xcode 27.2 for
-  publication. To avoid waiting for that runner on pull requests, I use `macos-26` after `Lint` succeeds with
-  `build=true`. On that runner `.github/select-xcode.sh` selects the newest Xcode, requires macOS SDK 26.4 or
-  later and installs the Metal toolchain if missing. Both jobs use the same release settings, `meson setup --cross-file
-  build-win64.txt -Denable_d3d12=true -Denable_nvapi=false -Denable_nvngx=false --buildtype release --strip`, with
+- **Build x86_64 (macOS)** (`build-macos`, `macos-26`, on every push that isn't ignored and on a pull request once
+  `Lint` succeeds with `build=true`). `.github/select-xcode.sh` selects the image's newest Xcode, requires macOS SDK
+  26.4 or later and installs the Metal toolchain if missing. Pushes ran on `xcode-27` until two of them got no runner
+  within 15 minutes (runs 51498208383 and 52496227401) and published nothing. An SDK before 27 compiles out the bridge's
+  one macOS 27 call, `jitteredMotionVectorsEnabled`, which here only the option `metalfx.jitteredMotionVectors` (off)
+  would ask for: NGX isn't built. Every run uses the same release
+  settings, `meson setup --cross-file build-win64.txt -Denable_d3d12=true -Denable_nvapi=false -Denable_nvngx=false --buildtype release --strip`, with
   llvm-mingw for the DLLs, 3Shain's Wine `v8.16-3shain` for Wine's files and LLVM 15.0.7 built without assertions. It
   checks out the whole history, so `git describe` finds upstream's last `v` tag. Stage signs `winemetal.so` ad hoc and
   adds `VERSION`, `SOURCE` and the licences (§ Releases). `.github/swtor/check-build.py` then checks the staged files
@@ -1043,10 +1045,11 @@ into `swtor-on-mac`, so two of them can each pass and still break each other. Th
 
   The build checks also compute the converter's codegen id again from the checkout (`tools/codegen_id.py`,
   [caches.md](caches.md)) and require it in `d3d11.dll` and `d3d12core.dll`, which key the shader cache on it, and in
-  `VERSION`. I include the Metal compiler version in the id, so a pull request can have a different id from
-  the published build of the same tree. For example, I published `4e3ece09bd25` for `376c6dae` with Xcode 27.2
-  (run 51449387220). The fifth break is a converter change the build's id doesn't follow: the id of the checkout with one
-  comment more in `src/airconv/dxbc_converter.cpp`, against this build. Both DLLs and `VERSION` have to fail.
+  `VERSION`. I include the Metal compiler version in the id, so an image with another Xcode can give the same sources
+  another id, and players convert every shader again once. For example, `4e3ece09bd25`, which I published for `40d7060a`
+  with Xcode 27.2 (run 51509063325), is `a7809ae99087` with Xcode 26.6 (run 52489915909). The fifth break is a
+  converter change the build's id doesn't follow: the id of the checkout with one comment more in
+  `src/airconv/dxbc_converter.cpp`, against this build. Both DLLs and `VERSION` have to fail.
 
   The host breaks. Every `tests/breaks/host_<test>[.<n>].patch` is a break of the host test `host_<test>`, upstream's
   and the fork's, and the converter's `tests/breaks/d3d12_bounds_guarded.patch` and `.2.patch` are breaks of
