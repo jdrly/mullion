@@ -509,7 +509,7 @@ class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   uint32_t twin_bytes_per_texel_ = 0;
   mullion::mutex twins_mutex_;
   std::atomic<bool> twins_allocated_{false};
-  // lazy uncompressed cast twin: main texture keeps compression and is never renamed; cross-family views use cast_twin
+  // lazy uncompressed cast twin: main texture keeps compression and is never renamed; cross-family views use the twin
   bool cast_twin_eligible_ = false;
   WMTTextureInfo cast_twin_info_{};
   Flags<TextureAllocationFlag> cast_twin_flags_{};
@@ -621,7 +621,7 @@ public:
 
     WMTTextureInfo texture_info{};
     // committed private textures without simultaneous access omit WMTTextureUsagePixelFormatView on the main texture
-    // to keep Apple GPU lossless compression, allocating a PixelFormatView cast_twin lazily on first cross-family view
+    // to keep Apple GPU lossless compression, allocating a PixelFormatView cast twin lazily on first cross-family view
     const bool allow_cast_twin =
         !pHeap && !Reserved && !pTexture && !IsCpuVisibleHeap(&heap_props_) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED) &&
         !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
@@ -880,7 +880,7 @@ public:
   }
 
   // for an uncompressed texture that omitted WMTTextureUsagePixelFormatView to keep lossless compression, redirect
-  // cross-family views (or cross-layout views before Apple10) to a lazily allocated cast_twin without ever renaming
+  // cross-family views (or cross-layout views before Apple10) to a lazily allocated cast twin without ever renaming
   // the main texture
   HRESULT
   ResolveCastTwin(Texture *&tex, DXGI_FORMAT ViewFormat, WMTPixelFormat MetalFormat, bool writable) {
@@ -895,9 +895,9 @@ public:
         tex->main_writable.store(true, std::memory_order_release);
       return S_OK;
     }
-    if (!tex->cast_twin) {
+    if (!tex->castTwin()) {
       std::lock_guard<mullion::mutex> lock(twins_mutex_);
-      if (!tex->cast_twin) {
+      if (!tex->castTwin()) {
         if (!memory::Admit(device_->GetMTLDevice(),
                            [&] { return device_->GetMTLDevice().heapTextureSizeAndAlign(cast_twin_info_).size; }))
           return FAIL(E_OUTOFMEMORY);
@@ -907,12 +907,12 @@ public:
           return FAIL(E_OUTOFMEMORY);
         device_->RegisterResidency(twin->current()->texture());
         twin->cast_owner = tex;
-        tex->cast_twin = std::move(twin);
+        tex->setCastTwin(std::move(twin));
       }
     }
     if (writable)
       tex->cast_twin_writable.store(true, std::memory_order_release);
-    tex = tex->cast_twin.ptr();
+    tex = tex->castTwin();
     return S_OK;
   }
 
@@ -1092,8 +1092,8 @@ public:
       if (texture) {
         if (texture->planes)
           device->UnregisterResidency(texture->planes->current()->texture());
-        if (texture->cast_twin)
-          device->UnregisterResidency(texture->cast_twin->current()->texture());
+        if (auto *twin = texture->castTwin())
+          device->UnregisterResidency(twin->current()->texture());
         for (auto *side : {&texture->blocks, &texture->twins})
           for (auto &twin : *side)
             if (twin)

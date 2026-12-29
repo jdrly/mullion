@@ -1452,12 +1452,12 @@ public:
       }
 
       FoldClears(render);
-      // track which side of an uncompressed lazy cast_twin is written by this render pass
+      // track which side of an uncompressed lazy cast twin is written by this render pass
       for (unsigned i = 0; i < 8; i++) {
         if (auto *tex = targets_[i]) {
           if (tex->cast_owner)
             tex->cast_owner->cast_twin_dirty.store(2, std::memory_order_release);
-          else if (tex->cast_twin)
+          else if (tex->castTwin())
             tex->cast_twin_dirty.store(1, std::memory_order_release);
         }
       }
@@ -2553,10 +2553,9 @@ public:
     auto resource = static_cast<MTLD3D12Resource *>(pResource);
     if (!resource || !resource->texture)
       return;
-    if (resource->texture->cast_twin) {
+    if (auto *twin = resource->texture->castTwin()) {
       auto desc = resource->GetDesc();
       auto &base = resource->texture;
-      auto &twin = base->cast_twin;
       const uint32_t total_slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : desc.DepthOrArraySize;
       if (mip >= desc.MipLevels || slice >= total_slices || !PreBlit())
         return;
@@ -2571,8 +2570,8 @@ public:
       } else {
         base->cast_twin_dirty.store(0, std::memory_order_release);
       }
-      Texture *src = from_twin ? twin.ptr() : base.ptr();
-      Texture *dst = from_twin ? base.ptr() : twin.ptr();
+      Texture *src = from_twin ? twin : base.ptr();
+      Texture *dst = from_twin ? base.ptr() : twin;
       UsedTexture(src);
       UsedTexture(dst);
       for (UINT m = mip; m < mip + mips; m++) {
@@ -2638,7 +2637,7 @@ public:
   SyncTwins(ID3D12Resource *pResource, UINT subresource, bool written) {
     auto resource = static_cast<MTLD3D12Resource *>(pResource);
     if (!resource || !resource->texture ||
-        (!resource->texture->cast_twin && resource->texture->blocks.empty() && resource->texture->twins.empty()))
+        (!resource->texture->castTwin() && resource->texture->blocks.empty() && resource->texture->twins.empty()))
       return;
     auto desc = pResource->GetDesc();
     const UINT total_slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : desc.DepthOrArraySize;
@@ -2662,7 +2661,7 @@ public:
       list->SyncPlanes(src, src_subresource, true);
       list->SyncPlanes(dst, dst_subresource, true);
       if (auto *s = static_cast<MTLD3D12Resource *>(src);
-          s && s->texture && s->texture->cast_twin && s->texture->cast_twin_dirty.load(std::memory_order_acquire) == 2)
+          s && s->texture && s->texture->castTwin() && s->texture->cast_twin_dirty.load(std::memory_order_acquire) == 2)
         list->SyncTwins(src, src_subresource, true);
     }
     ~CopySync() {
@@ -4041,7 +4040,7 @@ public:
     }
     if (AttachmentDesc.Texture->cast_owner)
       AttachmentDesc.Texture->cast_owner->cast_twin_dirty.store(2, std::memory_order_release);
-    else if (AttachmentDesc.Texture->cast_twin)
+    else if (AttachmentDesc.Texture->castTwin())
       AttachmentDesc.Texture->cast_twin_dirty.store(1, std::memory_order_release);
     // the first free color of a clear pass of the same size, which has no view of the texture yet
     auto encoder_info = JoinableClear(AttachmentDesc);

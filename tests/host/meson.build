@@ -53,10 +53,11 @@ test('host_presenter', executable('host_presenter', 'presenter.cpp',
      cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers', '-fno-sanitize=vptr'],
      link_args : ['-Wl,-dead_strip'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
-# what Direct3D 12's queue and device do with work that never runs, which only a Windows compiler takes whole
+# parts of Direct3D 12's queue, device, pipelines, textures and command lists, which only a Windows compiler takes whole
 d3d12_parts = custom_target(input : ['d3d12_parts.py', '../../src/d3d12/d3d12_command_queue.cpp',
                                      '../../src/d3d12/d3d12_device.hpp', '../../src/d3d12/d3d12_device.cpp',
-                                     '../../src/d3d12/d3d12_pipeline_graphics.cpp'],
+                                     '../../src/d3d12/d3d12_pipeline_graphics.cpp',
+                                     '../../src/d3d12/d3d12_texture.cpp', '../../src/d3d12/d3d12_command_list.cpp'],
                             output : 'd3d12_parts.hpp',
                             command : [find_program('python3', native : true), '-I', '@INPUT@', '@OUTPUT@'])
 test('host_queue_ends', executable('host_queue_ends', ['queue_ends.cpp', d3d12_parts],
@@ -77,6 +78,17 @@ test('host_pipeline_compile', executable('host_pipeline_compile', ['pipeline_com
      # log.hpp's, which only a Windows compiler knows
      cpp_args : ['-D__cdecl=', '-Wno-missing-field-initializers'], link_args : ['-Wl,-dead_strip'],
      dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# threads that make a texture's first cast view and those that record with it (d3d12_texture.cpp,
+# d3d12_command_list.cpp)
+test('host_cast_twin', executable('host_cast_twin',
+     ['cast_twin.cpp', '../../src/mullion/mullion_format.cpp', '../../src/mullion/mullion_allocation.cpp',
+      '../../src/mullion/mullion_residency.cpp', d3d12_parts],
+     include_directories : [mullion_include_path, mullion_native_include_path,
+                            include_directories('../../src/mullion', '../../src/winemetal', '../../src/util')],
+     # log.hpp's, which only a Windows compiler knows; vptr checks would name types of the functions that go
+     cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers', '-fno-sanitize=vptr'],
+     link_args : ['-Wl,-dead_strip'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # a pipeline list as it is read, and what is known of its pipelines from launch to launch (d3d12_pipeline_list.hpp)
 test('host_pipeline_list', executable('host_pipeline_list', ['pipeline_list.cpp', '../../src/d3d12/d3d12_pipeline_list.cpp',

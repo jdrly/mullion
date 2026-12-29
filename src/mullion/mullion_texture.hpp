@@ -332,10 +332,20 @@ public:
   // holds their contents, except what the GPU wrote to its blocks since a barrier ordered it (MTLD3D12CommandList)
   std::vector<Rc<Texture>> blocks, twins;
   // an uncompressed texture's lazy cross-family cast twin (with WMTTextureUsagePixelFormatView): allocated on first
-  // cross-family view so the main texture keeps Apple GPU lossless compression and is never renamed
-  Rc<Texture> cast_twin;
+  // cross-family view so the main texture keeps Apple GPU lossless compression and is never renamed. a command list
+  // may record with the texture while another thread makes that view, so a twin seen here is whole
+  Texture *
+  castTwin() const {
+    return cast_twin_.load(std::memory_order_acquire);
+  }
+  // set once, when the twin is whole: its caller serializes calls
+  void
+  setCastTwin(Rc<Texture> &&twin) {
+    cast_twin_ref_ = std::move(twin);
+    cast_twin_.store(cast_twin_ref_.ptr(), std::memory_order_release);
+  }
   Texture *cast_owner = nullptr;
-  // 0 = synced, 1 = main written, 2 = cast_twin written
+  // 0 = synced, 1 = main written, 2 = cast twin written
   mutable std::atomic<uint8_t> cast_twin_dirty{0};
   mutable std::atomic<bool> main_writable{false};
   mutable std::atomic<bool> cast_twin_writable{false};
@@ -401,6 +411,9 @@ private:
 
   enum class FormatView : uint8_t { Fixed, Deferred, Moved };
   std::atomic<FormatView> format_view_ = FormatView::Fixed;
+
+  Rc<Texture> cast_twin_ref_;
+  std::atomic<Texture *> cast_twin_{nullptr};
 
   WMTTextureInfo info_;
   unsigned bytes_per_image_ = 0;
