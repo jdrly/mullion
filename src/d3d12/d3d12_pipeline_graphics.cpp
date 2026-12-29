@@ -2174,6 +2174,9 @@ public:
         return FAIL(E_INVALIDARG);
       info.vertex_function = vs_func.handle;
       info.fragment_function = ps_func.handle;
+      // before the compile is queued: InitializePSO writes members that CreatePipeline reads on the compile thread
+      if (adjacency && !(topology_inputs_ = geometry_inputs()))
+        return FAIL(E_FAIL);
       if (DeferredPipeline::Enabled()) {
         // Metal's compile of it on a compile thread (DeferredPipeline); a failure there leaves `pso` null, and the
         // draws of it are dropped as those of a pipeline that could not be made. the functions go with it, and not the
@@ -2190,8 +2193,6 @@ public:
         DumpShaders({pDesc->VS, pDesc->PS});
         return E_FAIL;
       }
-      if (adjacency && !(topology_inputs_ = geometry_inputs()))
-        return FAIL(E_FAIL);
     } else {
       // every factor there is, and what a vertex of the domain shader's takes of a mesh
       SM50_SHADER_PSO_TESSELLATOR_DATA pso_tess{};

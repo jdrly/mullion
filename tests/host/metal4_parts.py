@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-# writes the functions of winemetal_unix.c that keep a Metal 4 command buffer's state, which only Apple's Objective-C
-# compiler takes, as C++ into a header: `metal4_parts.py <winemetal_unix.c> <header>`. their text stays the bridge's:
-# a message becomes Send(receiver, "selector", arguments...), a class a struct and a method its member function. what is
-# left of the two decoders' switches is the cases in KEPT
+# writes the functions of winemetal_unix.c that keep a Metal 4 command buffer's state, and Metal 3's decoder of draws,
+# which only Apple's Objective-C compiler takes, as C++ into a header: `metal4_parts.py <winemetal_unix.c> <header>`.
+# their text stays the bridge's: a message becomes Send(receiver, "selector", arguments...), a class a struct and a
+# method its member function. what is left of the decoders' switches is the cases in KEPT, and a render pass goes
+# without its descriptor's attachments
 import re
 import sys
 
@@ -11,6 +12,7 @@ with open(source, encoding="utf-8") as f:
     bridge = f.read()
 
 KEPT = {
+    "_MTLRenderCommandEncoder_encodeCommands": ["Nop", "SetPSO", "Draw"],
     "metal4_render": ["Nop", "SetPSO", "Draw"],
     "metal4_compute": ["SetPSO", "SetBuffer", "SetBufferOffset", "SetTexture", "SetVisibleFunctionTable", "Dispatch",
                        "DispatchThreads", "UpdateFence"],
@@ -31,13 +33,22 @@ def function(name):
 
 def cut(name):
     text = function(name)
-    prefix = {"metal4_render": "WMTRenderCommand", "metal4_compute": "WMTComputeCommand"}[name]
+    prefix = "WMTComputeCommand" if name == "metal4_compute" else "WMTRenderCommand"
     labels = r"^    case (\w+):(?:\n    case \w+:)*(?: \{\n.*?^    \}\n|\n.*?^      break;\n)"
     cases = re.findall(labels, text, re.M | re.S)
     missing = {prefix + k for k in KEPT[name]} - set(cases)
     if missing:
         sys.exit(f"{name}: no case for {missing}")
     return re.sub(labels, lambda m: m[0] if m[1].removeprefix(prefix) in KEPT[name] else "", text, flags=re.M | re.S)
+
+
+def without_attachments(text):
+    text, passes = re.subn(r"^      const struct WMTRenderPassInfo \*info = [^\n]*\n"
+                           r"(      MTL4RenderPassDescriptor \*[^\n]*\n).*?(?=^      state->encoder = )", r"\1",
+                           text, flags=re.M | re.S)
+    if passes != 1:
+        sys.exit(f"{passes} render passes in {source}, not one")
+    return text
 
 
 def closing(text, at):
@@ -114,12 +125,15 @@ parts = [
     method("MullionMetal4Parts", "dealloc"),
     *map(function, ("metal4_table", "metal4_buffer", "metal4_offset", "metal4_texture")),
     function("_MTL4CommandBuffer_new"),
+    without_attachments(function("_MTL4CommandBuffer_encoder")),
+    function("_MTL4CommandEncoder_endEncoding"),
     function("_MTL4CommandBuffer_commit"),
     one("kMetal4ErrorCheckMS", r"^enum \{ kMetal4ErrorCheckMS = [^\n]*\n"),
     function("_MTL4CommandBuffer_waitUntilCompleted"),
     function("_MTL4CommandBuffer_waitForGPU"),
     cut("metal4_render"),
     cut("metal4_compute"),
+    cut("_MTLRenderCommandEncoder_encodeCommands"),
 ]
 text = "\n".join(parts)
 # comments first: an apostrophe or a bracket in one is no code
@@ -131,6 +145,8 @@ text = re.sub(r"\bid<\w+>", "id", text)
 text = re.sub(r"@synchronized\((\w+)\) \{", r"if (Synchronized lock(\1); true) {", text)
 text = re.sub(r"if \(@available\(macOS 26\.0, \*\)\) \{", "if (true) {", text)
 text = re.sub(r"(struct \w+ \*)(\w+) = obj;", r"\1\2 = (\1)obj;", text)
+text = re.sub(r"(struct \w+ \*)(\w+) = (\w+->\w+\.ptr)", r"\1\2 = (\1)\3", text)
+text = text.replace("calloc(", "(MTLGPUAddress *)calloc(").replace("@YES", "id(uint64_t(1))")
 text = re.sub(r"\bdesc\.", "desc->", text)
 text = re.sub(r"enum (\w+) type = next->type;", r"\1 type = \1(next->type);", text)
 text = text.replace("next = next->next.ptr;", "next = (const struct wmtcmd_base *)next->next.ptr;")

@@ -1,8 +1,9 @@
 // contract: a Metal 4 command buffer leaves nothing for the next. one that is never committed ends its commands before
 // another takes its allocator (MTL4CommandBuffer beginCommandBufferWithAllocator:); a compute encoder finds no slot of
-// its argument table as an earlier one left it; without a pipeline nothing is drawn or dispatched, whichever call that
-// comes in; and a wait hears of an error whose event never comes within milliseconds. the functions are
-// winemetal_unix.c's, as C++ (metal4_parts.py), and Metal's objects are fakes that take only what Metal does
+// its argument table as an earlier one left it, and a buffer replaces a function table in its slot; without a pipeline
+// nothing is drawn or dispatched, whichever call that comes in, on Metal 3 as well; and a wait hears of an error whose
+// event never comes within milliseconds. the functions are winemetal_unix.c's, as C++ (metal4_parts.py), and Metal's
+// objects are fakes that take only what Metal does
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -69,7 +70,10 @@ using MTLGPUAddress = uint64_t;
 using MTLPrimitiveType = int;
 enum { STATUS_SUCCESS };
 enum { MTL4CommandQueueErrorDomain, MTL4CommandQueueErrorOutOfMemory };
-enum { MTLStageDispatch = 1, MTLStageBlit = 2, MTLStageAccelerationStructure = 4 };
+enum { MTLStageDispatch = 1, MTLStageBlit = 2, MTLStageAccelerationStructure = 4, MTLStageAll = 7 };
+enum { MTL4VisibilityOptionDevice = 1, MTL4VisibilityOptionResourceAlias = 2 };
+enum { MTL4TimestampGranularityPrecise };
+constexpr uint64_t MTLCounterDontSample = ~0ull;
 enum MTLRenderStages { MTLRenderStageVertex, MTLRenderStageFragment, MTLRenderStageObject, MTLRenderStageMesh };
 #define YES true
 #ifndef MAX
@@ -112,6 +116,7 @@ struct MTL4CommitOptions : Object {
   }
 };
 struct MTLResidencySetDescriptor : Object {};
+struct MTL4RenderPassDescriptor : Object {};
 struct MTL4ArgumentTableDescriptor : Object {
   NSUInteger maxBufferBindCount, maxTextureBindCount, maxSamplerStateBindCount;
   bool initializeBindings;
@@ -189,7 +194,8 @@ struct Encoder : Object {
       EXPECT(pipeline);
       runs++;
     } else {
-      EXPECT(message == "updateFence:afterEncoderStages:");
+      EXPECT(message == "updateFence:afterEncoderStages:" || message == "waitForFence:beforeEncoderStages:" ||
+             message == "stages" || message == "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:");
     }
     return nil;
   }
@@ -215,6 +221,10 @@ struct CommandBuffer : Object {
     } else if (message == "endCommandBuffer") {
       EXPECT(allocator->begun && !ended++ && !(encoder && encoder->open));
       allocator->begun = false;
+    } else if (message == "renderCommandEncoderWithDescriptor:" || message == "computeCommandEncoder") {
+      EXPECT(allocator->begun && !(encoder && encoder->open));
+      pool.push_back(encoder = new Encoder);
+      return encoder;
     } else {
       EXPECT(message == "useResidencySet:");
     }
@@ -311,6 +321,23 @@ static NSMutableArray *metal4_parts(Queue *queue) { return &queue->parts; }
 static MTLGPUAddress metal4_address(MullionMetal4Buffer *, obj_handle_t buffer) { return buffer; }
 static void metal4_application(MullionMetal4Buffer *, id) {}
 static void metal4_resident(MullionMetal4Buffer *, id) {}
+struct MullionMetal4Encoder;
+static void metal4_begin_samples(MullionMetal4Encoder *, const void *) {}
+static void metal4_stamp_after_blits(MullionMetal4Encoder *) {}
+static bool SamplesVertexStage(const WMTSampleBufferAttachmentInfo *) { return false; }
+// what is kept with an object, by its key
+static std::map<std::pair<uint64_t, const void *>, uint64_t> associated;
+enum { OBJC_ASSOCIATION_RETAIN_NONATOMIC };
+static id
+objc_getAssociatedObject(id object, const void *key) {
+  auto found = associated.find({object.bits, key});
+  return found == associated.end() ? nil : id(found->second);
+}
+static void
+objc_setAssociatedObject(id object, const void *key, id value, int) {
+  EXPECT(object);
+  associated[{object.bits, key}] = value.bits;
+}
 #include "metal4_parts.hpp"
 
 // a message to one of these, which has methods of its own
@@ -350,28 +377,23 @@ struct Rig {
     _MTL4CommandBuffer_new(&made);
     return id(made.ret);
   }
-  // as _MTL4CommandBuffer_encoder does: compute work goes on in the buffer's open compute encoder
   MullionMetal4Encoder *
   Encode(MullionMetal4Buffer *buffer, bool render) {
-    if (!render && buffer->compute)
-      return buffer->compute;
-    auto state = new MullionMetal4Encoder();
-    state->owner = buffer;
-    state->bases = state->inline_bases;
-    state->render = render;
-    Send(buffer->objects, "addObject:", state);
-    Release(state);
-    auto encoder = new Encoder;
-    state->encoder = encoder;
-    static_cast<CommandBuffer *>(buffer->buffer)->encoder = encoder;
-    if (!render)
-      buffer->compute = state;
-    return state;
+    unixcall_metal4_encoder made{};
+    made.buffer = id(buffer), made.kind = render ? WMTMetal4Render : WMTMetal4Compute;
+    _MTL4CommandBuffer_encoder(&made);
+    return id(made.ret);
   }
 };
 static Encoder &
 Metal(MullionMetal4Encoder *state) {
   return *static_cast<Encoder *>(state->encoder);
+}
+static void
+End(MullionMetal4Encoder *state) {
+  unixcall_generic_obj_uint64_noret ended{};
+  ended.handle = id(state);
+  _MTL4CommandEncoder_endEncoding(&ended);
 }
 static void
 Commit(MullionMetal4Buffer *buffer) {
@@ -427,15 +449,24 @@ SetBuffer(MullionMetal4Encoder *state, obj_handle_t buffer, uint8_t index) {
 static void
 Dropped() {
   Rig rig;
-  for (int round = 0; round < 6; round++) {
+  for (int round = 0; round < 10; round++) {
     auto buffer = rig.Buffer();
-    if (round % 2) {
+    // a render encoder left open, alone or after a compute encoder and one that ended
+    if (round > 5) {
+      if (round % 2) {
+        Run(rig.Encode(buffer, false));
+        End(rig.Encode(buffer, true));
+      }
+      auto render = rig.Encode(buffer, true);
+      SetPipeline(render, 1);
+      Run(render);
+    } else if (round % 2) {
       auto compute = rig.Encode(buffer, false);
       SetPipeline(compute, 1);
       SetBuffer(compute, 0x1000, 1);
       Run(compute);
     }
-    if (round > 3) {
+    if (round == 4 || round == 5 || round > 7) {
       buffer->fail(nullptr);
       Commit(buffer);
       EXPECT(buffer->feedback.status == WMTCommandBufferStatusError);
@@ -457,6 +488,7 @@ Dropped() {
   Release(buffer);
   EXPECT(metal->ended == 1 && rig.device.allocators == 1);
   Release(metal);
+  DrainPool();
 
   // one that Metal didn't give never began, and has nothing to end
   no_buffer = true;
@@ -515,9 +547,52 @@ NoPipeline() {
     Run(state);
     EXPECT(Metal(state).runs == 3 * runs);
     if (render)
-      Metal(state).open = false;
+      End(state);
     Release(buffer);
   }
+}
+
+// Metal 3's decoder has no state of its own between calls, so the encoder keeps it
+static void
+NoPipelineMetal3() {
+  Encoder encoder, other;
+  auto call = [](Encoder &encoder, WMTRenderCommandType type, auto command) {
+    command.type = type;
+    unixcall_generic_obj_cmd_noret call{};
+    call.encoder = id(&encoder), call.cmd_head.set(&command);
+    _MTLRenderCommandEncoder_encodeCommands(&call);
+  };
+  auto pipeline = [&](Encoder &encoder, obj_handle_t pipeline) {
+    wmtcmd_render_setpso command{};
+    command.pso = pipeline;
+    call(encoder, WMTRenderCommandSetPSO, command);
+  };
+  auto draw = [&](Encoder &encoder) { call(encoder, WMTRenderCommandDraw, wmtcmd_render_draw{}); };
+  // the presenter's calls with a pipeline that could not be built, and draws that go on after it
+  pipeline(encoder, 0);
+  draw(encoder), draw(encoder);
+  EXPECT(encoder.runs == 0);
+  // another encoder's draws are not left out
+  pipeline(other, 1);
+  draw(other);
+  EXPECT(other.runs == 1);
+  pipeline(encoder, 1);
+  draw(encoder), draw(encoder);
+  EXPECT(encoder.runs == 2);
+  pipeline(encoder, 0);
+  draw(encoder);
+  EXPECT(encoder.runs == 2);
+  // in one call as well, and what that leaves for the next
+  wmtcmd_render_setpso set{}, none{};
+  wmtcmd_render_draw drawn{};
+  set.pso = 2, set.next.set(&drawn);
+  drawn.type = WMTRenderCommandDraw, drawn.next.set(&none);
+  none.type = WMTRenderCommandSetPSO;
+  call(encoder, WMTRenderCommandSetPSO, set);
+  EXPECT(encoder.runs == 3);
+  draw(encoder);
+  EXPECT(encoder.runs == 3);
+  associated.clear();
 }
 
 static void
@@ -559,11 +634,41 @@ StaleSlots() {
   Release(buffer);
 }
 
+// a buffer in a function table's slot replaces it within one encoder, also the buffer the slot had before and none, and
+// a slot past the mask's 64 is emptied with the others
+static void
+FunctionTableSlots() {
+  Rig rig;
+  auto buffer = rig.Buffer();
+  auto state = rig.Encode(buffer, false);
+  auto functions = [&](uint8_t index) {
+    wmtcmd_compute_setvisiblefunctiontable command{};
+    command.table = 0x4000, command.index = index;
+    Compute(state, WMTComputeCommandSetVisibleFunctionTable, command);
+  };
+  SetBuffer(state, 0x1000, 3);
+  auto &slots = Metal(state).table->buffers;
+  functions(3);
+  EXPECT(slots.at(3) == 0x4000);
+  SetBuffer(state, 0x1000, 3);
+  EXPECT(slots.at(3) == 0x1000);
+  functions(3);
+  SetBuffer(state, 0, 3);
+  EXPECT(!slots.count(3));
+  functions(63), functions(64), functions(70);
+  EXPECT(slots.size() == 3 && buffer->buffers_mask[Metal4ComputeBinding] == (1ull << 63 | 1ull << 3));
+  buffer->closeCompute();
+  EXPECT(slots.empty());
+  Release(buffer);
+}
+
 int
 main() {
   Dropped();
   Waits();
   NoPipeline();
+  NoPipelineMetal3();
   StaleSlots();
+  FunctionTableSlots();
   std::puts("passed");
 }

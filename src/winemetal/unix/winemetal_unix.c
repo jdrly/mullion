@@ -1225,8 +1225,11 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
   const struct wmtcmd_base *next = params->cmd_head.ptr;
   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
-  // a pipeline that could not be built is set as none: the draws after it are left out until another is set
-  bool pipeline = true;
+  // a pipeline that could not be built is set as none: the draws after it are left out until another is set, in
+  // whichever call they come (Presenter::encodeCommands makes a call for each command)
+  static char missing_pipeline;
+  const bool had_pipeline = !objc_getAssociatedObject(encoder, &missing_pipeline);
+  bool pipeline = had_pipeline;
   bool has_rs = false;
   struct wmtcmd_render_setrasterizerstate last_rs = {0};
   while (next) {
@@ -1631,6 +1634,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     next = next->next.ptr;
   }
+  if (encoder && pipeline != had_pipeline)
+    objc_setAssociatedObject(encoder, &missing_pipeline, pipeline ? nil : @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   return STATUS_SUCCESS;
 }
 
@@ -6287,6 +6292,8 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   id<MTLIndirectCommandBuffer> parts;
   NSUInteger parts_used;
   id compute;
+  // the open render encoder's, which `objects` keeps
+  id<MTL4CommandEncoder> render;
   uint64_t value;
   struct WMTMetal4BindingCounts bindings;
   struct WMTMetal4Feedback feedback;
@@ -6456,8 +6463,9 @@ API_AVAILABLE(macos(26.0)) metal4_clear_tables(MullionMetal4Buffer *owner, unsig
 }
 - (void)dealloc {
   // one never committed (every one after a removed device, a cancelled gate's) or that failed as it was encoded still
-  // has its commands open, and its compute encoder: an allocator takes no other buffer's commands before they end
+  // has its commands open, and its encoder: an allocator takes no other buffer's commands before they end
   if (begun) {
+    [render endEncoding];
     [self closeCompute];
     [buffer endCommandBuffer];
   }
@@ -6915,6 +6923,7 @@ _MTL4CommandBuffer_encoder(void *obj) {
       metal4_resident(owner, (id<MTLBuffer>)info->visibility_buffer);
       state->encoder = [[owner->buffer renderCommandEncoderWithDescriptor:descriptor] retain];
       [descriptor release];
+      owner->render = state->encoder;
     } else {
       state->encoder = [[owner->buffer computeCommandEncoder] retain];
       [state->encoder waitForFence:owner->fence
@@ -6993,6 +7002,7 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
     if (state->render) {
       metal4_clear_tables(state->owner, 0, Metal4ComputeBinding);
       [state->encoder endEncoding];
+      state->owner->render = nil;
     } else if (!p->arg)
       [state->owner closeCompute];
   }
@@ -7919,8 +7929,15 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
       metal4_resident(state->owner, (id<MTLVisibleFunctionTable>)body->table);
       [metal4_table(state, Metal4ComputeBinding) setResource:[(id<MTLVisibleFunctionTable>)body->table gpuResourceID]
                                                atBufferIndex:body->index];
-      // a slot of the table's buffers, which the encoder's end empties with them (metal4_clear_tables)
-      state->owner->buffers_mask[Metal4ComputeBinding] |= 1ull << body->index;
+      // a slot of the table's buffers, which the encoder's end empties with them (metal4_clear_tables), and which
+      // holds no address: whatever buffer comes next is set, even none
+      if (body->index < 32)
+        state->last_addr[Metal4ComputeBinding * 32 + body->index] = ~(MTLGPUAddress)0;
+      if (body->index < 64)
+        state->owner->buffers_mask[Metal4ComputeBinding] |= 1ull << body->index;
+      else
+        state->owner->buffers_set[Metal4ComputeBinding] =
+            MAX(state->owner->buffers_set[Metal4ComputeBinding], body->index + 1u);
       break;
     }
     case WMTComputeCommandWaitForFence: {

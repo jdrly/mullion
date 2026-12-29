@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-# writes what Direct3D 12's queue does with work it never runs, which only a Windows compiler takes whole, as it is into
-# a header, in sections a test includes one at a time (#define PART_...):
-# `d3d12_parts.py <d3d12_command_queue.cpp> <d3d12_device.hpp> <d3d12_device.cpp> <header>`
+# writes what Direct3D 12's queue does with work it never runs, and how a pipeline's compile is queued, which only a
+# Windows compiler takes whole, as they are into a header, in sections a test includes one at a time (#define PART_...):
+# `d3d12_parts.py <d3d12_command_queue.cpp> <d3d12_device.hpp> <d3d12_device.cpp> <d3d12_pipeline_graphics.cpp>
+# <header>`
 import re
 import sys
 
@@ -10,7 +11,7 @@ texts = []
 for source in sources:
     with open(source, encoding="utf-8") as f:
         texts.append(f.read())
-queue, device_hpp, device = texts
+queue, device_hpp, device, graphics = texts
 
 
 def one(text, name, pattern):
@@ -60,6 +61,18 @@ sections = {
     "ARCHIVE": [
         one(device, "ShardPath", r"^  std::string\n  ShardPath\(.*?(?=^  WMT::Reference<WMT::DepthStencilState>\n)")
         .replace(" override", ""),
+    ],
+    # a graphics pipeline's: what it keeps of a Metal pipeline, how it makes one, and Initialize's branch of a pipeline
+    # of a vertex and a pixel shader, once their functions are there
+    "DESCRIPTOR": [
+        one(graphics, "PipelineDescriptor", r"^  struct PipelineDescriptor \{.*?^  \};\n[^\n]* pipeline_descriptors_;\n"),
+    ],
+    "CREATE_PIPELINE": [
+        one(graphics, "CreatePipeline", r"^  template <typename Info>\n  [^\n]*\n  CreatePipeline\(.*?^  \}\n"),
+    ],
+    "PLAIN_PIPELINE": [
+        one(graphics, "vertex_function", r"^      if \(!vs_func\)\n        return [^\n]*\n"
+                                         r"(      info\.vertex_function = .*?)^    \} else \{\n"),
     ],
 }
 with open(header, "w", encoding="utf-8") as f:
