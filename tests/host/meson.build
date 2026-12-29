@@ -45,6 +45,21 @@ test('host_queue_ends', executable('host_queue_ends', ['queue_ends.cpp', d3d12_p
      include_directories : [mullion_native_include_path, include_directories('../../src/util')],
      cpp_args : ['-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# which pipelines the archive says it kept, and which files a failed write leaves (d3d12_device.cpp)
+test('host_pipeline_archive', executable('host_pipeline_archive', ['pipeline_archive.cpp', d3d12_parts],
+     include_directories : [mullion_native_include_path, include_directories('../../src/winemetal', '../../src/util')],
+     cpp_args : ['-Wno-missing-field-initializers'], link_args : ['-Wl,-dead_strip'],
+     dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# a pipeline list as it is read, and what is known of its pipelines from launch to launch (d3d12_pipeline_list.hpp)
+test('host_pipeline_list', executable('host_pipeline_list', ['pipeline_list.cpp', '../../src/d3d12/d3d12_pipeline_list.cpp',
+                                      '../../src/util/sha1/sha1_util.cpp', '../../src/util/sha1/sha1.c'],
+     include_directories : [mullion_native_include_path, include_directories('../../src/util')],
+     cpp_args : ['-Wno-missing-field-initializers'], override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host')
+# a sample mask that masks nothing (d3d12_sample_mask.hpp)
+test('host_sample_mask', executable('host_sample_mask', 'sample_mask.cpp',
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # what a Metal 4 command buffer leaves for the next (winemetal_unix.c), whose Objective-C only Apple's compiler takes
 metal4_parts = custom_target(input : ['metal4_parts.py', '../../src/winemetal/unix/winemetal_unix.c'],
                              output : 'metal4_parts.hpp',

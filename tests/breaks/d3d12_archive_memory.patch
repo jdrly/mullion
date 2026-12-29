@@ -6,9 +6,9 @@ index 7a5135e..63bd178 100644
 @@ -4076,7 +4076,7 @@ _MTLBinaryArchive_serialize(void *obj) {
  static NTSTATUS
  _MTLBinaryArchive_add(void *obj) {
-   struct unixcall_generic_obj_obj_noret *params = obj;
+   struct unixcall_mtlbinaryarchive_add *params = obj;
 -  @autoreleasepool {
 +  {
-     id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)params->handle;
-     id pipeline = (id)params->arg, descriptor = objc_getAssociatedObject(pipeline, &archive_descriptor);
+     id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)params->archive;
+     id pipeline = (id)params->pipeline, descriptor = objc_getAssociatedObject(pipeline, &archive_descriptor);
      NSError *err = nil;

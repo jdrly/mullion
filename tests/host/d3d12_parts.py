@@ -46,6 +46,21 @@ sections = {
     "NULL_SCENE": [
         one(device, "null_scene_", r"^    RegisterResidency\(null_buffer_\);\n(.*?^    return S_OK;\n)  \};\n"),
     ],
+    # the pipeline archive: how a pipeline is looked up in it, its members, what ends it, and all from its files' names
+    # to its thread
+    "ARCHIVE_LOOKUP": [
+        one(device_hpp, "Archived", r"^  template <typename Info, typename Make>\n  auto\n  Archived\(.*?^  \}\n"),
+        one(device_hpp, "DiskLookup", r"^  struct DiskLookup \{.*?^  \};\n"),
+    ],
+    "ARCHIVE_MEMBERS": [
+        one(device, "archive_opened_", r"^  std::once_flag archive_opened_;\n.*?^  mullion::thread archive_writer_;\n"),
+        one(device_hpp, "archives_read_", r"^  size_t archives_read_ = 0;\n"),
+    ],
+    "ARCHIVE_END": [one(device, "archive_writer_", r"^    if \(archive_opener_\)\n.*?^    if \(archive_writer_\..*?^    \}\n")],
+    "ARCHIVE": [
+        one(device, "ShardPath", r"^  std::string\n  ShardPath\(.*?(?=^  WMT::Reference<WMT::DepthStencilState>\n)")
+        .replace(" override", ""),
+    ],
 }
 with open(header, "w", encoding="utf-8") as f:
     for name, parts in sections.items():

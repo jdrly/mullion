@@ -1,7 +1,9 @@
 #include "d3d12_pipeline.hpp"
 #include "d3d12_device.hpp"
+#include "d3d12_pipeline_list.hpp"
 #include "mullion_qos.hpp"
 #include "mullion_shader_cache.hpp"
+#include "config/config.hpp"
 #include "log/log.hpp"
 #include "thread.hpp"
 #include "util_env.hpp"
@@ -13,7 +15,9 @@
 // made of (its description, shaders and root signature), and the first device of a later run makes them all again on
 // background threads as it starts, which leaves their converted functions in the cache and their Metal pipelines in
 // the pipeline archive: a pipeline the program creates during play is then made from those, not compiled. The
-// records live in the cache's table, so they go with its AIRCONV_VERSION. Fossilize's replay, for Metal
+// records live in the cache's table, so they go with its AIRCONV_VERSION. Fossilize's replay, for Metal.
+// d3d12.pipelineList: the same threads make the pipelines of a list too (d3d12_pipeline_list.hpp), until a launch has
+// found every one of them in the archive's files
 namespace mullion::replay {
 
 namespace {
@@ -204,6 +208,19 @@ Serialize(const PipelineStateStream &stream, MTLD3D12RootSignature *signature) {
   return std::move(w.bytes);
 }
 
+// makes a pipeline and waits for Metal's compile of it, which puts it in the archive: false when there is no Metal
+// pipeline after that. one released before its compile begins is never compiled
+template <typename Pipeline>
+bool
+Compiled(MTLD3D12Device *device, const PipelineStateStream &stream) {
+  Com<ID3D12PipelineState> made;
+  if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
+    return false;
+  auto pipeline = static_cast<Pipeline *>(made.ptr());
+  pipeline->WaitPipeline();
+  return bool(pipeline->pso);
+}
+
 // a recorded pipeline, made again: false when the record is not whole or not of this build's format
 bool
 Make(MTLD3D12Device *device, const std::string &bytes) {
@@ -260,20 +277,247 @@ Make(MTLD3D12Device *device, const std::string &bytes) {
     g.pRootSignature = signature.ptr();
     if (!r.ok || r.at != r.end)
       return false;
-    Com<ID3D12PipelineState> made;
-    if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
-      return false;
-    // its Metal pipeline is compiled here, and goes to the archive
-    static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr())->WaitPipeline();
-    return true;
+    return Compiled<MTLD3D12GraphicsPipelineState>(device, stream);
   }
-  if (!r.ok || r.at != r.end)
+  return r.ok && r.at == r.end && Compiled<MTLD3D12ComputePipelineState>(device, stream);
+}
+
+// a pipeline list's work in this launch
+struct ListWork {
+  pipeline_list::List list;
+  Sha1Digest key;
+  pipeline_list::ListStamp stamp;
+  // the list's shaders and root signatures, empty and null where there is none
+  std::vector<std::string> shaders;
+  std::vector<Com<ID3D12RootSignature>> signatures;
+  // the pipelines whose shaders the program's files hold
+  std::vector<uint32_t> planned;
+  // one of those files is there and can't be read, so a later launch may find more
+  bool unread = false;
+  std::atomic<size_t> ready{0}, missed{0};
+};
+
+// the list d3d12.pipelineList names, with what this launch has to do of it: null when that is nothing, or the list
+// can't be used
+std::unique_ptr<ListWork>
+OpenList(MTLD3D12Device *device, const std::string &path) {
+  using namespace pipeline_list;
+  auto refuse = [&](const std::string &why) {
+    WARN("d3d12.pipelineList: ", path, " is not used: ", why);
+    return nullptr;
+  };
+  auto files = device->ArchiveFiles();
+  auto reader = Cache(device).getReader();
+  if (!files || !reader)
+    return refuse("the program has no pipeline archive");
+  auto bytes = ReadFile(path, kMostListBytes);
+  if (!bytes)
+    return refuse("it can't be read");
+  std::string error;
+  auto list = Parse(*bytes, error);
+  if (!list)
+    return refuse(error);
+  bytes.reset();
+  auto folder = env::getExePath();
+  folder.resize(folder.find_last_of(env::PlatformDirSlash) + 1);
+  std::vector<ModuleFile> modules;
+  for (auto &name : list->modules)
+    modules.push_back(FileOf(folder, name));
+  Sha1HashState made_by;
+  made_by.update(ShaderCacheVersion());
+  made_by.update(device->GetGPUModel());
+  made_by.update(FixedSamplers());
+  auto key = StampKey(device->ArchiveKey(made_by.final()), *list, modules);
+  auto stamp = ListStamp::None;
+  if (auto stored = reader.get(key)) {
+    std::string record(stored.getBytes(nullptr, 0), '\0');
+    stored.getBytes(record.data(), record.size());
+    stamp = ReadStamp(record, *files);
+  }
+  if (stamp == ListStamp::Verified)
+    return nullptr;
+  auto work = std::make_unique<ListWork>();
+  work->list = std::move(*list);
+  work->key = key;
+  work->stamp = stamp;
+  work->shaders.resize(work->list.shaders.size());
+  size_t absent = 0;
+  for (uint32_t i = 0; i < modules.size(); i++)
+    if (auto module = ReadFile(folder + modules[i].name, kMostModuleBytes))
+      FindShaders(work->list, i, *module, work->shaders);
+    else
+      absent++, work->unread |= modules[i].size != 0;
+  for (auto &blob : work->list.signatures)
+    if (auto &signature = work->signatures.emplace_back(); FAILED(
+            device->CreateRootSignature(0, blob.data(), blob.size(), __uuidof(ID3D12RootSignature), (void **)&signature)
+        ))
+      signature = nullptr;
+  for (uint32_t i = 0; i < work->list.pipelines.size(); i++) {
+    auto &pipeline = work->list.pipelines[i];
+    if (!work->shaders[pipeline.vertex].empty() && (pipeline.pixel == kNone || !work->shaders[pipeline.pixel].empty()))
+      work->planned.push_back(i);
+  }
+  if (auto found = work->shaders.size() - std::ranges::count(work->shaders, std::string());
+      found < work->shaders.size() || absent)
+    WARN(
+        "d3d12.pipelineList: the program's files hold ", found, " of ", work->shaders.size(), " shaders (", absent,
+        " of ", modules.size(), " files can't be read): ", work->planned.size(), " of ", work->list.pipelines.size(),
+        " pipelines are made"
+    );
+  return work;
+}
+
+// solid fill with no culling and no depth or stencil test, whatever the program's own pipeline has: Metal takes those
+// at a draw, and what Mullion compiles for them in rarer cases the list leaves out (PIPELINE-LIST.md)
+bool
+MakeListed(MTLD3D12Device *device, const ListWork &work, const pipeline_list::Pipeline &pipeline) {
+  auto &state = work.list.states[pipeline.state];
+  auto &layout = work.list.layouts[pipeline.layout];
+  if (!work.signatures[pipeline.signature])
     return false;
-  Com<ID3D12PipelineState> made;
-  if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
+  std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+  for (auto &element : layout)
+    elements.push_back(
+        {element.semantic.c_str(), element.index, DXGI_FORMAT(element.format), element.slot, element.offset,
+         D3D12_INPUT_CLASSIFICATION(element.classification), element.rate}
+    );
+  PipelineStateStream stream{};
+  auto &desc = stream.desc_graphics;
+  desc.pRootSignature = work.signatures[pipeline.signature].ptr();
+  auto &vertex = work.shaders[pipeline.vertex];
+  desc.VS = {vertex.data(), vertex.size()};
+  if (pipeline.pixel != pipeline_list::kNone)
+    desc.PS = {work.shaders[pipeline.pixel].data(), work.shaders[pipeline.pixel].size()};
+  auto &blend = state.blend;
+  desc.BlendState.AlphaToCoverageEnable = state.alpha_to_coverage;
+  desc.BlendState.RenderTarget[0] = {
+      blend.enabled,
+      blend.logic,
+      D3D12_BLEND(blend.source),
+      D3D12_BLEND(blend.destination),
+      D3D12_BLEND_OP(blend.operation),
+      D3D12_BLEND(blend.source_alpha),
+      D3D12_BLEND(blend.destination_alpha),
+      D3D12_BLEND_OP(blend.operation_alpha),
+      D3D12_LOGIC_OP(blend.logic_operation),
+      blend.write_mask
+  };
+  desc.SampleMask = state.sample_mask;
+  desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  desc.RasterizerState.DepthClipEnable = TRUE;
+  desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+  desc.DepthStencilState.FrontFace = desc.DepthStencilState.BackFace = {
+      D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS
+  };
+  desc.InputLayout = {elements.data(), UINT(elements.size())};
+  desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE(state.topology);
+  desc.NumRenderTargets = state.formats.size();
+  for (size_t i = 0; i < state.formats.size(); i++)
+    desc.RTVFormats[i] = DXGI_FORMAT(state.formats[i]);
+  desc.DSVFormat = DXGI_FORMAT(state.depth_format);
+  desc.SampleDesc.Count = state.samples;
+  stream.depth_bounds = state.depth_bounds;
+  return Compiled<MTLD3D12GraphicsPipelineState>(device, stream);
+}
+
+// what the list's pipelines came to, and the stamp the next launch finds
+void
+SettleList(MTLD3D12Device *device, const ListWork &work) {
+  using namespace pipeline_list;
+  size_t planned = work.planned.size(), ready = work.ready, missed = work.missed;
+  bool written = device->FlushArchive() && !work.unread;
+  auto stamp = NextStamp(work.stamp, {planned, ready, missed, written});
+  if (auto writer = Cache(device).getWriter(); writer && stamp != ListStamp::None) {
+    auto record = StampRecord(stamp, device->ArchiveFiles().value_or(0));
+    writer.set(work.key, WMT::MakeDispatchData(record.data(), record.size()));
+  }
+  constexpr const char *kStamps[] = {"to be built", "built", "verified"};
+  Logger::info(
+      str::format(
+          "d3d12.pipelineList: ", ready, " of ", planned, " pipelines are ready, ", missed, " were compiled, ",
+          written ? "all are" : "not all are", " in the archive's files; the list was ", kStamps[uint32_t(work.stamp)],
+          " and is ", kStamps[uint32_t(stamp)]
+      )
+  );
+}
+
+std::vector<Sha1Digest>
+RecordedKeys(MTLD3D12Device *device) {
+  std::vector<Sha1Digest> keys;
+  auto reader = Cache(device).getReader();
+  for (uint32_t part = 0; reader; part++) {
+    bool found;
+    auto some = ReadPart(reader, part, found);
+    if (!found)
+      break;
+    keys.insert(keys.end(), some.begin(), some.end());
+  }
+  return keys;
+}
+
+bool
+MakeRecorded(MTLD3D12Device *device, const Sha1Digest &key) {
+  auto stored = Cache(device).getReader().get(RecordKey(key));
+  if (!stored)
     return false;
-  static_cast<MTLD3D12ComputePipelineState *>(made.ptr())->WaitPipeline();
-  return true;
+  std::string bytes(stored.getBytes(nullptr, 0), '\0');
+  stored.getBytes(bytes.data(), bytes.size());
+  if (bytes.size() <= sizeof(Sha1Digest))
+    return false;
+  size_t body = bytes.size() - sizeof(Sha1Digest);
+  if (memcmp(Sha1HashState::compute(bytes.data(), body).data, bytes.data() + body, sizeof(Sha1Digest)))
+    return false;
+  bytes.resize(body);
+  return Make(device, bytes);
+}
+
+// makes the recorded pipelines, then the list's, on threads of its own
+void
+MakeAll(MTLD3D12Device *device, const std::string &path) {
+  auto keys = Enabled() ? RecordedKeys(device) : std::vector<Sha1Digest>();
+  auto list = path.empty() ? nullptr : OpenList(device, path);
+  size_t listed = list ? list->planned.size() : 0;
+  // a list no launch has built is what the player is about to wait for: it takes half the CPUs, as the compiles a draw
+  // waits for do (utility). all else has a quarter, at background QoS. MULLION_PIPELINE_REPLAY=N: N threads
+  bool first = listed && list->stamp == pipeline_list::ListStamp::None;
+  auto count = atoi(env::getEnvVar("MULLION_PIPELINE_REPLAY").c_str());
+  if (count <= 1)
+    count = std::max<int>(1, mullion::thread::hardware_concurrency() / (first ? 2 : 4));
+  if (keys.size())
+    WARN("MULLION_PIPELINE_REPLAY: making ", keys.size(), " recorded pipelines on ", count, " threads");
+  if (listed)
+    Logger::info(str::format("d3d12.pipelineList: making ", listed, " pipelines on ", count, " threads"));
+  std::atomic<size_t> next{0}, made{0};
+  auto start = std::chrono::steady_clock::now();
+  std::vector<mullion::thread> threads;
+  for (int i = 0; i < count && keys.size() + listed; i++)
+    threads.emplace_back([&] {
+      SetThreadPriority(GetCurrentThread(), first ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_LOWEST);
+      first ? qos::Compile() : qos::Background();
+      replaying = true;
+      DeferredPipeline::OwnCompiles() = true;
+      auto &disk = MTLD3D12Device::DiskLookup::OfThread();
+      for (size_t at; (at = next++) < keys.size() + listed;) {
+        if (at < keys.size()) {
+          made += MakeRecorded(device, keys[at]);
+          continue;
+        }
+        disk = {.only = list->stamp == pipeline_list::ListStamp::Built};
+        list->ready += MakeListed(device, *list, list->list.pipelines[list->planned[at - keys.size()]]);
+        list->missed += disk.missed != 0;
+        disk = {};
+      }
+    });
+  for (auto &thread : threads)
+    thread.join();
+  if (keys.size())
+    WARN(
+        "MULLION_PIPELINE_REPLAY: made ", made.load(), " pipelines, ", keys.size() - made.load(), " failed, in ",
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(), " ms"
+    );
+  if (list)
+    SettleList(device, *list);
 }
 
 } // namespace
@@ -318,58 +562,15 @@ Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSign
 void
 Prebuild(MTLD3D12Device *device) {
   static std::atomic<bool> started{false};
-  if (!Enabled() || started.exchange(true))
+  auto list = Config::getInstance().getOption<std::string>("d3d12.pipelineList", "");
+  if ((!Enabled() && list.empty()) || started.exchange(true))
     return;
-  auto reader = Cache(device).getReader();
-  if (!reader)
-    return;
-  auto keys = std::make_shared<std::vector<Sha1Digest>>();
-  for (uint32_t part = 0;; part++) {
-    bool found;
-    auto some = ReadPart(reader, part, found);
-    if (!found)
-      break;
-    keys->insert(keys->end(), some.begin(), some.end());
-  }
-  if (keys->empty())
-    return;
-  // MULLION_PIPELINE_REPLAY=N: N threads (a quarter of the CPUs by default), at background QoS
-  auto threads = atoi(env::getEnvVar("MULLION_PIPELINE_REPLAY").c_str());
-  if (threads <= 1)
-    threads = std::max<int>(1, mullion::thread::hardware_concurrency() / 4);
-  auto next = std::make_shared<std::atomic<size_t>>(0);
-  auto made = std::make_shared<std::atomic<size_t>>(0), failed = std::make_shared<std::atomic<size_t>>(0);
-  auto running = std::make_shared<std::atomic<int>>(threads);
-  WARN("MULLION_PIPELINE_REPLAY: making ", keys->size(), " recorded pipelines on ", threads, " threads");
-  Com<MTLD3D12Device> held = device;
-  for (int i = 0; i < threads; i++) {
-    mullion::thread([=] {
-      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-      WMTSetThreadQoS(0);
-      replaying = true;
-      auto start = std::chrono::steady_clock::now();
-      for (size_t at; (at = next->fetch_add(1)) < keys->size();) {
-        auto stored = Cache(held.ptr()).getReader().get(RecordKey((*keys)[at]));
-        bool ok = false;
-        if (stored) {
-          std::string bytes(stored.getBytes(nullptr, 0), '\0');
-          stored.getBytes(bytes.data(), bytes.size());
-          if (bytes.size() > sizeof(Sha1Digest)) {
-            size_t body = bytes.size() - sizeof(Sha1Digest);
-            if (!memcmp(Sha1HashState::compute(bytes.data(), body).data, bytes.data() + body, sizeof(Sha1Digest))) {
-              bytes.resize(body);
-              ok = Make(held.ptr(), bytes);
-            }
-          }
-        }
-        (ok ? made : failed)->fetch_add(1);
-      }
-      if (running->fetch_sub(1) == 1)
-        WARN("MULLION_PIPELINE_REPLAY: made ", made->load(), " pipelines, ", failed->load(), " failed, in ",
-             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
-             " ms");
-    }).detach();
-  }
+  mullion::thread([held = Com<MTLD3D12Device>(device), list] {
+    env::setThreadName("mullion-prebuild");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    qos::Compile();
+    MakeAll(held.ptr(), list);
+  }).detach();
 }
 
 } // namespace mullion::replay

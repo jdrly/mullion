@@ -87,7 +87,7 @@ public:
   // draw keep theirs
   static void
   Queue(std::shared_ptr<DeferredPipeline> pipeline, Priority priority = Priority::Normal) {
-    if (Mode() == "draw")
+    if (Mode() == "draw" || OwnCompiles())
       return;
     if (InBackground())
       priority = Priority::Background;
@@ -97,6 +97,14 @@ public:
       (priority == Priority::Background ? pool.background : pool.queue).push_back(std::move(pipeline));
     }
     pool.queued.notify_one();
+  }
+
+  // set on a thread that waits for each pipeline it makes (replay::Prebuild): it compiles them itself, at its own
+  // priority, and takes no compile thread from the application's
+  static bool &
+  OwnCompiles() {
+    static thread_local bool own = false;
+    return own;
   }
 
 private:
