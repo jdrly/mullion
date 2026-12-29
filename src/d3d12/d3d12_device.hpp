@@ -887,7 +887,7 @@ public:
   Archived(Info info, WMT::Reference<WMT::Error> &error, Make make, const Sha1Digest &pipeline) {
     std::shared_lock lock(archive_lock);
     auto archives = PipelineArchives();
-    if (archives.empty())
+    if (!archive_kept_)
       return make(info, error);
     auto &disk = DiskLookup::OfThread();
     if (disk.only)
@@ -954,6 +954,8 @@ public:
   mullion::shared_mutex archive_lock;
   // the shards earlier launches wrote, the first of PipelineArchives
   size_t archives_read_ = 0;
+  // whether the program has an archive, which may have no shard for a while: one is written, and Metal made no next
+  bool archive_kept_ = false;
   // Metal 4's flexible pipelines (MULLION_D3D12_FLEXIBLE=1 turns them on): one pipeline of each state but its targets'
   // formats, write masks and blending, compiled once while a pipeline holds it, and its specializations to those
   struct Flexible {

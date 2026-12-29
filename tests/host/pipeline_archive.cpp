@@ -57,18 +57,18 @@ struct Hashed {
 std::string mullion::str::fromws(const WCHAR *) { return {}; }
 
 // Metal: the files, what each archive holds, and what goes wrong. a pipeline's
-// handle names it, and kRefused's Metal does not take
+// handle names it, kRefused's Metal does not take, and kFaulting's it faults on
 using Pipelines = std::set<obj_handle_t>;
 static std::mutex fake;
 static std::map<std::string, std::optional<Pipelines>> files; // none: damaged
 static std::map<obj_handle_t, Pipelines> archives;
 static std::map<obj_handle_t, int> references;
-static std::set<obj_handle_t> written_once;
+static std::set<obj_handle_t> written_once, held;
 static obj_handle_t next_archive = 1000;
 static enum { Writes, Fails, Faults } writing = Writes;
 static bool makes_archives = true, apple10 = false;
 static constexpr obj_handle_t kDevice = 1, kError = 2, kText = 3,
-                              kRefused = 500;
+                              kRefused = 500, kFaulting = 900;
 
 void NSObject_retain(obj_handle_t object) {
   std::lock_guard lock(fake);
@@ -112,7 +112,9 @@ bool MTLBinaryArchive_addPipeline(obj_handle_t archive, obj_handle_t pipeline,
   EXPECT(archives.contains(archive) && references[archive] > 0 &&
          references[pipeline] > 0);
   // Metal can't write an archive again that was added to since
-  EXPECT(!written_once.contains(archive));
+  EXPECT(!written_once.contains(archive) && !held.contains(archive));
+  if (pipeline == kFaulting)
+    return held.insert(archive), false;
   if (pipeline >= kRefused)
     return Refuse(error), false;
   archives[archive].insert(pipeline);
@@ -123,8 +125,8 @@ bool MTLBinaryArchive_serialize(obj_handle_t archive, const char *url,
   std::lock_guard lock(fake);
   if (!archive)
     return files.erase(url), Refuse(error), true;
-  EXPECT(references[archive] > 0 && !archives[archive].empty() &&
-         written_once.insert(archive).second);
+  EXPECT(references[archive] > 0 && !held.contains(archive) &&
+         !archives[archive].empty() && written_once.insert(archive).second);
   switch (writing) {
   case Writes:
     files[url] = archives[archive];
@@ -274,6 +276,31 @@ static void Refused() {
          files.at(Path(1)) == Pipelines{6});
 }
 
+// a fault in an add takes the archive it was made to, and what that held: the
+// next pipelines go in another
+static void FaultedAdd() {
+  Launch();
+  {
+    Device device;
+    device.Make(1, 1);
+    EXPECT(device.FlushArchive());
+    device.Make(2, 2), device.Make(kFaulting, 3), device.Make(4, 4);
+    // one D3D12 pipeline's other Metal pipeline, after the fault
+    device.Make(5, 2);
+    EXPECT(!device.FlushArchive() && device.Kept(1) && !device.Kept(2) &&
+           !device.Kept(3) && device.Kept(4));
+    EXPECT(files.size() == 2 && (files.at(Path(1)) == Pipelines{4, 5}));
+    EXPECT(device.Make(2, 2) && !device.Make(4, 4));
+    // only a refused one after it: there is nothing to write
+    device.Make(kFaulting, 3), device.Make(kRefused, 6);
+    EXPECT(!device.FlushArchive() && !device.Kept(2) && files.size() == 2);
+    // and with nothing after it
+    device.Make(kFaulting, 3);
+  }
+  EXPECT(files.size() == 2);
+  references.clear();
+}
+
 // a file that can't be written is not left behind, whether Metal says so or
 // faults, and leaves no gap
 static void Unwritten(decltype(writing) how) {
@@ -320,6 +347,22 @@ static void NoArchive() {
   device.Make(3, 3);
   device.FlushArchive();
   EXPECT(device.Kept(3) && files.at(Path(1)) == Pipelines{3});
+}
+
+// with no archive left to look in, what is compiled is still given to the next
+static void NoneLeft() {
+  Launch();
+  Device device;
+  device.Make(1, 1);
+  makes_archives = false, writing = Fails;
+  EXPECT(!device.FlushArchive() && files.empty());
+  makes_archives = true, writing = Writes;
+  auto &disk = Device::DiskLookup::OfThread();
+  disk = {};
+  EXPECT(device.Make(2, 2) && disk.missed == 1);
+  disk = {};
+  device.FlushArchive();
+  EXPECT(device.Kept(2) && files.at(Path(0)) == Pipelines{2});
 }
 
 // a thread that asks for the files' alone finds what earlier launches wrote and
@@ -410,8 +453,10 @@ static void Together() {
 }
 
 int main() {
-  for (auto test : {Keeps, Refused, NoArchive, Verifies, Keys, Together})
+  for (auto test :
+       {Keeps, Refused, NoArchive, NoneLeft, Verifies, Keys, Together})
     test(), Balanced();
   Unwritten(Fails), Balanced();
   Unwritten(Faults);
+  FaultedAdd();
 }

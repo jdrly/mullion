@@ -103,7 +103,7 @@ ListStamp ReadStamp(std::string_view record, uint32_t files);
 Sha1Digest StampKey(const Sha1Digest &device, const List &list, const std::vector<ModuleFile> &files);
 
 // a launch's work on a list: the pipelines it had to make, those there after it, those not in the archive's files
-// before it, and whether the archive's files now hold them all
+// before it, and whether the archive's files now hold all that the list has
 struct Outcome {
   size_t planned, ready, missed;
   bool written;

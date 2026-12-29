@@ -54,7 +54,7 @@ sections = {
     ],
     "ARCHIVE_MEMBERS": [
         one(device, "archive_opened_", r"^  std::once_flag archive_opened_;\n.*?^  mullion::thread archive_writer_;\n"),
-        one(device_hpp, "archives_read_", r"^  size_t archives_read_ = 0;\n"),
+        one(device_hpp, "archives_read_", r"^  size_t archives_read_ = 0;\n.*?^  bool archive_kept_ = false;\n"),
     ],
     "ARCHIVE_END": [one(device, "archive_writer_", r"^    if \(archive_opener_\)\n.*?^    if \(archive_writer_\..*?^    \}\n")],
     "ARCHIVE": [

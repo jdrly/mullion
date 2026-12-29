@@ -320,6 +320,8 @@ OpenList(MTLD3D12Device *device, const std::string &path) {
   bytes.reset();
   auto folder = env::getExePath();
   folder.resize(folder.find_last_of(env::PlatformDirSlash) + 1);
+  if (folder.empty())
+    return refuse("the program's folder is not known");
   std::vector<ModuleFile> modules;
   for (auto &name : list->modules)
     modules.push_back(FileOf(folder, name));

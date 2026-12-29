@@ -673,6 +673,7 @@ public:
           archives_.push_back(std::move(read));
         else
           break;
+      archive_kept_ = true;
       archives_read_ = archives_.size();
       archive_files_ = uint32_t(archives_read_);
       archives_.push_back(std::move(added));
@@ -709,7 +710,7 @@ public:
   ArchiveFiles() override {
     std::shared_lock lock(archive_lock);
     PipelineArchives();
-    if (!archive_writer_.joinable())
+    if (!archive_kept_)
       return {};
     return archive_files_;
   }
@@ -732,7 +733,8 @@ public:
   }
 
   // a pipeline Metal has compiled, added to the open shard, or to a new one where there is none: false when Metal did
-  // not take it, or makes no more shards
+  // not take it, or makes no more shards. a fault there takes the open shard with all it holds, as one that writes it
+  // does (WriteShard)
   bool
   AddToShard(WMT::Object pipeline, WMT::Reference<WMT::Error> &error) {
     if (!shard_open_ && archives_.size() < kMaxArchives)
@@ -740,7 +742,16 @@ public:
         std::lock_guard whole(archive_lock);
         OpenShard(std::move(added));
       }
-    return shard_open_ && archives_.back().add(pipeline, error);
+    if (!shard_open_ || archives_.back().add(pipeline, error))
+      return shard_open_;
+    if (!error) {
+      std::lock_guard whole(archive_lock);
+      archive_handles_.pop_back();
+      archives_.back().handle = NULL_OBJECT_HANDLE;
+      archives_.pop_back();
+      shard_open_ = false;
+    }
+    return false;
   }
 
   // under archive_lock
@@ -805,7 +816,7 @@ public:
     std::unique_lock lock(archive_mutex_);
     std::chrono::steady_clock::duration took{};
     // the D3D12 pipelines of the last shard's pipelines, recorded once it is written, and those with a pipeline Metal
-    // did not take
+    // did not take or lost
     std::vector<Sha1Digest> keys;
     std::unordered_set<Sha1Digest> refused;
     for (;;) {
@@ -816,11 +827,17 @@ public:
         shard_archived_++;
         lock.unlock();
         WMT::Reference<WMT::Error> error;
-        if (AddToShard(pipeline, error))
+        if (AddToShard(pipeline, error)) {
           keys.push_back(key);
-        else if (refused.insert(key).second && refused.size() == 1)
-          ERR("A pipeline is not kept in the pipeline archive: ",
-              error ? error.description().getUTF8String() : "no archive takes it");
+        } else {
+          if (refused.insert(key).second && refused.size() == 1)
+            ERR("A pipeline is not kept in the pipeline archive: ",
+                error ? error.description().getUTF8String() : "Metal faulted, or there are too many archives");
+          if (!shard_open_) {
+            refused.insert(keys.begin(), keys.end());
+            keys.clear();
+          }
+        }
         pipeline = nullptr;
         lock.lock();
       }

@@ -366,7 +366,7 @@ NextStamp(ListStamp stamp, const Outcome &outcome) {
   case ListStamp::None:
     return outcome.written ? ListStamp::Built : ListStamp::None;
   case ListStamp::Built:
-    return outcome.missed ? ListStamp::Built : ListStamp::Verified;
+    return outcome.missed || !outcome.written ? ListStamp::Built : ListStamp::Verified;
   case ListStamp::Verified:
     break;
   }

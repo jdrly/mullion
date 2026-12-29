@@ -266,6 +266,9 @@ static void Stamps() {
   EXPECT(NextStamp(None, {9, 9, 9, false}) == None);
   EXPECT(NextStamp(Built, {9, 9, 0, true}) == Verified);
   EXPECT(NextStamp(Built, {9, 9, 1, true}) == Built);
+  // a module that could not be read has pipelines that were not looked for
+  EXPECT(NextStamp(Built, {9, 9, 0, false}) == Built);
+  EXPECT(NextStamp(Built, {0, 0, 0, false}) == Built);
   EXPECT(NextStamp(Built, {9, 8, 0, true}) == Built);
 
   EXPECT(ReadStamp(StampRecord(Built, 3), 3) == Built &&
