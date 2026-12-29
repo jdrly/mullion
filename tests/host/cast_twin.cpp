@@ -40,6 +40,11 @@ obj_handle_t MTLDevice_newSharedTexture(obj_handle_t, WMTTextureInfo *) { std::a
 obj_handle_t MTLDevice_newBuffer(obj_handle_t, WMTBufferInfo *) { std::abort(); }
 obj_handle_t MTLBuffer_newTexture(obj_handle_t, WMTTextureInfo *, uint64_t, uint64_t) { std::abort(); }
 void mullion::Buffer::decRef() { std::abort(); }
+uint64_t MTLDevice_currentAllocatedSize(obj_handle_t) { std::abort(); }
+WMTSizeAndAlign MTLDevice_heapTextureSizeAndAlign(obj_handle_t, WMTTextureInfo *) { std::abort(); }
+uint64_t mullion::memory::Limit(WMT::Device) { std::abort(); }
+bool mullion::workaround::Enabled(Id) { std::abort(); }
+void mullion::workaround::Acted(Id, const char *) { std::abort(); }
 
 struct Device {
   std::atomic<int> registered = 0;
