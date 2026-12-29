@@ -126,5 +126,8 @@ Every Objective-C class of the bridge has a name that starts with `Mullion` or `
 them, and another Metal bridge can be loaded beside mine. `check-build.py` fails a `winemetal.so` with any other, and
 `Lint` checks the sources with its `--classes`.
 
+`Lint` also fails when a patch of `tests/breaks/` no longer applies, or changes anything outside `src/` and `libs/`
+(`.github/swtor-arm64/check-breaks.py`). A change that moves the code under one updates that patch or deletes it.
+
 No runner has the game or the engine: CI says the files are whole and linked against the engine's, not that the game
 starts with them.
