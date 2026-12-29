@@ -40,12 +40,14 @@ THREADED = set("""
 host_residency host_metal4 host_display_cache host_window_occlusion host_outstanding_waits host_heat_prof host_cache_write
 host_encoder_relation host_resource_initializer host_diag_background host_allocation_refs
 host_condition_variable host_latency_semaphore host_presenter host_queue_ends host_pipeline_archive
+host_pipeline_compile
 """.split())
 
 # meson.build's custom targets: the headers the scripts of these names write, and what of src/ they read
 PARTS = {
     "d3d11_parts": ["d3d11/d3d11_context_impl.cpp"],
-    "d3d12_parts": ["d3d12/d3d12_command_queue.cpp", "d3d12/d3d12_device.hpp", "d3d12/d3d12_device.cpp"],
+    "d3d12_parts": ["d3d12/d3d12_command_queue.cpp", "d3d12/d3d12_device.hpp", "d3d12/d3d12_device.cpp",
+                    "d3d12/d3d12_pipeline_graphics.cpp"],
     "metal4_parts": ["winemetal/unix/winemetal_unix.c"],
 }
 

@@ -1,7 +1,8 @@
 // contract: a present waits a bounded time for a drawable, so that a fence behind it is not held up: nextDrawable "may
 // block for up to one second" (CAMetalLayer.allowsNextDrawableTimeout), and a layer's property waits for AppKit's main
 // thread. a frame without one is dropped, a drawable that came late shows a later frame where it still fits, and the
-// last release of a presenter frees it, and its layer and drawable once nextDrawable is back (mullion_presenter.hpp).
+// last release of a presenter frees it, and its layer and drawable once nextDrawable is back (mullion_presenter.hpp),
+// though the thread's closure stays.
 // the bridge is a fake here, whose layer keeps its drawables back when a test says so
 #include <windows.h>
 #include <atomic>
@@ -36,7 +37,27 @@ int StretchDIBits(HDC, int, int, int, int, int, int, int, int, const void *, con
 BOOL QueryPerformanceFrequency(LARGE_INTEGER *);
 BOOL QueryPerformanceCounter(LARGE_INTEGER *);
 DWORD GetCurrentThreadId();
+#include "../../src/mullion/mullion_presenter.hpp"
+
+// a thread's closure stays when the thread is done, as in the engine (ThreadFn), so what it still holds would leak
+namespace mullion {
+struct KeptThread {
+  std::function<void()> &run;
+  KeptThread(std::function<void()> closure) : run(*new std::function(std::move(closure))) {
+    static std::mutex mutex;
+    static auto &kept = *new std::vector<std::function<void()> *>;
+    std::lock_guard lock(mutex);
+    kept.push_back(&run);
+  }
+  void
+  detach() {
+    std::thread([&run = run] { run(); }).detach();
+  }
+};
+} // namespace mullion
+#define thread KeptThread
 #include "../../src/mullion/mullion_presenter.cpp"
+#undef thread
 
 using namespace mullion;
 using namespace std::chrono_literals;

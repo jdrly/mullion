@@ -45,7 +45,8 @@ test('host_presenter', executable('host_presenter', 'presenter.cpp',
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # what Direct3D 12's queue and device do with work that never runs, which only a Windows compiler takes whole
 d3d12_parts = custom_target(input : ['d3d12_parts.py', '../../src/d3d12/d3d12_command_queue.cpp',
-                                     '../../src/d3d12/d3d12_device.hpp', '../../src/d3d12/d3d12_device.cpp'],
+                                     '../../src/d3d12/d3d12_device.hpp', '../../src/d3d12/d3d12_device.cpp',
+                                     '../../src/d3d12/d3d12_pipeline_graphics.cpp'],
                             output : 'd3d12_parts.hpp',
                             command : [find_program('python3', native : true), '-I', '@INPUT@', '@OUTPUT@'])
 test('host_queue_ends', executable('host_queue_ends', ['queue_ends.cpp', d3d12_parts],
@@ -57,6 +58,14 @@ test('host_pipeline_archive', executable('host_pipeline_archive', ['pipeline_arc
                                                               d3d12_parts],
      include_directories : [mullion_native_include_path, include_directories('../../src/winemetal', '../../src/util')],
      cpp_args : ['-Wno-missing-field-initializers'], link_args : ['-Wl,-dead_strip'],
+     dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# a pipeline is whole before its compile is queued (d3d12_pipeline_graphics.cpp)
+test('host_pipeline_compile', executable('host_pipeline_compile', ['pipeline_compile.cpp', d3d12_parts],
+     include_directories : [mullion_native_include_path,
+                            include_directories('../../src/mullion', '../../src/winemetal', '../../src/util')],
+     # log.hpp's, which only a Windows compiler knows
+     cpp_args : ['-D__cdecl=', '-Wno-missing-field-initializers'], link_args : ['-Wl,-dead_strip'],
      dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # a pipeline list as it is read, and what is known of its pipelines from launch to launch (d3d12_pipeline_list.hpp)
