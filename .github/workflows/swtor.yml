@@ -6,8 +6,10 @@
 #
 # runner time: GitHub has blocked two of my forks for wasted compute, so: one run at a time for each
 # branch, a pull request's cancelled by a newer push to it; no schedule; nothing but this one build; caches
-# saved only on a miss; a pull request runs the host breaks its changes can reach, and what runs on Linux runs there.
-# a push run tests everything before it publishes: two pull requests that pass alone can still break each other.
+# saved only on a miss; a pull request runs only on Linux, with the host breaks its changes can reach there.
+# the Mac is nomac, a clean Mac of NoMac's for each job, which I pay for by the minute: only a push to swtor-on-mac
+# starts it. a push run tests everything before it publishes: two pull requests that pass alone can still break each
+# other, and the macOS build and its tests run there for the first time.
 name: SWTOR
 
 on:
@@ -103,7 +105,7 @@ jobs:
       - name: The break runner's tests
         run: python3 -I -B .github/swtor/breaks_test.py
       # pull_request has no paths-ignore so the required Build x86_64 check still reports success on docs-only PRs;
-      # skip the macOS runner when every changed file (including rename sources via --no-renames) is *.md or docs/*
+      # skip the host tests when every changed file (including rename sources via --no-renames) is *.md or docs/*
       - name: Check changed paths
         id: paths
         run: |
@@ -119,10 +121,10 @@ jobs:
               fi
             done <"$RUNNER_TEMP/changed.nul"
             if [[ $build == false ]]; then
-              echo "docs-only change since $mb; skipping macOS build" | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "docs-only change since $mb; skipping the host tests" | tee -a "$GITHUB_STEP_SUMMARY"
             fi
           else
-            echo "could not determine changed files since $BASE; running macOS build"
+            echo "could not determine changed files since $BASE; running the host tests"
             build=true
           fi
           echo "build=$build" >>"$GITHUB_OUTPUT"
@@ -160,8 +162,8 @@ jobs:
     name: Build x86_64 (macOS)
     needs: [lint]
     # Lint runs for pull requests only; !cancelled() lets this job run when Lint is skipped on push
-    if: ${{ !cancelled() && (github.event_name == 'push' || (needs.lint.result == 'success' && needs.lint.outputs.build == 'true')) }}
-    runs-on: ${{ github.event_name == 'push' && 'xcode-27' || 'macos-26' }}
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    runs-on: nomac
     timeout-minutes: 120
     outputs:
       date: ${{ steps.stage.outputs.date }}
@@ -176,15 +178,21 @@ jobs:
           persist-credentials: false
       - name: Select Xcode
         run: |
-          if [[ $GITHUB_EVENT_NAME == push ]]; then
-            sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
-            # airconv's and the command library's .metal sources need it; Xcode 26 and later ship without it
-            xcrun -f metal >/dev/null 2>&1 || { echo "Downloading the Metal toolchain"; xcodebuild -downloadComponent MetalToolchain; }
-          else
-            .github/select-xcode.sh
-          fi
+          # GitHub's images name it Xcode_<version>.app, NoMac's Xcode-<version>.app
+          for app in "/Applications/Xcode_$XCODE_VERSION.app" "/Applications/Xcode-$XCODE_VERSION.app" /Applications/Xcode.app; do
+            if [[ -d $app ]]; then break; fi
+          done
+          sudo xcode-select -s "$app"
+          found=$(xcodebuild -version | sed -n 1p)
+          [[ $found == "Xcode $XCODE_VERSION" ]] || { echo "::error::$app is $found, not Xcode $XCODE_VERSION"; exit 1; }
+          # some runners have Xcode without its Metal toolchain, where xcrun may still find a metal that doesn't run
+          xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+          xcrun -sdk macosx metal --version
+      # into the user's directory: the runner's Python says where that is, and its own needn't be on PATH
       - name: Install meson
-        run: pip3 install --break-system-packages "meson==$MESON_VERSION" "ninja==$NINJA_VERSION"
+        run: |
+          python3 -m pip install --quiet --user --break-system-packages "meson==$MESON_VERSION" "ninja==$NINJA_VERSION"
+          echo "$(python3 -m site --user-base)/bin" >>"$GITHUB_PATH"
       - name: Script syntax
         run: for f in .github/swtor/*.zsh; do zsh -n "$f"; echo "ok $f"; done
 
@@ -220,8 +228,7 @@ jobs:
           key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
           path: toolchains/llvm-mingw
 
-      # about 25 minutes on a miss; a pull request's cache serves only that pull request, so the first push to
-      # swtor-on-mac after a toolchain change builds it once more
+      # about 25 minutes on a miss, which the first push to swtor-on-mac after a toolchain change is
       - name: Restore LLVM
         id: llvm
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -230,7 +237,10 @@ jobs:
           path: toolchains/llvm
       - name: Build LLVM
         if: steps.llvm.outputs.cache-hit != 'true'
-        run: .github/swtor/toolchain.zsh llvm toolchains/llvm
+        run: |
+          # NoMac's list of installed tools has no cmake
+          command -v cmake >/dev/null || brew install --quiet cmake
+          .github/swtor/toolchain.zsh llvm toolchains/llvm
       - name: Save LLVM
         if: steps.llvm.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -461,19 +471,18 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # packs the build into mullion-swtor-<commit>.tar.xz for every run, and for a push to swtor-on-mac adds it to the
+  # packs a push's build into mullion-swtor-<commit>.tar.xz and, for swtor-on-mac, adds it to the
   # pre-release swtor-builds: one asset per commit, never replaced, the 30 newest kept, never releases/latest.
   # the only job that may write to the repository. two pushes never upload at once: a push run's Publish waits
-  # in a group of its own for the whole repository, and is never cancelled in progress. a pull request's Publish
-  # uploads nothing and waits in its branch's group, so it never replaces a push's waiting Publish
+  # in a group of its own for the whole repository, and is never cancelled in progress. a pull request has no build
+  # to pack and skips it
   publish:
     name: Publish
     needs: [lint, host-linux, build-macos]
     concurrency:
       group: ${{ github.event_name == 'push' && 'swtor-publish' || format('swtor-publish-{0}', github.ref) }}
       cancel-in-progress: false
-    # Lint runs for pull requests only
-    if: ${{ !cancelled() && needs.host-linux.result == 'success' && needs.build-macos.result == 'success' && needs.lint.result != 'failure' }}
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.host-linux.result == 'success' && needs.build-macos.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -587,8 +596,8 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # Required status check for branch protection on swtor-on-mac: passes without running macOS on docs-only PRs,
-  # and fails closed whenever Lint, Host tests (Linux), Build x86_64 (macOS) or Publish fails or is cancelled
+  # Required status check for branch protection on swtor-on-mac: passes without the host tests on docs-only PRs, and
+  # fails closed whenever Lint or Host tests (Linux) fails or is cancelled, or a paid job isn't skipped
   build-gate:
     name: Build x86_64
     needs: [lint, host-linux, build-macos, publish]
@@ -610,11 +619,11 @@ jobs:
             exit 1
           fi
           if [[ $NEEDS_BUILD == false && $LINUX_RESULT == skipped && $MACOS_RESULT == skipped && $PUBLISH_RESULT == skipped ]]; then
-            echo "Docs-only pull request: host tests and macOS build skipped."
+            echo "Docs-only pull request: host tests skipped."
             exit 0
           fi
-          if [[ $NEEDS_BUILD == true && $LINUX_RESULT == success && $MACOS_RESULT == success && $PUBLISH_RESULT == success ]]; then
-            echo "Host tests (Linux), Build x86_64 (macOS) and Publish succeeded."
+          if [[ $NEEDS_BUILD == true && $LINUX_RESULT == success && $MACOS_RESULT == skipped && $PUBLISH_RESULT == skipped ]]; then
+            echo "Host tests (Linux) succeeded. Build x86_64 (macOS) and Publish run on the push to swtor-on-mac."
             exit 0
           fi
           echo "::error::Required jobs did not succeed (lint=$LINT_RESULT, needs_build=$NEEDS_BUILD, host-linux=$LINUX_RESULT, build-macos=$MACOS_RESULT, publish=$PUBLISH_RESULT)"
