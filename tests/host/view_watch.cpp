@@ -264,8 +264,17 @@ Post() {
 }
 bool
 Occluded(NSView *view) {
-  auto watch = static_cast<MullionViewWatch *>(objc_getAssociatedObject(view, &kViewWatch).object);
-  return watch && WMTOcclusionStateIsOccluded(&watch->occlusion);
+  unixcall_metal_view_is_occluded params{};
+  params.view = obj_handle_t(uintptr_t(view));
+  _MetalView_isOccluded(&params);
+  return params.ret;
+}
+bool
+Visible(NSView *view) {
+  unixcall_metal_view_wait_visible params{};
+  params.view = obj_handle_t(uintptr_t(view));
+  _MetalView_waitUntilVisible(&params);
+  return params.ret;
 }
 void
 ReleaseView(NSView *view) {
@@ -290,7 +299,7 @@ main() {
     main.Drain();
     window.shown = false;
     Post();
-    Check("the first swap chain's window is hidden", Occluded(view));
+    Check("the first swap chain's window is hidden", Occluded(view) && !Visible(view));
     ReleaseView(view);
     main.Drain();
     Check("a release leaves no observer", center.observers.empty());
@@ -335,7 +344,7 @@ main() {
           alive == before && center.observers.empty());
   }
   {
-    // two threads make and release swap chains of one view while its window changes
+    // two threads make, ask and release swap chains of one view while its window changes
     auto view = new NSView(&window);
     std::atomic<int> running{2};
     std::vector<std::thread> threads;
@@ -344,6 +353,8 @@ main() {
         for (int round = 0; round < 500; round++) {
           Retain(view);
           MullionWatchView(view);
+          for (int frame = 0; frame < 4; frame++)
+            (void)Occluded(view), (void)Visible(view);
           ReleaseView(view);
         }
         running--;

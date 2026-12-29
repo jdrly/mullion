@@ -2,7 +2,7 @@
 # writes what watches a view winemac.drv made, which only Apple's Objective-C compiler takes, as C++ into a header:
 # `view_watch_parts.py <winemetal_unix.c> <header>`. the text stays the bridge's (objc_parts.py). a block is a lambda,
 # and a pointer to an object a Strong one, which the lambda retains as a block does; __unsafe_unretained leaves it bare.
-# _ReleaseMetalView goes without its branch for a host of the bridge's own
+# the branches for a host of the bridge's own are left out
 import re
 import sys
 from pathlib import Path
@@ -27,6 +27,8 @@ fields = one("MullionViewWatch", r"^@interface MullionViewWatch : NSObject \{\n@
 methods = one("its methods", r"^@implementation MullionViewWatch\n(.*?)^@end\n")
 release = one("_ReleaseMetalView", r"^static NTSTATUS\n_ReleaseMetalView\([^)]*\) \{\n.*?^\}\n")
 host = one("the host's branch", r"^  if \(\[\(id\)params->handle isKindOfClass:.*?^  \} else (?=if \()", release)
+owner = one("MullionOcclusionOwner", r"^static id\nMullionOcclusionOwner\([^{}]*\) \{\n.*?^\}\n")
+owned = one("the host's branch", r"^  if \(\[view isKindOfClass:.*?^  \}\n", owner)
 
 methods = re.sub(r"^- \(instancetype\)init \{\n.*?^  return self;\n\}\n",
                  lambda m: "MullionViewWatch() {\n" + one("init", r"^  if \(\(self = \[super init\]\)\)\n(.*?;\n)", m[0]) +
@@ -37,6 +39,9 @@ methods = methods.replace("  [super dealloc];\n", "").replace("[self stop]", "st
 text = "\n".join([
     "struct MullionViewWatch : Object {\n" + fields + methods + "};\n",
     one("MullionWatchView", r"^static void\nMullionWatchView\(NSView \*view\) \{\n.*?^\}\n"),
+    owner.replace(owned, ""),
+    *(one(name, rf"^static NTSTATUS\n{name}\([^)]*\) \{{\n.*?^\}}\n")
+      for name in ("_MetalView_isOccluded", "_MetalView_waitUntilVisible")),
     release.replace(host, "  "),
 ])
 # comments first: an apostrophe or a bracket in one is no code

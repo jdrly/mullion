@@ -2803,7 +2803,7 @@ static const char kViewWatch;
 static void
 MullionWatchView(NSView *view) {
   MullionViewWatch *watch;
-  // against _ReleaseMetalView on another thread
+  // against another swap chain of the view, on another thread
   @synchronized(view) {
     // winemac.drv gives a content view's one Metal view again: its first watch goes on. the association is nonatomic,
     // as reading an atomic one autoreleases the watch, and the threads that present have no pool
@@ -2836,14 +2836,18 @@ MullionWatchView(NSView *view) {
   [watch release];
 }
 
-// what knows whether macOS shows a view's window, and its answer: a host of the bridge's own, or a view's watch
+// what knows whether macOS shows a view's window, and its answer: a host of the bridge's own, or a view's watch. the
+// caller releases it, as another swap chain of the view may take the watch off meanwhile
 static id
 MullionOcclusionOwner(id view, struct WMTOcclusionState **occlusion) {
   if ([view isKindOfClass:[MullionMetalHost class]]) {
     *occlusion = &((MullionMetalHost *)view)->occlusion;
-    return view;
+    return [view retain];
   }
-  MullionViewWatch *watch = view ? objc_getAssociatedObject(view, &kViewWatch) : nil;
+  MullionViewWatch *watch;
+  @synchronized(view) {
+    watch = [objc_getAssociatedObject(view, &kViewWatch) retain];
+  }
   *occlusion = watch ? &watch->occlusion : NULL;
   return watch;
 }
@@ -2995,8 +2999,9 @@ static NTSTATUS
 _MetalView_isOccluded(void *obj) {
   struct unixcall_metal_view_is_occluded *params = obj;
   struct WMTOcclusionState *occlusion;
-  MullionOcclusionOwner((id)params->view, &occlusion);
+  id owner = MullionOcclusionOwner((id)params->view, &occlusion);
   params->ret = occlusion && WMTOcclusionStateIsOccluded(occlusion) ? 1 : 0;
+  [owner release];
   return STATUS_SUCCESS;
 }
 
@@ -3004,7 +3009,7 @@ static NTSTATUS
 _MetalView_waitUntilVisible(void *obj) {
   struct unixcall_metal_view_wait_visible *params = obj;
   struct WMTOcclusionState *occlusion;
-  id owner = [MullionOcclusionOwner((id)params->view, &occlusion) retain];
+  id owner = MullionOcclusionOwner((id)params->view, &occlusion);
   params->ret = !occlusion || WMTOcclusionStateWaitUntilVisible(occlusion, params->timeout_ms) ? 1 : 0;
   [owner release];
   return STATUS_SUCCESS;
