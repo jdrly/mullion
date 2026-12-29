@@ -2783,7 +2783,16 @@ struct macdrv_functions_t {
   return self;
 }
 
+- (void)stop {
+  if (observer)
+    [[NSNotificationCenter defaultCenter] removeObserver:observer];
+  [observer release];
+  observer = nil;
+}
+
+// of a view that goes without _ReleaseMetalView, this is what stops its watch
 - (void)dealloc {
+  [self stop];
   WMTOcclusionStateDestroy(&occlusion);
   [super dealloc];
 }
@@ -2793,22 +2802,32 @@ static const char kViewWatch;
 
 static void
 MullionWatchView(NSView *view) {
-  // winemac.drv gives a content view's one Metal view again: its first watch goes on. the association is nonatomic, as
-  // reading an atomic one autoreleases the watch, and the threads that present have no pool
-  if (objc_getAssociatedObject(view, &kViewWatch))
-    return;
-  MullionViewWatch *watch = [[MullionViewWatch alloc] init];
-  objc_setAssociatedObject(view, &kViewWatch, watch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  MullionViewWatch *watch;
+  // against _ReleaseMetalView on another thread
+  @synchronized(view) {
+    // winemac.drv gives a content view's one Metal view again: its first watch goes on. the association is nonatomic,
+    // as reading an atomic one autoreleases the watch, and the threads that present have no pool
+    if (objc_getAssociatedObject(view, &kViewWatch))
+      return;
+    watch = [[MullionViewWatch alloc] init];
+    objc_setAssociatedObject(view, &kViewWatch, watch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  }
+  // the view keeps the watch, so the blocks don't keep the view
+  __unsafe_unretained NSView *unretained_view = view;
   dispatch_async(dispatch_get_main_queue(), ^{
-    // the observer lives no longer than the view's release, which waits in the same queue behind this. it looks at the
-    // view's window whichever window changed: a view moved from a hidden window to a seen one gets no word of its own
     struct WMTOcclusionState *occlusion = &watch->occlusion;
+    if (WMTOcclusionStateIsReleased(occlusion))
+      return;
+    // it looks at the view's window whichever window changed: a view moved from a hidden window to a seen one gets no
+    // word of its own. winemac.drv lets go of the view on this thread, after the state is released
     watch->observer = [[[NSNotificationCenter defaultCenter]
         addObserverForName:NSWindowDidChangeOcclusionStateNotification
                     object:nil
                      queue:nil
                 usingBlock:^(NSNotification *note) {
-                  NSWindow *window = view.window;
+                  if (WMTOcclusionStateIsReleased(occlusion))
+                    return;
+                  NSWindow *window = unretained_view.window;
                   WMTOcclusionStateReport(
                       occlusion, window != nil, (window.occlusionState & NSWindowOcclusionStateVisible) != 0
                   );
@@ -3020,13 +3039,17 @@ _ReleaseMetalView(void *obj) {
       [host release];
     });
   } else if (pfn_macdrv_view_release_metal_view) {
-    MullionViewWatch *watch = [objc_getAssociatedObject((id)params->handle, &kViewWatch) retain];
+    MullionViewWatch *watch;
+    // a view that outlives this gets a new watch when winemac.drv gives it again
+    @synchronized((id)params->handle) {
+      watch = [objc_getAssociatedObject((id)params->handle, &kViewWatch) retain];
+      if (watch)
+        objc_setAssociatedObject((id)params->handle, &kViewWatch, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     if (watch) {
       WMTOcclusionStateRelease(&watch->occlusion);
       dispatch_async(dispatch_get_main_queue(), ^{
-        [[NSNotificationCenter defaultCenter] removeObserver:watch->observer];
-        [watch->observer release];
-        watch->observer = nil;
+        [watch stop];
         [watch release];
       });
     }
