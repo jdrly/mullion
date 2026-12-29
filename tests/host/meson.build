@@ -5,7 +5,14 @@ test('host_colorspace', executable('host_colorspace', 'colorspace.cpp',
 test('host_pacing', executable('host_pacing', 'pacing.cpp', override_options : ['cpp_std=c++20'], native : true),
      suite : 'host')
 # the built-in profile of an application reaches that application alone (config.cpp)
-test('host_app_profiles', executable('host_app_profiles', ['app_profiles.cpp', '../../src/util/config/config.cpp'],
+test('host_app_profiles', executable('host_app_profiles', ['app_profiles.cpp', '../../src/util/config/config.cpp',
+                                    '../../src/util/util_string.cpp'],
+     include_directories : [mullion_native_include_path, include_directories('../../src/util')],
+     # log.hpp's, which only a Windows compiler knows
+     cpp_args : ['-D__cdecl='], override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# what the configuration logs has no folder of the user's in it (config.cpp, util_string.cpp)
+test('host_config_log', executable('host_config_log', ['config_log.cpp', '../../src/util/config/config.cpp',
+                                   '../../src/util/util_string.cpp'],
      include_directories : [mullion_native_include_path, include_directories('../../src/util')],
      # log.hpp's, which only a Windows compiler knows
      cpp_args : ['-D__cdecl='], override_options : ['cpp_std=c++20'], native : true), suite : 'host')
@@ -46,14 +53,16 @@ test('host_queue_ends', executable('host_queue_ends', ['queue_ends.cpp', d3d12_p
      cpp_args : ['-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # which pipelines the archive says it kept, and which files a failed write leaves (d3d12_device.cpp)
-test('host_pipeline_archive', executable('host_pipeline_archive', ['pipeline_archive.cpp', d3d12_parts],
+test('host_pipeline_archive', executable('host_pipeline_archive', ['pipeline_archive.cpp', '../../src/util/util_string.cpp',
+                                                              d3d12_parts],
      include_directories : [mullion_native_include_path, include_directories('../../src/winemetal', '../../src/util')],
      cpp_args : ['-Wno-missing-field-initializers'], link_args : ['-Wl,-dead_strip'],
      dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # a pipeline list as it is read, and what is known of its pipelines from launch to launch (d3d12_pipeline_list.hpp)
 test('host_pipeline_list', executable('host_pipeline_list', ['pipeline_list.cpp', '../../src/d3d12/d3d12_pipeline_list.cpp',
-                                      '../../src/util/sha1/sha1_util.cpp', '../../src/util/sha1/sha1.c'],
+                                      '../../src/util/util_string.cpp', '../../src/util/sha1/sha1_util.cpp',
+                                      '../../src/util/sha1/sha1.c'],
      include_directories : [mullion_native_include_path, include_directories('../../src/util')],
      cpp_args : ['-Wno-missing-field-initializers'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host')

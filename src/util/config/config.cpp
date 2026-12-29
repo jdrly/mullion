@@ -171,9 +171,9 @@ namespace mullion {
       auto existing = m_options.find(pair.first);
       if (existing != m_options.end() && existing->second != pair.second) {
         auto where = m_sources.find(pair.first);
-        WARN("Config: '", pair.first, "' is set twice, to '", existing->second, "' by ",
+        WARN("Config: '", pair.first, "' is set twice, to '", str::redactPath(existing->second), "' by ",
              where != m_sources.end() && !where->second.empty() ? where->second : "an earlier source",
-             " and to '", pair.second, "' by a later one");
+             " and to '", str::redactPath(pair.second), "' by a later one");
       }
       m_options.insert(pair);
       auto source = other.m_sources.find(pair.first);
@@ -188,9 +188,9 @@ namespace mullion {
     if (previous != m_options.end() && previous->second != value) {
       // last one wins, and the effective list will show only that one: say what was replaced and by what
       auto where = m_sources.find(key);
-      WARN("Config: '", key, "' is set twice, to '", previous->second, "' by ",
+      WARN("Config: '", key, "' is set twice, to '", str::redactPath(previous->second), "' by ",
            where != m_sources.end() && !where->second.empty() ? where->second : "an earlier source",
-           " and to '", value, "' by ", source.empty() ? "the built-in profile" : source);
+           " and to '", str::redactPath(value), "' by ", source.empty() ? "the built-in profile" : source);
     }
     m_options.insert_or_assign(key, value);
     if (!source.empty())
@@ -397,19 +397,27 @@ namespace mullion {
     if (stream) {
       // Inform the user that we loaded a file, might
       // help when debugging configuration issues
-      Logger::info(str::format("Found config file: ", filePath));
+      const std::string source = str::redactPath(filePath);
+      Logger::info(str::format("Found config file: ", source));
 
       // Parse the file line by line
       std::string line;
 
       while (std::getline(stream, line))
-        parseUserConfigLine(config, ctx, line, filePath);
+        parseUserConfigLine(config, ctx, line, source);
     }
 
     if (!confLine.empty()) {
       // Inform the user that we parsing config from environment, might
       // help when debugging configuration issues
-      Logger::info(str::format("Found config env: ", confLine));
+      std::string shown;
+      for (auto l : str::split(confLine, ";")) {
+        size_t assign = l.find('=');
+        shown += (shown.empty() ? "" : ";") + str::redactPath(l.substr(0, assign));
+        if (assign != l.npos)
+          shown += "=" + str::redactPath(l.substr(assign + 1));
+      }
+      Logger::info(str::format("Found config env: ", shown));
 
       // the environment applies to this executable, whichever section the file ended in
       ctx.active = true;
@@ -432,10 +440,11 @@ namespace mullion {
 
       for (auto& pair : m_options) {
         auto where = m_sources.find(pair.first);
+        auto value = str::redactPath(pair.second);
         if (where != m_sources.end() && !where->second.empty())
-          Logger::info(str::format("  ", pair.first, " = ", pair.second, " (from ", where->second, ")"));
+          Logger::info(str::format("  ", pair.first, " = ", value, " (from ", where->second, ")"));
         else
-          Logger::info(str::format("  ", pair.first, " = ", pair.second));
+          Logger::info(str::format("  ", pair.first, " = ", value));
       }
     }
   }

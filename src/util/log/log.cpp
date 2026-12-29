@@ -91,7 +91,7 @@ void Logger::emitMsg(LogLevel level, const std::string &message) {
 
       // a log asked for and not written says so, where the lines go instead
       if (!path.empty() && !(m_fileStream = std::ofstream(str::topath(path.c_str()).c_str())))
-        unwritten = "cannot write the log file " + path + "\n";
+        unwritten = "cannot write the log file " + str::redactPath(path) + "\n";
     }
 
     std::stringstream stream(unwritten + message);

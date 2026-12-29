@@ -8,6 +8,9 @@
  * See <https://github.com/doitsujin/dxvk/blob/master/LICENSE>
  */
 
+#include <algorithm>
+#include <cctype>
+
 #include "util_string.hpp"
 
 namespace mullion::str {
@@ -34,6 +37,42 @@ std::wstring tows(const char *mbs) {
   transcodeString(result.data(), dstLen, mbs, srcLen);
 
   return result;
+}
+
+constexpr char PathSeparators[] = "/\\";
+constexpr char Redacted[] = "<redacted>";
+
+std::string redactPath(std::string_view path) {
+  std::string name(path);
+  std::erase(name, '"');
+
+  bool drive = name.size() >= 2 && std::isalpha(static_cast<unsigned char>(name[0])) && name[1] == ':';
+  if (!drive && name.find_first_of(PathSeparators) == std::string::npos)
+    return name;
+
+  // npos + 1 is 0: no folder, or nothing but separators
+  name.resize(name.find_last_not_of(PathSeparators) + 1);
+  size_t start = name.find_last_of(drive ? "/\\:" : PathSeparators) + 1;
+  std::string last = name.substr(start);
+
+  name.resize(start);
+  name.resize(name.find_last_not_of(PathSeparators) + 1);
+  std::string folder = name.substr(name.find_last_of(PathSeparators) + 1);
+  std::transform(folder.begin(), folder.end(), folder.begin(),
+                 [](unsigned char c) { return char(std::tolower(c)); });
+
+  if (last.empty() || folder == "users" || folder == "home")
+    return Redacted;
+  return std::string(Redacted) + "/" + last;
+}
+
+std::string redactText(std::string_view text) {
+  size_t separator = text.find_first_of(PathSeparators);
+  if (separator == std::string_view::npos)
+    return std::string(text);
+
+  size_t start = text.find_last_of(" \t\n\"'(=", separator) + 1;
+  return std::string(text.substr(0, start)) + Redacted;
 }
 
 } // namespace mullion::str

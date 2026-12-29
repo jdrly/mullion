@@ -122,7 +122,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   SetSDKVersion(UINT SDKVersion, LPCSTR SDKPath) override {
-    TRACE("ID3D12SDKConfiguration::SetSDKVersion: ", SDKVersion, " ", SDKPath ? SDKPath : "(null)");
+    TRACE("ID3D12SDKConfiguration::SetSDKVersion: ", SDKVersion, " ", SDKPath ? str::redactPath(SDKPath) : "(null)");
     return S_OK;
   }
 };

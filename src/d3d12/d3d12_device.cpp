@@ -789,10 +789,11 @@ public:
       // Metal faulted writing the shard and holds its queue from then on, so a pipeline looked up in it, and its
       // release, would wait for good: the shard is left as it is, with the pipelines it held, and is no longer
       // looked up. those pipelines are compiled again by the next launch
-      ERR("Metal faulted writing the pipeline archive ", path);
+      ERR("Metal faulted writing the pipeline archive ", str::redactPath(path));
       WMT::BinaryArchive{}.serialize(path.c_str(), unused);
     } else if (error) {
-      ERR("Failed to write the pipeline archive ", path, ": ", error.description().getUTF8String());
+      ERR("Failed to write the pipeline archive ", str::redactPath(path), ": ",
+          str::redactText(error.description().getUTF8String()));
     }
     std::lock_guard whole(archive_lock);
     if (written) {
@@ -832,7 +833,8 @@ public:
         } else {
           if (refused.insert(key).second && refused.size() == 1)
             ERR("A pipeline is not kept in the pipeline archive: ",
-                error ? error.description().getUTF8String() : "Metal faulted, or there are too many archives");
+                error ? str::redactText(error.description().getUTF8String())
+                      : "Metal faulted, or there are too many archives");
           if (!shard_open_) {
             refused.insert(keys.begin(), keys.end());
             keys.clear();

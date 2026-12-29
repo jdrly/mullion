@@ -12,6 +12,7 @@
 
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <sstream>
 #include <vector>
 #include <cstdint>
@@ -339,6 +340,27 @@ inline void strlcpy(char *dst, const char *src, size_t count) {
     dst[count - 1] = '\0';
   }
 }
+
+/**
+ * \brief A path as a log may show it
+ *
+ * Players share their logs, and a folder can name the user. Keeps the last
+ * component alone, as \c <redacted>/name, and not even that where it is a
+ * folder of \c Users or \c home. Takes Unix, Windows and mixed separators,
+ * and drops quotes. What has no separator or drive is returned as it is.
+ * \param [in] path Path, or an option value that may be one
+ * \returns The path without its folders
+ */
+std::string redactPath(std::string_view path);
+
+/**
+ * \brief Text from outside, up to the first path in it
+ *
+ * Where a path with spaces ends cannot be told, so the rest goes with it.
+ * \param [in] text Text such as a system's error description
+ * \returns The text, with \c <redacted> for the path and all after it
+ */
+std::string redactText(std::string_view text);
 
 /**
  * \brief Split string at one or more delimiters characters

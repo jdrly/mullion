@@ -328,7 +328,16 @@ static void Stamps() {
   std::filesystem::remove_all(folder);
 }
 
+// the log of a list that is not used names its file and the reason, no folder
+static void Refusals() {
+  EXPECT(Refusal(R"(Z:\Users\alice\Application Support\seed.bin)",
+                 "it can't be read") ==
+         "d3d12.pipelineList: <redacted>/seed.bin is not used: it can't be "
+         "read");
+}
+
 int main() {
+  Refusals();
   Digests();
   Reading();
   Modules();

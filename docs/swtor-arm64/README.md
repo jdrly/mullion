@@ -41,6 +41,9 @@ emulated are noted apart from those made without it.
 **`d3d12.pipelineList` names a file of pipelines to make ahead of play**, empty by default.
 [`PIPELINE-LIST.md`](PIPELINE-LIST.md) has its format and says when a launch does what.
 
+**A path in the log has no folder.** The configuration file, option values, the pipeline list, the pipeline archive and
+the log file show as `<redacted>/<name>`, since a folder can name the player who shares the log.
+
 **A sample mask that covers every sample counts as none.** With one sample, 0xff kept each pixel shader from being the
 one Metal compiles for no mask, and from testing depth early.
 
