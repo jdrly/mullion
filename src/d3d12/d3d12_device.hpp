@@ -1242,6 +1242,9 @@ public:
 
   WMT::Reference<WMT::DepthStencilState> default_depth_stencil_state;
 
+  // clears new committed depth and stencil textures, on whichever thread makes one (ZeroDepthStencil)
+  WMT::Reference<WMT::CommandQueue> zero_queue;
+
   // the fragment functions of pipelines without a pixel shader, by what they do (conservative rasterization, the depth
   // bounds test, the sample mask): compiled once each (MTLD3D12GraphicsPipelineState's TestFragment)
   std::map<std::tuple<bool, bool, bool, uint32_t, uint32_t, bool>, WMT::Reference<WMT::Function>> test_fragments;

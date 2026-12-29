@@ -452,6 +452,7 @@ public:
     WMTDepthStencilInfo info{};
     info.depth_compare_function = WMTCompareFunctionAlways;
     default_depth_stencil_state = GetMTLDevice().newDepthStencilState(info);
+    zero_queue = GetMTLDevice().newCommandQueue(4);
 
     occlusion_sum = GetMTLDevice().newComputePipelineState(command_library.getLibrary().newFunction("sum_occlusion"), err);
     binary_occlusion_resolve = GetMTLDevice().newComputePipelineState(

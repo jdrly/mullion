@@ -108,13 +108,18 @@ FormatsAllow(MTLD3D12Device *Device, const D3D12_RESOURCE_DESC &Desc, std::span<
 // the zeros D3D12 makes a new committed resource of (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED lifts that), which Metal doesn't
 // promise: below Apple10 a new private compressed texture can read 0xffffffff before its first write, a depth of NaN
 // and a stencil of 255. done before the application has the texture, so no list or queue can come first. false when the
-// GPU did not do it
+// GPU did not do it; a format of neither plane has nothing to do
 static bool
 ZeroDepthStencil(MTLD3D12Device *Device, Texture *New) {
-  static auto &queue = *new WMT::Reference<WMT::CommandQueue>(Device->GetMTLDevice().newCommandQueue(4));
   const auto planes = DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(New->pixelFormat())));
+  if (!planes)
+    return true;
+  if (!Device->zero_queue)
+    return false;
   auto pool = WMT::MakeAutoreleasePool();
-  auto cmdbuf = queue.commandBuffer();
+  auto cmdbuf = Device->zero_queue.commandBuffer();
+  if (!cmdbuf)
+    return false;
   for (unsigned mip = 0; mip < New->miplevelCount(); mip++)
     for (unsigned slice = 0; slice < New->arrayLength(); slice++) {
       WMTRenderPassInfo info;
@@ -132,7 +137,10 @@ ZeroDepthStencil(MTLD3D12Device *Device, Texture *New) {
         info.stencil.level = mip;
         info.stencil.slice = slice;
       }
-      cmdbuf.renderCommandEncoder(info).endEncoding();
+      auto encoder = cmdbuf.renderCommandEncoder(info);
+      if (!encoder)
+        return false;
+      encoder.endEncoding();
     }
   cmdbuf.commit();
   cmdbuf.waitUntilCompleted();
