@@ -1,10 +1,10 @@
 # an anisotropic sampler does not mark the gradient emulation pipelines must keep
 --- a/src/d3d12/d3d12_sampler.cpp
 +++ b/src/d3d12/d3d12_sampler.cpp
-@@ -206,7 +206,7 @@
-       (compare == WMTCompareFunctionEqual || compare == WMTCompareFunctionNotEqual))
+@@ -222,7 +222,7 @@ GetSampler(
      made.emulations |= SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO;
-   if ((metadata >> SM50_SAMPLER_METADATA_ANISOTROPY & ((1ull << SM50_SAMPLER_METADATA_ANISOTROPY_BITS) - 1)) > 1)
+   if ((metadata >> SM50_SAMPLER_METADATA_ANISOTROPY & ((1ull << SM50_SAMPLER_METADATA_ANISOTROPY_BITS) - 1)) > 1 &&
+       (!FixedSamplers() || Desc.MipLODBias + lod_bias != 0.0f))
 -    made.emulations |= SM50_SHADER_FLAG_NO_ANISO_BIAS;
 +    ;
  

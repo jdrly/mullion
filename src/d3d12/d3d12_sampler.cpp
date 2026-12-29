@@ -164,6 +164,12 @@ SamplerDescription(const D3D12_STATIC_SAMPLER_DESC &Desc) {
   return desc;
 }
 
+bool
+FixedSamplers() {
+  static const bool fixed = Config::getInstance().getOption<bool>("d3d12.fixedSamplers", false);
+  return fixed;
+}
+
 HRESULT
 GetSampler(
     MTLD3D12Device *pDevice, const D3D12_SAMPLER_DESC &Desc, MTLD3D12CachedSampler &SamplerOut, bool IntegerBorder
@@ -214,7 +220,8 @@ GetSampler(
   if (!(metadata & (1ull << SM50_SAMPLER_METADATA_MIN_LINEAR | 1ull << SM50_SAMPLER_METADATA_MAG_LINEAR)) &&
       (compare == WMTCompareFunctionEqual || compare == WMTCompareFunctionNotEqual))
     made.emulations |= SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO;
-  if ((metadata >> SM50_SAMPLER_METADATA_ANISOTROPY & ((1ull << SM50_SAMPLER_METADATA_ANISOTROPY_BITS) - 1)) > 1)
+  if ((metadata >> SM50_SAMPLER_METADATA_ANISOTROPY & ((1ull << SM50_SAMPLER_METADATA_ANISOTROPY_BITS) - 1)) > 1 &&
+      (!FixedSamplers() || Desc.MipLODBias + lod_bias != 0.0f))
     made.emulations |= SM50_SHADER_FLAG_NO_ANISO_BIAS;
 
   std::unique_lock lock(samplers.mutex);

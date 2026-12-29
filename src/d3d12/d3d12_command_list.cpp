@@ -1316,8 +1316,10 @@ public:
     if (!pso_graphics_ || pso_graphics_->failed)
       return DrawCallStatus::Invalid;
     // a draw that tests the depth bounds where the GPU cannot finds the samples that pass first, unless the pass it is
-    // in has them for this range and nothing has written depth since
+    // in has them for this range and nothing has written depth since. the default range, all of [0, 1], tests nothing,
+    // as Metal's own test does not there: every depth is in it, and one nothing has written yet must not fail
     bool bounds_tested = pso_graphics_->depth_bounds_emulated && pso_graphics_->dsv_mask && dsv.Texture &&
+                         !(depth_bounds_[0] <= 0.0f && depth_bounds_[1] >= 1.0f) &&
                          (DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)) & 1);
     bool bounds_found = false;
     if (bounds_tested && depth_bounds_[0] > depth_bounds_[1])
@@ -1457,36 +1459,6 @@ public:
             tex->cast_owner->cast_twin_dirty.store(2, std::memory_order_release);
           else if (tex->cast_twin)
             tex->cast_twin_dirty.store(1, std::memory_order_release);
-        }
-      }
-      // pooled committed RT/DSV without CREATE_NOT_ZEROED: if a single-subresource target still needs zeroing and is
-      // being loaded, turn Load into Clear(0) in-pass for zero extra passes
-      for (unsigned i = 0; i < 8; i++) {
-        auto *tex = targets_[i];
-        if (!tex || !tex->needs_zero.load(std::memory_order_acquire))
-          continue;
-        if (render->colors[i].load_action == WMTLoadActionLoad &&
-            tex->miplevelCount() == 1 && tex->arrayLength() == 1 && tex->depth() == 1 &&
-            tex->needs_zero.exchange(false, std::memory_order_acq_rel)) {
-          render->colors[i].load_action = WMTLoadActionClear;
-          render->colors[i].clear_color = {0.0, 0.0, 0.0, 0.0};
-        }
-      }
-      if (auto *tex = targets_[8]; tex && tex->needs_zero.load(std::memory_order_acquire)) {
-        const auto planar = DepthStencilPlanarFlags(tex->pixelFormat());
-        const bool loads_all =
-            (!(planar & D3D12_CLEAR_FLAG_DEPTH) || render->depth.load_action == WMTLoadActionLoad) &&
-            (!(planar & D3D12_CLEAR_FLAG_STENCIL) || render->stencil.load_action == WMTLoadActionLoad);
-        if (loads_all && tex->miplevelCount() == 1 && tex->arrayLength() == 1 &&
-            tex->needs_zero.exchange(false, std::memory_order_acq_rel)) {
-          if (planar & D3D12_CLEAR_FLAG_DEPTH) {
-            render->depth.load_action = WMTLoadActionClear;
-            render->depth.clear_depth = 0.0;
-          }
-          if (planar & D3D12_CLEAR_FLAG_STENCIL) {
-            render->stencil.load_action = WMTLoadActionClear;
-            render->stencil.clear_stencil = 0;
-          }
         }
       }
       Overlap(render, targets_);
@@ -2847,10 +2819,6 @@ public:
     PredicatedPasses predicated(this);
     if (!pDst || !pSrc)
       return;
-    if (auto *s = static_cast<MTLD3D12Resource *>(pSrc->pResource); s && s->texture)
-      ZeroIfNeeded(s->texture.ptr());
-    if (auto *d = static_cast<MTLD3D12Resource *>(pDst->pResource); d && d->texture)
-      ZeroIfNeeded(d->texture.ptr());
     auto src_desc = pSrc->pResource->GetDesc();
     auto dst_desc = pDst->pResource->GetDesc();
     // MULLION_TRACE_RESOURCE=heavy: every texture copy, where from and where to
@@ -3149,10 +3117,6 @@ public:
     auto *pSrc = static_cast<MTLD3D12Resource *>(pSrcResource);
     if (!pDst || !pSrc || (pDst == pSrc))
       return;
-    if (pSrc->texture)
-      ZeroIfNeeded(pSrc->texture.ptr());
-    if (pDst->texture && !predication_region_)
-      pDst->texture->needs_zero.store(false, std::memory_order_release);
 
     auto DstDesc = pDst->GetDesc();
     auto SrcDesc = pSrc->GetDesc();
@@ -3528,86 +3492,7 @@ public:
     return true;
   }
 
-  // lazily zero a pooled committed RT/DSV (created without CREATE_NOT_ZEROED) before its contents are read or
-  // partially written; skipped for free when a full Clear or Discard runs first
-  void
-  ZeroIfNeeded(Texture *tex) {
-    if (!tex || !tex->needs_zero.load(std::memory_order_acquire))
-      return;
-    if (!tex->needs_zero.exchange(false, std::memory_order_acq_rel))
-      return;
-    const auto planar = DepthStencilPlanarFlags(tex->pixelFormat());
-    const uint32_t mips = tex->miplevelCount();
-    const uint32_t slices = tex->arrayLength();
-    const bool is_3d = tex->textureType() == WMTTextureType3D;
-    const WMTTextureType view_type = tex->sampleCount() > 1 ? WMTTextureType2DMultisample : WMTTextureType2D;
-    for (uint32_t mip = 0; mip < mips; mip++) {
-      const uint32_t w = std::max(tex->width() >> mip, 1u);
-      const uint32_t h = std::max(tex->height() >> mip, 1u);
-      const uint32_t depth_slices = is_3d ? std::max(tex->depth() >> mip, 1u) : slices;
-      for (uint32_t slice = 0; slice < depth_slices; slice++) {
-        TextureViewKey view = tex->fullView;
-        if (mips > 1 || slices > 1 || tex->textureType() == WMTTextureType2DArray ||
-            tex->textureType() == WMTTextureTypeCube || tex->textureType() == WMTTextureTypeCubeArray) {
-          TextureViewDescriptor desc{};
-          desc.format = WMTPixelFormat(ORIGINAL_FORMAT(tex->pixelFormat()));
-          desc.type = is_3d ? WMTTextureType3D : view_type;
-          desc.firstMiplevel = mip;
-          desc.miplevelCount = 1;
-          desc.firstArraySlice = is_3d ? 0 : slice;
-          desc.arraySize = 1;
-          view = tex->createView(desc);
-        }
-        MTL_RENDER_TARGET_DESC rtd{};
-        rtd.Texture = tex;
-        rtd.View = view;
-        rtd.Width = w;
-        rtd.Height = h;
-        rtd.RenderTargetArrayLength = 0;
-        rtd.DepthPlane = is_3d ? slice : 0;
-        auto *clear = ClearPass(nullptr, rtd);
-        if (planar) {
-          if (planar & D3D12_CLEAR_FLAG_DEPTH) {
-            clear->depth.attachment = tex->view(view);
-            clear->depth.load_action = WMTLoadActionClear;
-            clear->depth.store_action = WMTStoreActionStore;
-            clear->depth.clear_depth = 0.0;
-          }
-          if (planar & D3D12_CLEAR_FLAG_STENCIL) {
-            clear->stencil.attachment = tex->view(view);
-            clear->stencil.load_action = WMTLoadActionClear;
-            clear->stencil.store_action = WMTStoreActionStore;
-            clear->stencil.clear_stencil = 0;
-          }
-          clears_.back().textures.back() = tex;
-        } else {
-          auto &rt = clear->colors[0];
-          rt.attachment = tex->view(view);
-          rt.depth_plane = rtd.DepthPlane;
-          rt.load_action = WMTLoadActionClear;
-          rt.store_action = WMTStoreActionStore;
-          rt.clear_color = {0.0, 0.0, 0.0, 0.0};
-          clears_.back().textures[0] = tex;
-        }
-        UsedTexture(tex);
-      }
-    }
-    OrderingPoint(false);
-  }
-
   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
-    for (auto &barrier : std::span(barriers, Count)) {
-      if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || (barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY))
-        continue;
-      if (auto *res = static_cast<MTLD3D12Resource *>(barrier.Transition.pResource);
-          res && res->texture && res->texture->needs_zero.load(std::memory_order_acquire)) {
-        constexpr auto read_or_uav = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
-                                     D3D12_RESOURCE_STATE_RESOLVE_SOURCE | D3D12_RESOURCE_STATE_DEPTH_READ;
-        if (barrier.Transition.StateAfter == D3D12_RESOURCE_STATE_COMMON || (barrier.Transition.StateAfter & read_or_uav))
-          ZeroIfNeeded(res->texture.ptr());
-      }
-    }
     OrderBarriers(Count, barriers);
     // a writable multisample texture's contents move between its samples and its planes as it becomes a render target
     // and stops being one, once the work before is ordered; a split barrier's second half moves them
@@ -3996,7 +3881,6 @@ public:
     }
     // no rectangles clear the whole view, whatever the array is, as vkd3d-proton does
     if (Rects && RectCount) {
-      ZeroIfNeeded(AttachmentDesc.Texture);
       UsedTexture(AttachmentDesc.Texture);
       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, 0, CheckedFlags);
       for (unsigned i = 0; i < RectCount; i++) {
@@ -4012,11 +3896,6 @@ public:
       allocator_->clear_rtv_.end();
       return;
     }
-    // full clear of a single-subresource pooled DSV satisfies its zero-init contract for free
-    if (!predication_region_ && AttachmentDesc.Texture->needs_zero.load(std::memory_order_acquire) &&
-        CheckedFlags == DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View)) &&
-        AttachmentDesc.Texture->miplevelCount() == 1 && AttachmentDesc.Texture->arrayLength() == 1)
-      AttachmentDesc.Texture->needs_zero.store(false, std::memory_order_release);
     // If we are inside an active render pass that already has draws and binds this exact DSV with
     // other attachments (e.g. color or depth), clearing stencil-only in-pass via a fullscreen triangle
     // avoids ending and restarting the TBDR render pass (preventing full color+depth store/load traffic).
@@ -4142,7 +4021,6 @@ public:
     Color = stored.data();
     // no rectangles clear the whole view, whatever the array is, as vkd3d-proton does
     if (Rects && RectCount) {
-      ZeroIfNeeded(AttachmentDesc.Texture);
       UsedTexture(AttachmentDesc.Texture);
       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, AttachmentDesc.DepthPlane);
       for (unsigned i = 0; i < RectCount; i++) {
@@ -4161,11 +4039,6 @@ public:
       allocator_->clear_rtv_.end();
       return;
     }
-    // full clear of a single-subresource pooled RT satisfies its zero-init contract for free
-    if (!predication_region_ && AttachmentDesc.Texture->needs_zero.load(std::memory_order_acquire) &&
-        AttachmentDesc.Texture->miplevelCount() == 1 && AttachmentDesc.Texture->arrayLength() == 1 &&
-        AttachmentDesc.Texture->depth() == 1)
-      AttachmentDesc.Texture->needs_zero.store(false, std::memory_order_release);
     if (AttachmentDesc.Texture->cast_owner)
       AttachmentDesc.Texture->cast_owner->cast_twin_dirty.store(2, std::memory_order_release);
     else if (AttachmentDesc.Texture->cast_twin)
@@ -4506,7 +4379,6 @@ public:
       if (pRegion->NumRects || pRegion->FirstSubresource || pRegion->NumSubresources < all)
         return;
     }
-    resource->texture->needs_zero.store(false, std::memory_order_release);
     DiscardTexture(resource->texture.ptr());
   };
 

@@ -2607,8 +2607,9 @@ void
 Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
      const MTLD3D12RootSignature &signature) {
   // a sampler written after a draw is recorded is not seen by the draw's check (TakeFuller): such a pipeline keeps
-  // every emulation
-  pso.left_out = signature.LateSamplers ? 0 : MTLD3D12Device::kSamplerEmulations & ~device->sampler_emulations;
+  // every emulation, unless no such sampler needs one
+  pso.left_out =
+      signature.LateSamplers && !FixedSamplers() ? 0 : MTLD3D12Device::kSamplerEmulations & ~device->sampler_emulations;
   pso.archive_key = pso.library_key;
   if (creating_specialized)
     pso.specialized_on = *creating_specialized;

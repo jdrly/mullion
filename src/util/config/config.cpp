@@ -63,6 +63,7 @@ namespace mullion {
       { "d3d12.metal4",       "False" },
       { "d3d12.raytracing",   "False" },
       { "d3d12.reportUMA",    "False" },
+      { "d3d12.fixedSamplers", "True" },
     }} },
   }};
 

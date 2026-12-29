@@ -4,7 +4,10 @@
 // minimum filter (D3D12_FILTER, D3D11.3 5.9.4.5.6: "Texels that are weighted 0 during filtering aren't counted") after
 // the pipelines have drawn with it, each read by a draw, a tessellated draw and a dispatch. the minimum's footprint is
 // the shared edge of a 2x1 {0, 1} texture, which averages to 0.5 and reduces to 0; its mip filter is a point, which
-// Metal's own reduction never takes, so Mullion emulates it on every GPU
+// Metal's own reduction never takes, so Mullion emulates it on every GPU. with "volatile" the samplers may change until
+// the lists run (D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE), though they are written before their draws are
+// recorded all the same: the reads are the same with it, and with d3d12.fixedSamplers (mullion.conf), which relies on
+// that order
 #include "d3d12_test.hpp"
 #include <algorithm>
 
@@ -47,6 +50,8 @@ main(int argc, char **argv) {
   // the pipelines first, before any sampler exists
   // version 1.1: the samplers are written before each table is set
   D3D12_DESCRIPTOR_RANGE1 ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1}, {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 2}};
+  if (argc > 2 && !strcmp(argv[2], "volatile"))
+    ranges[1].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
   D3D12_ROOT_PARAMETER1 params[3] = {
       {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
       {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
