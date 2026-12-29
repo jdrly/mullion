@@ -40,19 +40,24 @@ std::wstring tows(const char *mbs) {
 }
 
 constexpr char PathSeparators[] = "/\\";
+constexpr char Whitespace[] = " \t\r\n";
 constexpr char Redacted[] = "<redacted>";
 
 std::string redactPath(std::string_view path) {
   std::string name(path);
   std::erase(name, '"');
+  name.erase(0, name.find_first_not_of(Whitespace));
+  name.resize(name.find_last_not_of(Whitespace) + 1);
 
   bool drive = name.size() >= 2 && std::isalpha(static_cast<unsigned char>(name[0])) && name[1] == ':';
   if (!drive && name.find_first_of(PathSeparators) == std::string::npos)
     return name;
+  if (drive)
+    name.erase(0, 2);
 
   // npos + 1 is 0: no folder, or nothing but separators
   name.resize(name.find_last_not_of(PathSeparators) + 1);
-  size_t start = name.find_last_of(drive ? "/\\:" : PathSeparators) + 1;
+  size_t start = name.find_last_of(PathSeparators) + 1;
   std::string last = name.substr(start);
 
   name.resize(start);

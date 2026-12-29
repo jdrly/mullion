@@ -347,7 +347,8 @@ inline void strlcpy(char *dst, const char *src, size_t count) {
  * Players share their logs, and a folder can name the user. Keeps the last
  * component alone, as \c <redacted>/name, and not even that where it is a
  * folder of \c Users or \c home. Takes Unix, Windows and mixed separators,
- * and drops quotes. What has no separator or drive is returned as it is.
+ * and drops quotes and outer spaces. What has no separator or drive is
+ * otherwise returned as it is.
  * \param [in] path Path, or an option value that may be one
  * \returns The path without its folders
  */

@@ -61,6 +61,11 @@ paths() {
       {"/Users//alice//", "<redacted>"},
       {R"(C:\users\alice)", "<redacted>"},
       {"/home/alice/", "<redacted>"},
+      {"Z:Users/alice", "<redacted>"},
+      {R"(C:Users\alice\)", "<redacted>"},
+      {R"( "Z:Users/alice" )", "<redacted>"},
+      {" /Users/alice/Caches/ ", "<redacted>/Caches"},
+      {" Z:seed.bin", "<redacted>/seed.bin"},
       {"/", "<redacted>"},
       {R"(Z:\)", "<redacted>"},
       {"Z:", "<redacted>"},
@@ -70,6 +75,7 @@ paths() {
       {"True", "True"},
       {"-1.5", "-1.5"},
       {"", ""},
+      {" ", ""},
   };
   for (auto [path, want] : cases)
     expect(str::redactPath(path), want);
@@ -120,6 +126,15 @@ main() {
   logs("  d3d12.pipelineList = <redacted>/env.bin (from MULLION_CONFIG)");
   logs("  d3d12.metal4 = True (from MULLION_CONFIG)");
   expect(given.getOption<std::string>("d3d12.pipelineList"), R"(Z:\Users\alice\Application Support\env.bin)");
+
+  logged.clear();
+  environment["MULLION_CONFIG"] = R"( d3d12.pipelineList = "Z:Users/alice" ; d3d12.metal4 = True )";
+  Config::getUserConfig().logOptions();
+  logs("Found config env: d3d12.pipelineList=<redacted>;d3d12.metal4=True");
+  logs("  d3d12.pipelineList = <redacted> (from MULLION_CONFIG)");
+  logs_no_folder();
+
+  logged.clear();
   given.merge(config);
   logs("Config: 'd3d12.pipelineList' is set twice, to '<redacted>/env.bin' by MULLION_CONFIG and to "
        "'<redacted>/seed.bin' by a later one");

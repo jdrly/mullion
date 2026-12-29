@@ -231,6 +231,7 @@ static void Launch(bool empty = true) {
     files.clear();
   writing = Writes;
   makes_archives = true;
+  logged.clear();
 }
 
 static void Balanced() {
@@ -336,9 +337,15 @@ static void Unwritten(decltype(writing) how) {
          mullion::ShaderCache::getInstance({}).kept.size() == 3);
   // players share their logs: the archive's file, and Metal's words up to the
   // path in them
-  EXPECT(logged.find(how == Fails ? "_1.metallib: no space at <redacted>\n"
-                                  : "archive <redacted>/") != logged.npos &&
-         logged.find("alice") == logged.npos);
+  EXPECT(logged.find(how == Fails
+                         ? "Failed to write the pipeline archive <redacted>/"
+                           "pipelines_310_v7_1.metallib: no space at "
+                           "<redacted>\n"
+                         : "Metal faulted writing the pipeline archive "
+                           "<redacted>/pipelines_310_v7_1.metallib\n") !=
+             logged.npos &&
+         logged.find("alice") == logged.npos &&
+         logged.find("cache/") == logged.npos);
   if (how == Faults) // which holds its archives for good
     references.clear();
 }
