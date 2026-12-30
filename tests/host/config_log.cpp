@@ -67,6 +67,16 @@ paths() {
       {"Z:Users/alice", "<redacted>"},
       {R"(C:Users\alice\)", "<redacted>"},
       {R"( "Z:Users/alice" )", "<redacted>"},
+      // the same with other text in front, as a quote that is never closed leaves it
+      {"foo=Z:Users/alice", "<redacted>"},
+      {R"(foo=Z:\Users\alice)", "<redacted>"},
+      {R"(foo="bar Z:Users/alice)", "<redacted>"},
+      {R"("a;d3d12.pipelineList = Z:Users\alice\)", "<redacted>"},
+      {R"(Z:\seed.bin;d3d12.pipelineList=C:home/alice)", "<redacted>"},
+      {"a;d3d12.pipelineList=Users/alice", "<redacted>"},
+      {"a;d3d12.pipelineList = home/alice", "<redacted>"},
+      {"foo=Z:Users/alice/seed.bin", "<redacted>/seed.bin"},
+      {"foo=Z:Superusers/seed.bin", "<redacted>/seed.bin"},
       {" /Users/alice/Caches/ ", "<redacted>/Caches"},
       {" Z:seed.bin", "<redacted>/seed.bin"},
       {"/", "<redacted>"},
@@ -75,6 +85,7 @@ paths() {
       {"mullion.conf", "mullion.conf"},
       {R"("my seed.bin")", "my seed.bin"},
       {"MULLION_CONFIG", "MULLION_CONFIG"},
+      {"Users: a = home; b", "Users: a = home; b"},
       {"True", "True"},
       {"-1.5", "-1.5"},
       {"", ""},
@@ -232,6 +243,13 @@ main() {
   logs("  d3d12.raytracing = a; (from MULLION_CONFIG)");
   logs_no_folder();
   expect(quoted.getOption<std::string>("d3d12.pipelineList"), R"(Z:\Users\alice;b\one;two.bin)");
+
+  logged.clear();
+  environment["MULLION_CONFIG"] = R"(d3d12.raytracing="a;d3d12.pipelineList=Z:Users/alice)";
+  Config::getUserConfig().logOptions();
+  logs("Found config env: d3d12.raytracing=<redacted>");
+  logs("  d3d12.raytracing = <redacted> (from MULLION_CONFIG)");
+  logs_no_folder();
 
   std::filesystem::remove_all(root);
   printf("config log: %s\n", failures ? "failed" : "passed");
