@@ -40,6 +40,7 @@ FILES = {'LICENSE', 'NOTICES', 'VERSION', SO} | {f'{tree}/{dll}' for tree, (_, d
 MACOS_MAX = (15, 0)
 # a container tagged 2.9 gave a black screen on every macOS 26 Mac (d9mt #110)
 CONTAINER_MAX = (2, 8)
+METALLIB_HEADER = 88
 # AIR and Metal language: what metal makes of meson.build's macos_min, as src/mullion/meson.build names no -std
 FUNCTION_VERSION = (2, 7, 3, 2)
 PREFIXES = ('Mullion', 'WMT')
@@ -137,7 +138,10 @@ def metal_libraries(data):
         where = f'Metal library at {at:#x}'
         try:
             container, macos = struct.unpack_from('<2H', data, at + 6), struct.unpack_from('<2H', data, at + 12)
-            versions = list(function_versions(data[at:at + struct.unpack_from('<Q', data, at + 16)[0]]))
+            size = struct.unpack_from('<Q', data, at + 16)[0]
+            if not METALLIB_HEADER <= size <= len(data) - at:
+                raise struct.error(f'{size} bytes')
+            versions = list(function_versions(data[at:at + size]))
         except struct.error:
             yield False, f'{where}: cut short'
             continue
@@ -202,13 +206,14 @@ def self_test():
                 f.write(text)
             return source_classes(root)
 
-    def library(container=CONTAINER_MAX, macos=MACOS_MAX, versions=(FUNCTION_VERSION,) * 2):
+    def library(container=CONTAINER_MAX, macos=MACOS_MAX, versions=(FUNCTION_VERSION,) * 2, header=METALLIB_HEADER,
+                rest=b''):
         functions = struct.pack('<I', len(versions))
         for version in versions:
             tags = b'NAME\2\0f\0' + (struct.pack('<4s5H', b'VERS', 8, *version) if version else b'') + b'ENDT'
             functions += struct.pack('<I', 4 + len(tags)) + tags
-        return struct.pack('<4s3H2B2H2Q', b'MTLB', 0x8001, *container, 0, 0x81, *macos, 88 + len(functions),
-                           88).ljust(88, b'\0') + functions
+        return struct.pack('<4s3H2B2H2Q', b'MTLB', 0x8001, *container, 0, 0x81, *macos,
+                           header + len(functions + rest), header).ljust(header, b'\0') + functions + rest
 
     codegen = '0' * 64
 
@@ -269,6 +274,10 @@ def self_test():
         (len(libraries(library(versions=(FUNCTION_VERSION, None)))), 1),
         (len(libraries(library(versions=()))), 1),
         (libraries(library()[:-8]), [f'{core}Metal library at {at:#x}: cut short']),
+        (libraries(library(rest=b'AIR')), []),
+        (libraries(library(rest=b'AIR')[:-1]), [f'{core}Metal library at {at:#x}: cut short']),
+        (libraries(library(versions=(FUNCTION_VERSION,), header=32)),
+         [f'{core}Metal library at {at:#x}: cut short']),
     )
     wrong = [f'got {got!r}, want {want!r}' for got, want in cases if got != want]
     print('\n'.join(wrong + [f'check-build self-test: {len(wrong)} of {len(cases)} failed']))

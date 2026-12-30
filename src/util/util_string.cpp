@@ -40,6 +40,8 @@ std::wstring tows(const char *mbs) {
 }
 
 constexpr char PathSeparators[] = "/\\";
+// also what is in front of a relative path: a drive, or in a value whose quote is never closed, other options
+constexpr char FolderStarts[] = "/\\:;= \t\r\n";
 constexpr char Whitespace[] = " \t\r\n";
 constexpr char Redacted[] = "<redacted>";
 
@@ -62,7 +64,7 @@ std::string redactPath(std::string_view path) {
 
   name.resize(start);
   name.resize(name.find_last_not_of(PathSeparators) + 1);
-  std::string folder = name.substr(name.find_last_of(PathSeparators) + 1);
+  std::string folder = name.substr(name.find_last_of(FolderStarts) + 1);
   std::transform(folder.begin(), folder.end(), folder.begin(),
                  [](unsigned char c) { return char(std::tolower(c)); });
 

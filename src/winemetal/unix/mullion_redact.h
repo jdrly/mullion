@@ -55,7 +55,7 @@ WMTRedactPath(const char *path) {
   while (end > start && WMTIsPathSeparator(end[-1]))
     end--;
   const char *folder = end;
-  while (folder > start && !WMTIsPathSeparator(folder[-1]))
+  while (folder > start && !strchr("/\\:;= \t\r\n", folder[-1]))
     folder--;
   if (!*last || (end - folder == 5 && !strncasecmp(folder, "users", 5)) ||
       (end - folder == 4 && !strncasecmp(folder, "home", 4)))
