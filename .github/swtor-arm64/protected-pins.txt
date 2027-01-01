@@ -2,3 +2,5 @@
 # One full SHA a line. A build goes in here before a release uses it, and out once none does.
 # jdrly/swtor-on-mac's prebuilt.lock
 21cb435eb398e516c493df9f74bbef663b85dac7
+# 1.0.0-rc.1
+ac664ff2d5df5d6a6a8d80df02bb5b3c688ff822

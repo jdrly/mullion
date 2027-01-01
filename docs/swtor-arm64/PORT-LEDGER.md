@@ -50,6 +50,8 @@ Direct3D 12. For a change to the shared code the last column has its disposition
 | `6940ef6b` | Zeroes a reused render target before a clear of part of it | not needed: no such target takes a released one's memory here, below | not needed: Direct3D 12 alone |
 | `9a0e1c80` | The first list to run zeroes a reused render target, not the first recorded | not needed: as for `6940ef6b` | not needed: Direct3D 12 alone |
 | `65a69e92` | One Metal pipeline for each set of targets a Direct3D 12 pipeline writes | owed: not filed, below | not needed: Direct3D 12 alone |
+| `31f1ba34`, `ad79c501` | Per-command-buffer Metal 4 residency uses open-addressed C pointer sets and batched adds (`#838`) | ported `31f1ba34` / `ad79c501`, with `metal4_ptr_set` in `mullion_metal4_state.h` | owed: not filed |
+| `b4f891ca`, `1ae805f5`, `06940bcf` | Per-encoder Metal 4 blit and acceleration-structure hazard tracker (`#839`), preserving texture residency flags | ported `b4f891ca` / `1ae805f5` + `06940bcf`, with `metal4_hazard_tracker` in `mullion_metal4_state.h` | owed: not filed |
 
 **`6940ef6b` and `9a0e1c80` repair something this branch no longer does.** A committed render target or depth buffer that
 must start as zeros could take a released one's memory, and was zeroed while lists were recorded, in an order that need

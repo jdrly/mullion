@@ -12,11 +12,13 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
 #include "winemetal_thunks.h"
+#include "unix/mullion_metal4_state.h"
 
 #define EXPECT(what)                                                                                                   \
   if (!(what))                                                                                                         \
@@ -68,6 +70,8 @@ using NTSTATUS = int;
 using NSUInteger = uint64_t;
 using MTLGPUAddress = uint64_t;
 using MTLPrimitiveType = int;
+using MTLStages = uint64_t;
+using MTL4VisibilityOptions = uint64_t;
 enum { STATUS_SUCCESS };
 enum { MTL4CommandQueueErrorDomain, MTL4CommandQueueErrorOutOfMemory };
 enum { MTLStageDispatch = 1, MTLStageBlit = 2, MTLStageAccelerationStructure = 4, MTLStageAll = 7 };
@@ -232,7 +236,63 @@ struct CommandBuffer : Object {
   }
 };
 struct ResidencySet : Object {
-  id Receive(const std::string &, const Arguments &) override { return nil; }
+  std::set<uint64_t> active;
+  int add_batches = 0, remove_batches = 0, remove_alls = 0, commits = 0;
+  id
+  Receive(const std::string &message, const Arguments &given) override {
+    if (message == "addAllocations:count:") {
+      id *items = id(given[0]);
+      NSUInteger count = given[1];
+      EXPECT(count > 0);
+      add_batches++;
+      for (NSUInteger i = 0; i < count; i++)
+        active.insert(items[i].bits);
+    } else if (message == "removeAllocations:count:") {
+      id *items = id(given[0]);
+      NSUInteger count = given[1];
+      EXPECT(count > 0);
+      remove_batches++;
+      for (NSUInteger i = 0; i < count; i++)
+        active.erase(items[i].bits);
+    } else if (message == "removeAllAllocations") {
+      remove_alls++;
+      active.clear();
+    } else {
+      EXPECT(message == "commit");
+      commits++;
+    }
+    return nil;
+  }
+};
+struct Resource : Object {
+  bool is_texture = false;
+  bool has_iosurface = false;
+  int iosurface_checks = 0;
+  int responds_checks = 0;
+  int retains = 0;
+  int releases = 0;
+  id
+  Receive(const std::string &message, const Arguments &) override {
+    if (message == "respondsToSelector:") {
+      responds_checks++;
+      return uint64_t(is_texture);
+    }
+    if (message == "iosurface") {
+      EXPECT(is_texture);
+      iosurface_checks++;
+      return uint64_t(has_iosurface);
+    }
+    std::fprintf(stderr, "failed: unexpected resource message %s\n", message.c_str()), std::_Exit(1);
+  }
+};
+struct Drawable : Object {
+  int presents = 0;
+  id
+  Receive(const std::string &message, const Arguments &) override {
+    EXPECT(message == "present" || message == "presentAfterMinimumDuration:");
+    presents++;
+    return nil;
+  }
 };
 static bool no_buffer;
 struct Device : Object {
@@ -264,19 +324,26 @@ struct Event : Object {
     return uint64_t(signals_at <= end);
   }
 };
+// what is kept with an object, by its key
+static std::map<std::pair<uint64_t, const void *>, uint64_t> associated;
+enum { OBJC_ASSOCIATION_RETAIN_NONATOMIC };
+static void ReleaseAssociated(Object *owner);
+
 struct Queue : Object {
   Device *device;
-  NSMutableArray allocators, parts;
+  NSMutableArray allocators;
   id
   Receive(const std::string &message, const Arguments &) override {
     if (message == "device")
       return device;
-    EXPECT(message == "commit:count:options:" || message == "signalEvent:value:");
+    EXPECT(message == "commit:count:options:" || message == "signalEvent:value:" || message == "waitForDrawable:" ||
+           message == "signalDrawable:");
     return nil;
   }
   void
   dealloc() override {
-    allocators.dealloc(), parts.dealloc();
+    allocators.dealloc();
+    ReleaseAssociated(this);
   }
 };
 
@@ -285,18 +352,25 @@ static id
 Send(id to, const char *text, Args... args) {
   std::string message = text;
   Arguments given{Bits(args)...};
-  // the textures and tables of functions here are numbers
+  // small synthetic handles represent dummy textures, pipelines and function tables in encoder tests
   if (!to || message == "init" || message == "gpuResourceID")
     return to;
+  if (to.bits < 0x10000)
+    return (message == "iosurface" || message == "respondsToSelector:") ? nil : to;
   Object *object = to;
-  if (message == "retain")
+  if (message == "retain") {
     object->references++;
-  else if (message == "release")
+    if (auto *res = dynamic_cast<Resource *>(object))
+      res->retains++;
+  } else if (message == "release") {
+    if (auto *res = dynamic_cast<Resource *>(object))
+      res->releases++;
     Release(object);
-  else if (message == "autorelease")
+  } else if (message == "autorelease") {
     pool.push_back(object);
-  else
+  } else {
     return object->Receive(message, given);
+  }
   return to;
 }
 struct Synchronized {
@@ -314,20 +388,6 @@ Dispatch_group_wait(Dispatch_group_t group, uint64_t) {
   EXPECT(!*group);
 }
 
-struct MullionMetal4Buffer;
-template <typename... Args> static id Send(MullionMetal4Buffer *to, const char *message, Args... args);
-static NSMutableArray *metal4_allocators(Queue *queue) { return &queue->allocators; }
-static NSMutableArray *metal4_parts(Queue *queue) { return &queue->parts; }
-static MTLGPUAddress metal4_address(MullionMetal4Buffer *, obj_handle_t buffer) { return buffer; }
-static void metal4_application(MullionMetal4Buffer *, id) {}
-static void metal4_resident(MullionMetal4Buffer *, id) {}
-struct MullionMetal4Encoder;
-static void metal4_begin_samples(MullionMetal4Encoder *, const void *) {}
-static void metal4_stamp_after_blits(MullionMetal4Encoder *) {}
-static bool SamplesVertexStage(const WMTSampleBufferAttachmentInfo *) { return false; }
-// what is kept with an object, by its key
-static std::map<std::pair<uint64_t, const void *>, uint64_t> associated;
-enum { OBJC_ASSOCIATION_RETAIN_NONATOMIC };
 static id
 objc_getAssociatedObject(id object, const void *key) {
   auto found = associated.find({object.bits, key});
@@ -336,8 +396,36 @@ objc_getAssociatedObject(id object, const void *key) {
 static void
 objc_setAssociatedObject(id object, const void *key, id value, int) {
   EXPECT(object);
+  auto it = associated.find({object.bits, key});
+  if (value.bits >= 0x10000)
+    static_cast<Object *>(value)->references++;
+  if (it != associated.end() && it->second >= 0x10000)
+    Release(static_cast<Object *>(id(it->second)));
   associated[{object.bits, key}] = value.bits;
 }
+static void
+ReleaseAssociated(Object *owner) {
+  uint64_t bits = id(owner).bits;
+  for (auto it = associated.begin(); it != associated.end();) {
+    if (it->first.first == bits) {
+      uint64_t val = it->second;
+      it = associated.erase(it);
+      if (val >= 0x10000)
+        Release(static_cast<Object *>(id(val)));
+    } else {
+      ++it;
+    }
+  }
+}
+
+struct MullionMetal4Buffer;
+template <typename... Args> static id Send(MullionMetal4Buffer *to, const char *message, Args... args);
+static NSMutableArray *metal4_allocators(Queue *queue) { return &queue->allocators; }
+static MTLGPUAddress metal4_address(MullionMetal4Buffer *, obj_handle_t buffer) { return buffer; }
+struct MullionMetal4Encoder;
+static void metal4_begin_samples(MullionMetal4Encoder *, const void *) {}
+static void metal4_stamp_after_blits(MullionMetal4Encoder *) {}
+static bool SamplesVertexStage(const WMTSampleBufferAttachmentInfo *) { return false; }
 #include "metal4_parts.hpp"
 
 // a message to one of these, which has methods of its own
@@ -369,10 +457,11 @@ struct Rig {
   }
 
   MullionMetal4Buffer *
-  Buffer() {
+  Buffer(id residency = nil) {
     unixcall_metal4_new made{};
     made.queue = id(&queue), made.fence = id(&fence), made.event = id(&event);
     made.value = 1;
+    made.residency = residency;
     made.bindings = {31, 128, 16};
     _MTL4CommandBuffer_new(&made);
     return id(made.ret);
@@ -458,11 +547,11 @@ Dropped() {
         End(rig.Encode(buffer, true));
       }
       auto render = rig.Encode(buffer, true);
-      SetPipeline(render, 1);
+      SetPipeline(render, 0x100);
       Run(render);
     } else if (round % 2) {
       auto compute = rig.Encode(buffer, false);
-      SetPipeline(compute, 1);
+      SetPipeline(compute, 0x100);
       SetBuffer(compute, 0x1000, 1);
       Run(compute);
     }
@@ -537,13 +626,13 @@ NoPipeline() {
     SetPipeline(state, 0);
     Run(state);
     EXPECT(Metal(state).runs == 0);
-    SetPipeline(state, 1);
+    SetPipeline(state, 0x100);
     Run(state), Run(state);
     EXPECT(Metal(state).runs == 2 * runs);
     SetPipeline(state, 0);
     Run(state);
     EXPECT(Metal(state).runs == 2 * runs);
-    SetPipeline(state, 2);
+    SetPipeline(state, 0x200);
     Run(state);
     EXPECT(Metal(state).runs == 3 * runs);
     if (render)
@@ -600,7 +689,7 @@ StaleSlots() {
   Rig rig;
   auto buffer = rig.Buffer();
   auto first = rig.Encode(buffer, false);
-  SetPipeline(first, 1);
+  SetPipeline(first, 0x100);
   SetBuffer(first, 0x1000, 0);
   SetBuffer(first, 0x2000, 1);
   SetBuffer(first, 0x3000, 30);
@@ -620,7 +709,7 @@ StaleSlots() {
   // the next has the same table, and takes a slot it is told nothing of for empty, as well as one set to nothing
   auto second = rig.Encode(buffer, false);
   EXPECT(second != first);
-  SetPipeline(second, 1);
+  SetPipeline(second, 0x100);
   SetBuffer(second, 0x6000, 0);
   SetBuffer(second, 0, 1);
   SetBuffer(second, 0, 3);
@@ -662,6 +751,161 @@ FunctionTableSlots() {
   Release(buffer);
 }
 
+static void
+Present(MullionMetal4Buffer *buffer, Drawable *drawable) {
+  unixcall_generic_obj_obj_double_noret call{};
+  call.handle = id(buffer);
+  call.arg0 = id(drawable);
+  _MTL4CommandBuffer_present(&call);
+}
+
+static void
+FinishAndRelease(MullionMetal4Buffer *buffer) {
+  Commit(buffer);
+  EXPECT(handler);
+  std::exchange(handler, {})({});
+  Release(buffer);
+  DrainPool();
+}
+
+// real metal4_resident_flags, commit batching, carried transfer, transient eviction, and uncommitted/error cleanup
+static void
+ResidencyLifecycle() {
+  Rig rig;
+  ResidencySet global_set;
+  Resource buf_a, buf_b, tex_plain, tex_drawable, scratch;
+  tex_plain.is_texture = true;
+  tex_drawable.is_texture = true;
+  tex_drawable.has_iosurface = true;
+
+  // normal committed + finished buffer: batched addAllocations:count:, typed iosurface checks, transient eviction
+  auto b1 = rig.Buffer(id(&global_set));
+  auto *rset = static_cast<ResidencySet *>(b1->residency);
+  EXPECT(metal4_resident_flags(b1, id(&buf_a), 0));
+  EXPECT(metal4_resident_flags(b1, id(&buf_a), 0));
+  EXPECT(metal4_resident_flags(b1, id(&buf_b), 0));
+  EXPECT(metal4_resident_flags(b1, id(&tex_plain), Metal4ResidentTexture));
+  EXPECT(metal4_resident_flags(b1, id(&tex_drawable), Metal4ResidentTexture));
+  EXPECT(metal4_resident_flags(b1, id(&scratch), Metal4ResidentTransient));
+  // non-textures never query respondsToSelector: or iosurface; nothing added to Metal residency before commit
+  EXPECT(buf_a.responds_checks == 0 && buf_a.iosurface_checks == 0);
+  EXPECT(tex_plain.responds_checks == 0 && tex_plain.iosurface_checks == 1);
+  EXPECT(tex_drawable.responds_checks == 0 && tex_drawable.iosurface_checks == 1);
+  EXPECT(rset->add_batches == 0 && rset->active.empty());
+  EXPECT(buf_a.references == 2 && buf_b.references == 2 && tex_plain.references == 2 &&
+         tex_drawable.references == 2 && scratch.references == 2);
+
+  FinishAndRelease(b1);
+  // one batched add at commit; dealloc removed both transients from residency and released them
+  EXPECT(rset->add_batches == 1 && rset->remove_batches == 1);
+  EXPECT(tex_drawable.references == 1 && scratch.references == 1);
+  EXPECT(!rset->active.count(id(&tex_drawable).bits) && !rset->active.count(id(&scratch).bits));
+  EXPECT(rset->active.count(id(&buf_a).bits) && rset->active.count(id(&buf_b).bits) &&
+         rset->active.count(id(&tex_plain).bits));
+  EXPECT(buf_a.references == 2 && buf_b.references == 2 && tex_plain.references == 2);
+
+  // next buffer reuses buf_a from carried with zero extra retain/release and removes unused buf_b & tex_plain
+  int buf_a_retains = buf_a.retains, buf_a_releases = buf_a.releases;
+  auto b2 = rig.Buffer(id(&global_set));
+  EXPECT(static_cast<ResidencySet *>(b2->residency) == rset);
+  EXPECT(metal4_resident_flags(b2, id(&buf_a), 0));
+  EXPECT(buf_a.retains == buf_a_retains && buf_a.releases == buf_a_releases);
+  FinishAndRelease(b2);
+  EXPECT(rset->add_batches == 1 && rset->remove_batches == 2);
+  EXPECT(buf_a.references == 2 && buf_b.references == 1 && tex_plain.references == 1);
+  EXPECT(rset->active.size() == 1 && rset->active.count(id(&buf_a).bits));
+
+  // uncommitted (dropped) buffer empties residency and releases both carried and pending-add resources
+  auto b3 = rig.Buffer(id(&global_set));
+  EXPECT(metal4_resident_flags(b3, id(&buf_b), 0));
+  EXPECT(metal4_resident_flags(b3, id(&scratch), Metal4ResidentTransient));
+  EXPECT(buf_a.references == 2 && buf_b.references == 2 && scratch.references == 2);
+  Release(b3);
+  DrainPool();
+  EXPECT(rset->remove_alls == 1 && rset->active.empty());
+  EXPECT(buf_a.references == 1 && buf_b.references == 1 && scratch.references == 1);
+
+  // errored buffer before commit releases all resources without leaking
+  auto b4 = rig.Buffer(id(&global_set));
+  EXPECT(metal4_resident_flags(b4, id(&buf_a), 0));
+  EXPECT(metal4_resident_flags(b4, id(&tex_drawable), Metal4ResidentMaybeTexture));
+  EXPECT(tex_drawable.responds_checks == 1);
+  b4->fail(nullptr);
+  Commit(b4);
+  Release(b4);
+  DrainPool();
+  EXPECT(buf_a.references == 1 && tex_drawable.references == 1 && rset->active.empty());
+
+  // committed but never-finished buffer does not recycle and releases all resources cleanly
+  auto b5 = rig.Buffer(id(&global_set));
+  EXPECT(metal4_resident_flags(b5, id(&buf_a), 0));
+  Commit(b5);
+  handler = {};
+  Release(b5);
+  DrainPool();
+  EXPECT(buf_a.references == 1);
+
+  // queue-resident (D3D11) path deduplicates repeated binds in objects ptr_set
+  auto b6 = rig.Buffer();
+  EXPECT(b6->queue_resident);
+  for (int i = 0; i < 10; i++)
+    EXPECT(metal4_application_flags(b6, id(&buf_a), 0));
+  EXPECT(buf_a.references == 2 && b6->allocations.count == 0);
+  Release(b6);
+  DrainPool();
+  EXPECT(buf_a.references == 1);
+}
+
+// a burst of command buffers cannot pin released resources in idle parts forever, with or without drawables
+static void
+IdlePartsExpire() {
+  // D3D12 path: drawable present advances active -> reserve -> expired within 2 frames
+  {
+    Rig rig;
+    ResidencySet global_set;
+    Drawable drawable;
+    Resource res[8];
+    MullionMetal4Buffer *burst[8];
+    for (int i = 0; i < 8; i++) {
+      burst[i] = rig.Buffer(id(&global_set));
+      EXPECT(metal4_resident_flags(burst[i], id(&res[i]), 0));
+    }
+    for (int i = 0; i < 8; i++)
+      FinishAndRelease(burst[i]);
+    for (int frame = 0; frame < 3; frame++) {
+      auto b = rig.Buffer(id(&global_set));
+      Present(b, &drawable);
+      FinishAndRelease(b);
+    }
+    int still_held = 0;
+    for (int i = 0; i < 8; i++)
+      still_held += res[i].references > 1;
+    EXPECT(still_held == 0 && drawable.references == 1);
+  }
+
+  // D3D11 / headless path: no drawable is ever set, yet cold burst parts expire after steady single-buffer traffic
+  {
+    Rig rig;
+    ResidencySet global_set;
+    Resource res[8];
+    MullionMetal4Buffer *burst[8];
+    for (int i = 0; i < 8; i++) {
+      burst[i] = rig.Buffer(id(&global_set));
+      EXPECT(metal4_resident_flags(burst[i], id(&res[i]), 0));
+    }
+    for (int i = 0; i < 8; i++)
+      FinishAndRelease(burst[i]);
+    for (unsigned i = 0; i < kMetal4PartsAdvanceCount * 2 + 2; i++) {
+      auto b = rig.Buffer(id(&global_set));
+      FinishAndRelease(b);
+    }
+    int still_held = 0;
+    for (int i = 0; i < 8; i++)
+      still_held += res[i].references > 1;
+    EXPECT(still_held == 0);
+  }
+}
+
 int
 main() {
   Dropped();
@@ -670,5 +914,7 @@ main() {
   NoPipelineMetal3();
   StaleSlots();
   FunctionTableSlots();
+  ResidencyLifecycle();
+  IdlePartsExpire();
   std::puts("passed");
 }
