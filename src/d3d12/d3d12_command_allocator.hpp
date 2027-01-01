@@ -242,6 +242,10 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
   EncoderData *encoder_current;
   // the open render pass that a Settle follows once it ends (SettleAround)
   EncoderData *settle_after_ = nullptr;
+  // the passes that follow the open render pass once it ends, recorded while it goes on: the sums of the queries that
+  // ended in it, then their binary results, then their counts (HoldResolve)
+  std::array<EncoderData *, 3> after_{};
+  EncoderData *after_for_ = nullptr;
   size_t encoder_count_;
 public:
   // the recording list's open events, which the passes it begins carry
@@ -381,6 +385,16 @@ public:
     encoder_last->next = encoder_current;
     encoder_last = encoder_current;
     encoder_count_++;
+    if (after_for_ == encoder_current) {
+      for (auto pass : after_)
+        if (pass) {
+          encoder_last->next = pass;
+          encoder_last = pass;
+          encoder_count_++;
+        }
+      after_ = {};
+      after_for_ = nullptr;
+    }
     if (std::exchange(settle_after_, nullptr) == encoder_current)
       Link(EncoderType::Settle);
     encoder_current = nullptr;
@@ -406,6 +420,8 @@ public:
     // the call before (MTLD3D12CommandQueue's Commit), and a list ends with what orders the next where it must (Close)
     encoder_last->overlap = PassOverlap::Independent;
     settle_after_ = nullptr;
+    after_ = {};
+    after_for_ = nullptr;
     so_scratch_size_ = 0;
     event = nullptr;
     return S_OK;
@@ -417,6 +433,8 @@ public:
       return FAIL(E_FAIL);
     if (encoder_current)
       InvalidateCurrentPass();
+    after_ = {};
+    after_for_ = nullptr;
     encoder_last = nullptr;
     *pEncoderCount = encoder_count_;
     encoder_count_ = 0;
