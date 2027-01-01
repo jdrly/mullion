@@ -505,6 +505,39 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // whether a draw counted in the last slot
   bool visibility_drawn_ = false;
   std::vector<std::pair<MTLD3D12QueryHeap *, OcclusionSum>> occlusion_sums_;
+  // what the passes held after the open render pass (HoldResolve) use: the queries they sum or read, by their heap's
+  // results, and the memory they write. a neighbor of the last range extends it
+  struct HeldRange {
+    uint64_t space, begin, end;
+  };
+  std::vector<HeldRange> held_queries_, held_writes_;
+
+  static void
+  AddHeld(std::vector<HeldRange> &ranges, HeldRange range) {
+    if (!ranges.empty()) {
+      auto &last = ranges.back();
+      if (last.space == range.space && range.begin <= last.end && last.begin <= range.end) {
+        last.begin = std::min(last.begin, range.begin);
+        last.end = std::max(last.end, range.end);
+        return;
+      }
+    }
+    ranges.push_back(range);
+  }
+
+  bool
+  Held(const std::vector<HeldRange> &ranges, HeldRange range) const {
+    return allocator_->after_for_ && allocator_->after_for_ == allocator_->encoder_current &&
+           std::ranges::any_of(ranges, [&](auto &held) {
+             return held.space == range.space && range.begin < held.end && held.begin < range.end;
+           });
+  }
+
+  RenderEncoderData *
+  CurrentRenderPass() const {
+    auto pass = allocator_->encoder_current;
+    return pass && pass->type == EncoderType::Render ? static_cast<RenderEncoderData *>(pass) : nullptr;
+  }
 
   // running and ended queries retain their GPU draw counts and indirect dispatches until summed into the heap
   struct StatisticsSum {
@@ -753,17 +786,20 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       predicated_.push_back({word + half, uint32_t(data->max_count_buffer >> 32 * half), uint32_t(skipped >> 32 * half)});
   }
 
-  // the ended occlusion queries' sums, once the passes they counted in are over
+  // the ended occlusion queries' sums, once the passes they counted in are over.
+  // `held`: in the current compute pass, which goes on
   void
-  SumOcclusion() {
+  SumOcclusion(bool held = false) {
     if (occlusion_sums_.empty())
       return;
-    StartComputePass();
+    if (!held)
+      StartComputePass();
     auto upload = [&](const void *data, size_t length, const char *kind) {
-      auto [mapped, offset] = allocator_->AllocateGPUHeap(length, 16);
+      auto [mapped, offset] = allocator_->AllocateGPUHeap(std::max<size_t>(length, 16), 16);
       if (allocator_->records_)
-        allocator_->RecordGPUHeap(mapped, length, kind);
-      memcpy(mapped, data, length);
+        allocator_->RecordGPUHeap(mapped, std::max<size_t>(length, 16), kind);
+      if (length)
+        memcpy(mapped, data, length);
       return offset;
     };
     auto slots = upload(visibility_slots_.data(), visibility_slots_.size() * sizeof(uint64_t), "occlusion slots");
@@ -801,7 +837,117 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       first = last;
     }
     occlusion_sums_.clear();
+    if (!held)
+      allocator_->InvalidateCurrentPass();
+  }
+
+  // an occlusion resolve to a buffer the CPU reads while a render pass is open: its passes follow that pass, which goes
+  // on, and the resolves after it share them. nothing on the GPU reads the buffer until a barrier takes it out of
+  // COPY_DEST (EndHeldBefore), and nothing at all on a READBACK heap, so only writes of the same bytes and new results
+  // of the same queries depend on where the resolve runs. a title that resolves each query as it ends would otherwise
+  // end the pass, and load and store its targets, for every query. false where the resolve takes its place in the list
+  bool
+  HoldResolve(
+      MTLD3D12QueryHeap *heap, bool binary, UINT start, UINT count, ID3D12Resource *readback, uint64_t offset
+  ) {
+    auto render = CurrentRenderPass();
+    D3D12_HEAP_PROPERTIES placed{};
+    if (!render || FAILED(readback->GetHeapProperties(&placed, nullptr)) || !ReadByCPU(placed))
+      return false;
+    auto allocation = static_cast<MTLD3D12Resource *>(readback)->buffer->current();
+    // by address: placed buffers may share memory
+    auto memory = reinterpret_cast<uintptr_t>(allocation->mappedMemory(0));
+    if (!memory)
+      return false;
+    HeldRange writes{0, memory + offset, memory + offset + uint64_t(count) * heap->result_size};
+    if (Held(held_writes_, writes))
+      return false;
+    if (allocator_->after_for_ != render) {
+      allocator_->after_for_ = render;
+      held_queries_.clear();
+      held_writes_.clear();
+    }
+    for (auto &[sum_heap, sum] : occlusion_sums_)
+      AddHeld(held_queries_, {sum_heap->results, sum.query, uint64_t(sum.query) + 1});
+    AddHeld(held_queries_, {heap->results, start, uint64_t(start) + count});
+    AddHeld(held_writes_, writes);
+    auto &[sums, bits, copies] = allocator_->after_;
+    auto resume = [&](EncoderData *&pass, auto &&begin) {
+      allocator_->encoder_current = pass;
+      if (!pass) {
+        begin();
+        pass = allocator_->encoder_current;
+      }
+    };
+    if (!occlusion_sums_.empty()) {
+      resume(sums, [&] { StartComputePass(); });
+      SumOcclusion(true);
+    }
+    auto dst = allocation->buffer();
+    if (binary) {
+      resume(bits, [&] { StartComputePass(); });
+      ResolveBinary(heap, start, count, dst, offset);
+    } else {
+      resume(copies, [&] { PreBlit(); });
+      auto src_offset = uint64_t(start) * heap->result_size, bytes = uint64_t(count) * heap->result_size;
+      if (!ExtendCopy(heap->results, src_offset, dst, offset, bytes)) {
+        auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+        cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+        cmd.src = heap->results;
+        cmd.src_offset = src_offset;
+        cmd.dst = dst;
+        cmd.dst_offset = offset;
+        cmd.copy_length = bytes;
+      }
+    }
+    allocator_->encoder_current = render;
+    return true;
+  }
+
+  // READBACK, or the custom heap GetCustomHeapProperties gives for it
+  static bool
+  ReadByCPU(const D3D12_HEAP_PROPERTIES &heap) {
+    return heap.Type == D3D12_HEAP_TYPE_READBACK ||
+           (heap.Type == D3D12_HEAP_TYPE_CUSTOM && heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK);
+  }
+
+  // a barrier after which the GPU may read what a held resolve writes: the open pass ends, and the held passes follow
+  // it. no resource stands for any
+  void
+  EndHeldBefore(ID3D12Resource *resource) {
+    if (!allocator_->after_for_ || allocator_->after_for_ != allocator_->encoder_current)
+      return;
+    if (resource) {
+      auto &buffer = static_cast<MTLD3D12Resource *>(resource)->buffer;
+      auto memory = buffer ? reinterpret_cast<uintptr_t>(buffer->current()->mappedMemory(0)) : 0;
+      if (!memory || !Held(held_writes_, {0, memory, memory + resource->GetDesc().Width}))
+        return;
+    }
     allocator_->InvalidateCurrentPass();
+  }
+
+  // "Binary occlusion queries write 64-bits per query. The least significant bit is either 0 ... or 1 ... The rest
+  // of the bits are 0" (ID3D12GraphicsCommandList::ResolveQueryData), also of a query that counted its samples
+  void
+  ResolveBinary(MTLD3D12QueryHeap *heap, UINT start, UINT count, obj_handle_t dst, uint64_t offset) {
+    auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+    cmd_setpso.type = WMTComputeCommandSetPSO;
+    cmd_setpso.pso = device_->binary_occlusion_resolve;
+    cmd_setpso.threadgroup_size = {1, 1, 1};
+    const std::pair<obj_handle_t, uint64_t> buffers[] = {
+        {heap->results, uint64_t(start) * heap->result_size},
+        {dst, offset},
+    };
+    for (uint8_t i = 0; i < std::size(buffers); i++) {
+      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+      cmd.type = WMTComputeCommandSetBuffer;
+      cmd.buffer = buffers[i].first;
+      cmd.offset = buffers[i].second;
+      cmd.index = i;
+    }
+    auto &cmd_dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+    cmd_dispatch.type = WMTComputeCommandDispatch;
+    cmd_dispatch.size = {count, 1, 1};
   }
 
   // the slots back to 0 after the sums have read them
@@ -988,6 +1134,8 @@ public:
     visibility_slots_.clear();
     visibility_runs_.clear();
     occlusion_sums_.clear();
+    held_queries_.clear();
+    held_writes_.clear();
     active_statistics_.clear();
     statistics_sums_.clear();
     indirect_dispatches_.clear();
@@ -2685,7 +2833,11 @@ public:
   ) {
     auto render = allocator_->encoder_current;
     D3D12_HEAP_PROPERTIES heap{};
-    if (!HoistsCopies() || !render || render->type != EncoderType::Render || render != targets_pass_ ||
+    // a held resolve may write the memory a copy reads or writes, and comes before it
+    const bool held = render && allocator_->after_for_ == render &&
+                      ((SUCCEEDED(pDst->GetHeapProperties(&heap, nullptr)) && ReadByCPU(heap)) ||
+                       (SUCCEEDED(pSrc->GetHeapProperties(&heap, nullptr)) && ReadByCPU(heap)));
+    if (!HoistsCopies() || !render || render->type != EncoderType::Render || render != targets_pass_ || held ||
         predication_region_ || !LeftBefore(pDst, DstSubresource, D3D12_RESOURCE_STATE_COPY_DEST) ||
         !((SUCCEEDED(pSrc->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD) ||
           LeftBefore(pSrc, SrcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE)))
@@ -2709,6 +2861,22 @@ public:
     return true;
   }
 
+  // a copy that goes on where the open blit pass's last command, a copy between the same two buffers, ended in both is
+  // that copy made longer: Metal runs each copy as a blit of its own, and titles upload small blocks one after another
+  // (per-object constants). the buffers differ, so neither part reads what the other writes
+  bool
+  ExtendCopy(obj_handle_t src, uint64_t src_offset, obj_handle_t dst, uint64_t dst_offset, uint64_t bytes) {
+    auto tail = static_cast<BlitEncoderData *>(allocator_->encoder_current)->cmd_tail;
+    if (src == dst || tail->type != WMTBlitCommandCopyFromBufferToBuffer)
+      return false;
+    auto last = reinterpret_cast<wmtcmd_blit_copy_from_buffer_to_buffer *>(tail);
+    if (last->src != src || last->dst != dst || last->src_offset + last->copy_length != src_offset ||
+        last->dst_offset + last->copy_length != dst_offset)
+      return false;
+    last->copy_length += bytes;
+    return true;
+  }
+
   void STDMETHODCALLTYPE
   CopyBufferRegion(
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
@@ -2724,17 +2892,8 @@ public:
 
     obj_handle_t src = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer->current()->buffer();
     obj_handle_t dst = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current()->buffer();
-    // a copy that goes on where the pass's last command, a copy between the same two buffers, ended in both is that
-    // copy made longer: Metal runs each copy as a blit of its own, and titles upload small blocks one after another
-    // (per-object constants). the buffers differ, so neither part reads what the other writes
-    auto last = reinterpret_cast<wmtcmd_blit_copy_from_buffer_to_buffer *>(
-        static_cast<BlitEncoderData *>(allocator_->encoder_current)->cmd_tail
-    );
-    if (src != dst && last->type == WMTBlitCommandCopyFromBufferToBuffer && last->src == src && last->dst == dst &&
-        last->src_offset + last->copy_length == SrcOffset && last->dst_offset + last->copy_length == DstOffset) {
-      last->copy_length += ByteCount;
+    if (ExtendCopy(src, SrcOffset, dst, DstOffset, ByteCount))
       return;
-    }
     auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
     cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
     cmd_cp.src = src;
@@ -3492,6 +3651,13 @@ public:
   }
 
   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+    if (allocator_->after_for_)
+      for (auto &barrier : std::span(barriers, Count)) {
+        if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+          EndHeldBefore(barrier.Transition.pResource);
+        else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
+          EndHeldBefore(nullptr);
+      }
     OrderBarriers(Count, barriers);
     // a writable multisample texture's contents move between its samples and its planes as it becomes a render target
     // and stops being one, once the work before is ordered; a split barrier's second half moves them
@@ -4513,6 +4679,12 @@ public:
       if (auto open = allocator_->encoder_current;
           open && (open->type == EncoderType::Render || open->type == EncoderType::Compute ||
                    open->type == EncoderType::Blit)) {
+        // the resolves held after the open pass (HoldResolve) come before the query: the last of their passes samples it.
+        // the passes held later only follow that one, so a later query is never sampled before this one
+        if (allocator_->after_for_ == open)
+          for (auto pass : allocator_->after_)
+            if (pass)
+              open = pass;
         open->stamps = new (allocator_->AllocateCommandData<Stamp>(1)) Stamp{heap, Index, open->stamps};
         return;
       }
@@ -4540,6 +4712,9 @@ public:
       ERR("EndQuery: query type ", Type, " at ", Index, " was not begun");
       return;
     }
+    // a held resolve reads the result this one replaces
+    if (Held(held_queries_, {heap->results, Index, uint64_t(Index) + 1}))
+      allocator_->InvalidateCurrentPass();
     auto count = (uint32_t)visibility_slots_.size() - query->first;
     // sums run together at the next resolve, so a query ended again before one keeps only its latest result
     std::erase_if(occlusion_sums_, [&](auto &sum) { return sum.first == heap && sum.second.query == Index; });
@@ -4604,6 +4779,10 @@ public:
     }
     if (!QueryCount)
       return;
+    const bool binary = Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+    if ((binary || Type == D3D12_QUERY_TYPE_OCCLUSION) &&
+        HoldResolve(heap, binary, StartIndex, QueryCount, pDstBuffer, AlignedDstBufferOffset))
+      return;
     auto dst = resource->buffer->current()->buffer();
     SumOcclusion();
     SumStatistics();
@@ -4631,28 +4810,9 @@ public:
       allocator_->InvalidateCurrentPass();
       return;
     }
-    // "Binary occlusion queries write 64-bits per query. The least significant bit is either 0 ... or 1 ... The rest
-    // of the bits are 0" (ID3D12GraphicsCommandList::ResolveQueryData), also of a query that counted its samples
-    if (Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
+    if (binary) {
       StartComputePass();
-      auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-      cmd_setpso.type = WMTComputeCommandSetPSO;
-      cmd_setpso.pso = device_->binary_occlusion_resolve;
-      cmd_setpso.threadgroup_size = {1, 1, 1};
-      const std::pair<obj_handle_t, uint64_t> buffers[] = {
-          {heap->results, uint64_t(StartIndex) * heap->result_size},
-          {dst, AlignedDstBufferOffset},
-      };
-      for (uint8_t i = 0; i < std::size(buffers); i++) {
-        auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-        cmd.type = WMTComputeCommandSetBuffer;
-        cmd.buffer = buffers[i].first;
-        cmd.offset = buffers[i].second;
-        cmd.index = i;
-      }
-      auto &cmd_dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
-      cmd_dispatch.type = WMTComputeCommandDispatch;
-      cmd_dispatch.size = {QueryCount, 1, 1};
+      ResolveBinary(heap, StartIndex, QueryCount, dst, AlignedDstBufferOffset);
       allocator_->InvalidateCurrentPass();
       return;
     }
@@ -4672,6 +4832,7 @@ public:
     EndPredication();
     if (!pBuffer)
       return;
+    EndHeldBefore(pBuffer);
     // the kernel of a region that begins in a render pass whose draws wrote nothing but its targets goes before the
     // pass, which keeps going: nothing in it can have written the predicate, and the pass is ordered after the kernel
     // as after the work before it (OrderingPoint). 100 regions of a frame were 100 passes, each loading and storing
@@ -6387,6 +6548,14 @@ public:
 
   void STDMETHODCALLTYPE
   Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
+    if (allocator_->after_for_)
+      for (auto &group : std::span(pBarrierGroups, NumBarrierGroups)) {
+        if (group.Type == D3D12_BARRIER_TYPE_GLOBAL && group.NumBarriers)
+          EndHeldBefore(nullptr);
+        else if (group.Type == D3D12_BARRIER_TYPE_BUFFER)
+          for (auto &barrier : std::span(group.pBufferBarriers, group.NumBarriers))
+            EndHeldBefore(barrier.pResource);
+      }
     OrderEnhancedBarriers(NumBarrierGroups, pBarrierGroups);
     // as ResourceBarrier moves a writable multisample texture's contents; one that becomes a render target from
     // UNDEFINED, or discarded, has none (Enhanced Barriers, D3D12_TEXTURE_BARRIER_FLAG_DISCARD)
