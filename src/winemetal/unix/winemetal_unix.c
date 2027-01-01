@@ -6349,7 +6349,8 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   // new allocations batched for one addAllocations:count: call before commit
   id<MTLAllocation> *pending_adds;
   size_t pending_add_count, pending_add_capacity;
-  NSMutableSet *objects;
+  // encoders and queue-resident application resources kept alive until this buffer is done (+1 retain each)
+  struct metal4_ptr_set objects;
   id<MTLBuffer> bytes;
   uint64_t bytes_used;
   id<MTLIndirectCommandBuffer> parts;
@@ -6426,6 +6427,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
 // and each new table one, where they were measured, of every command buffer of a frame of many submissions
 API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 @public
+  MullionMetal4Parts *next;
   id<MTLResidencySet> residency;
   struct metal4_ptr_set transient;
   // what `residency` holds, kept alive until a buffer takes the set (MullionMetal4Buffer's `carried`)
@@ -6448,6 +6450,37 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
   metal4_ptr_set_destroy_release(&carried);
   metal4_ptr_set_destroy_release(&spare);
   free(pending_adds);
+  [super dealloc];
+}
+@end
+
+// idle parts expire after one full presented frame, or after kMetal4PartsAdvanceCount recycles on a queue that
+// never presents a drawable (such as Direct3D 11, which hands presents to Metal 3), so a burst of command buffers
+// cannot keep released resources alive indefinitely
+enum { kMetal4PartsAdvanceCount = 64 };
+
+API_AVAILABLE(macos(26.0)) @interface MullionMetal4PartsPool : NSObject {
+@public
+  MullionMetal4Parts *active;
+  MullionMetal4Parts *reserve;
+  unsigned recycles;
+}
+@end
+
+static void
+API_AVAILABLE(macos(26.0)) metal4_release_parts(MullionMetal4Parts *part) {
+  while (part) {
+    MullionMetal4Parts *next = part->next;
+    part->next = nil;
+    [part release];
+    part = next;
+  }
+}
+
+@implementation MullionMetal4PartsPool
+- (void)dealloc {
+  metal4_release_parts(active);
+  metal4_release_parts(reserve);
   [super dealloc];
 }
 @end
@@ -6499,10 +6532,21 @@ API_AVAILABLE(macos(26.0)) metal4_allocators(id<MTL4CommandQueue> queue) {
   return metal4_pool(queue, &key);
 }
 
-static NSMutableArray *
-API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
+static MullionMetal4PartsPool *
+API_AVAILABLE(macos(26.0)) metal4_parts_pool(id<MTL4CommandQueue> queue) {
   static char key;
-  return metal4_pool(queue, &key);
+  @synchronized(queue) {
+    MullionMetal4PartsPool *pool = objc_getAssociatedObject(queue, &key);
+    if (!pool) {
+      pool = [[MullionMetal4PartsPool alloc] init];
+      if (pool) {
+        // nonatomic: read under the queue's lock, so the getter autoreleases nothing on a thread with no pool
+        objc_setAssociatedObject(queue, &key, pool, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [pool release];
+      }
+    }
+    return pool;
+  }
 }
 
 // the slots the buffer's encoders have set in the tables of the stages from `first` up to `end` go back to nothing: an
@@ -6607,15 +6651,27 @@ API_AVAILABLE(macos(26.0)) metal4_clear_tables(MullionMetal4Buffer *owner, unsig
     idle->residency = residency;
     residency = nil;
     idle->bindings = bindings;
-    NSMutableArray *pool = metal4_parts(queue);
-    @synchronized(pool) {
-      [pool addObject:idle];
+    MullionMetal4PartsPool *pool = metal4_parts_pool(queue);
+    if (pool) {
+      MullionMetal4Parts *expired = nil;
+      @synchronized(pool) {
+        if (drawable || ++pool->recycles >= kMetal4PartsAdvanceCount) {
+          expired = pool->reserve;
+          pool->reserve = pool->active;
+          pool->active = nil;
+          pool->recycles = 0;
+        }
+        idle->next = pool->active;
+        pool->active = idle;
+      }
+      metal4_release_parts(expired);
+    } else {
+      [idle release];
     }
-    [idle release];
   }
   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
     [tables[i] release];
-  [objects release];
+  metal4_ptr_set_destroy_release(&objects);
   metal4_ptr_set_destroy(&transient);
   metal4_ptr_set_destroy_release(&allocations);
   metal4_ptr_set_destroy_release(&carried);
@@ -6695,15 +6751,22 @@ API_AVAILABLE(macos(26.0)) metal4_resident_flags(
 }
 
 // a buffer or texture of the application's, or one Mullion keeps in the application's set. where the queue has that
-// set, the resource is only kept alive
+// set, the resource is only kept alive in `objects`
 static bool
 API_AVAILABLE(macos(26.0)) metal4_application_flags(
     MullionMetal4Buffer *state, id<MTLAllocation> resource, unsigned flags
 ) {
   if (!state->queue_resident)
     return metal4_resident_flags(state, resource, flags);
-  if (resource)
-    [state->objects addObject:resource];
+  if (!resource)
+    return true;
+  if (!metal4_ptr_set_contains(&state->objects, resource)) {
+    if (!metal4_ptr_set_insert(&state->objects, resource)) {
+      [state fail:nil];
+      return false;
+    }
+    [resource retain];
+  }
   return true;
 }
 
@@ -6842,14 +6905,21 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     state->event = [(id<MTLSharedEvent>)p->event retain];
     state->value = p->value;
     state->bindings = p->bindings;
-    state->objects = [[NSMutableSet alloc] init];
     state->feedback_ready = dispatch_group_create();
-    NSMutableArray *parts_pool = metal4_parts(state->queue);
-    MullionMetal4Parts *parts;
-    @synchronized(parts_pool) {
-      parts = [[parts_pool lastObject] retain];
-      if (parts)
-        [parts_pool removeLastObject];
+    MullionMetal4PartsPool *parts_pool = metal4_parts_pool(state->queue);
+    MullionMetal4Parts *parts = nil;
+    if (parts_pool) {
+      @synchronized(parts_pool) {
+        if (parts_pool->active) {
+          parts = parts_pool->active;
+          parts_pool->active = parts->next;
+          parts->next = nil;
+        } else if (parts_pool->reserve) {
+          parts = parts_pool->reserve;
+          parts_pool->reserve = parts->next;
+          parts->next = nil;
+        }
+      }
     }
     if (parts) {
       state->residency = parts->residency;
@@ -6874,7 +6944,7 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       state->residency =
           [state->device newResidencySetWithDescriptor:[[[MTLResidencySetDescriptor alloc] init] autorelease]
                                                  error:nil];
-    if (!state->buffer || !state->allocator || !state->residency || !state->objects) {
+    if (!state->buffer || !state->allocator || !state->residency) {
       [state fail:nil];
       p->ret = (obj_handle_t)state;
       return STATUS_SUCCESS;
@@ -7004,7 +7074,11 @@ _MTL4CommandBuffer_encoder(void *obj) {
     }
     state->owner = owner;
     state->render = p->kind == WMTMetal4Render;
-    [owner->objects addObject:state];
+    if (!metal4_ptr_set_insert(&owner->objects, state)) {
+      [owner fail:nil];
+      return STATUS_SUCCESS;
+    }
+    [state retain];
     p->ret = (obj_handle_t)state;
     if (owner->feedback.error)
       return STATUS_SUCCESS;

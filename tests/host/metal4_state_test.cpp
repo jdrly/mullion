@@ -368,9 +368,27 @@ TestHazardStageSwitchForceAndHeaps() {
 
 static void
 TestConcurrentIndependentInstances() {
+  struct metal4_ptr_set shared_set = {};
+  for (uintptr_t i = 1; i <= 64; i++)
+    EXPECT(metal4_ptr_set_insert(&shared_set, Ptr(i)));
+  struct metal4_range_entry shared_ranges[4] = {
+      {Ptr(1), 0, 64, false},
+      {Ptr(2), 128, 256, false},
+      {Ptr(3), 0, 4096, true},
+      {Ptr(4), 64, 128, false},
+  };
+
   std::vector<std::thread> threads;
   for (int tid = 0; tid < 4; tid++) {
-    threads.emplace_back([tid]() {
+    threads.emplace_back([tid, &shared_set, &shared_ranges]() {
+      for (uintptr_t i = 1; i <= 64; i++)
+        EXPECT(metal4_ptr_set_contains(&shared_set, Ptr(i)));
+      EXPECT(!metal4_ptr_set_contains(&shared_set, Ptr(65)));
+      struct metal4_range_entry probe = {Ptr(2), 200, 300, false};
+      EXPECT(metal4_range_list_overlaps(shared_ranges, 4, &probe));
+      struct metal4_range_entry miss = {Ptr(2), 0, 128, false};
+      EXPECT(!metal4_range_list_overlaps(shared_ranges, 4, &miss));
+
       struct metal4_ptr_set set = {};
       struct metal4_hazard_tracker tracker = {};
       uintptr_t base = static_cast<uintptr_t>(tid + 1) * 1000u;
@@ -388,6 +406,7 @@ TestConcurrentIndependentInstances() {
   }
   for (auto &th : threads)
     th.join();
+  metal4_ptr_set_destroy(&shared_set);
 }
 
 int

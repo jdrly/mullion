@@ -32,7 +32,7 @@ def one(name, pattern):
 
 
 def function(name):
-    before = r"^static [^;{}()]*\n(?:API_AVAILABLE\(macos\(26\.0\)\) |CREATES\()?"
+    before = r"^static (?:inline )?[^;{}()]*\n(?:API_AVAILABLE\(macos\(26\.0\)\) |CREATES\()?"
     return one(name, before + name + r"\)?\([^;{}]*\{\n.*?^\}\n")
 
 
@@ -74,12 +74,22 @@ def method(owner, name):
 
 parts = [
     one("Metal4VertexBinding", r"^enum \{\n  Metal4VertexBinding,.*?^\};\n"),
+    function("metal4_ptr_set_clear_release"),
+    function("metal4_ptr_set_destroy_release"),
     *map(interface, ("MullionMetal4Buffer", "MullionMetal4Encoder", "MullionMetal4Parts")),
+    one("kMetal4PartsAdvanceCount", r"^enum \{ kMetal4PartsAdvanceCount = [^\n]*\n"),
+    interface("MullionMetal4PartsPool"),
+    function("metal4_release_parts"),
+    method("MullionMetal4PartsPool", "dealloc"),
+    function("metal4_parts_pool"),
+    function("metal4_remove_allocations"),
     function("metal4_clear_tables"),
     *(method("MullionMetal4Buffer", name) for name in ("fail", "closeCompute", "dealloc")),
     method("MullionMetal4Encoder", "dealloc"),
     method("MullionMetal4Parts", "dealloc"),
-    *map(function, ("metal4_table", "metal4_buffer", "metal4_offset", "metal4_texture")),
+    one("Metal4ResidentTexture", r"^enum \{\n  Metal4ResidentTexture = .*?^\};\n"),
+    *map(function, ("metal4_resident_flags", "metal4_application_flags", "metal4_table", "metal4_buffer",
+                    "metal4_offset", "metal4_texture", "metal4_hazard_emit", "metal4_hazard_flush")),
     function("_MTL4CommandBuffer_new"),
     without_attachments(function("_MTL4CommandBuffer_encoder")),
     function("_MTL4CommandEncoder_endEncoding"),
@@ -87,6 +97,7 @@ parts = [
     one("kMetal4ErrorCheckMS", r"^enum \{ kMetal4ErrorCheckMS = [^\n]*\n"),
     function("_MTL4CommandBuffer_waitUntilCompleted"),
     function("_MTL4CommandBuffer_waitForGPU"),
+    function("_MTL4CommandBuffer_present"),
     cut("metal4_render"),
     cut("metal4_compute"),
     cut("_MTLRenderCommandEncoder_encodeCommands"),
@@ -98,11 +109,13 @@ text = text.replace("API_AVAILABLE(macos(26.0)) ", "")
 text = re.sub(r"\bCREATES\((\w+)\)", r"\1", text)
 text = re.sub(r"\^\(id<(\w+)> ", r"^(\1 ", text)
 text = re.sub(r"\bid<\w+>", "id", text)
+text = re.sub(r"@selector\((\w+)\)", r'"\1"', text)
 text = re.sub(r"@synchronized\((\w+)\) \{", r"if (Synchronized lock(\1); true) {", text)
 text = re.sub(r"if \(@available\(macOS 26\.0, \*\)\) \{", "if (true) {", text)
 text = re.sub(r"(struct \w+ \*)(\w+) = obj;", r"\1\2 = (\1)obj;", text)
 text = re.sub(r"(struct \w+ \*)(\w+) = (\w+->\w+\.ptr)", r"\1\2 = (\1)\3", text)
-text = text.replace("calloc(", "(MTLGPUAddress *)calloc(").replace("@YES", "id(uint64_t(1))")
+text = text.replace("calloc(", "(MTLGPUAddress *)calloc(").replace("realloc(", "(id *)realloc(")
+text = text.replace("@YES", "id(uint64_t(1))")
 text = re.sub(r"\bdesc\.", "desc->", text)
 text = re.sub(r"enum (\w+) type = next->type;", r"\1 type = \1(next->type);", text)
 text = text.replace("next = next->next.ptr;", "next = (const struct wmtcmd_base *)next->next.ptr;")
