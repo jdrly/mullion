@@ -21,6 +21,7 @@
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
 #include "mullion_heat_prof.h"
+#include "mullion_metal4_state.h"
 #include "mullion_occlusion.h"
 #include "mullion_placement.h"
 #include "mullion_redact.h"
@@ -6297,6 +6298,30 @@ enum {
   Metal4BindingStageCount
 };
 
+static void
+metal4_ptr_set_clear_release(struct metal4_ptr_set *set) {
+  if (set->count) {
+    for (size_t i = 0; i < set->capacity; i++) {
+      void *entry = set->entries[i];
+      if (metal4_ptr_valid(entry))
+        [(id)entry release];
+    }
+  }
+  metal4_ptr_set_clear(set);
+}
+
+static void
+metal4_ptr_set_destroy_release(struct metal4_ptr_set *set) {
+  if (set->count) {
+    for (size_t i = 0; i < set->capacity; i++) {
+      void *entry = set->entries[i];
+      if (metal4_ptr_valid(entry))
+        [(id)entry release];
+    }
+  }
+  metal4_ptr_set_destroy(set);
+}
+
 API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
 @public
   id<MTLDevice> device;
@@ -6308,14 +6333,22 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   // what the buffer's encoders use is resident through this set and kept by `allocations` until the buffer is done:
   // Metal 4 keeps nothing a command buffer names, and the device's own set (useResidencySet in MTL4CommandBuffer_new)
   // has the application's resources alone, not the pipelines, indirect command buffers, visibility and scratch
-  // buffers, drawables' textures and uploaded bytes that passes use beside them. `recent` is the allocations last
-  // asked about, by address: a pass binds the same few for each of its draws
+  // buffers, drawables' textures and uploaded bytes that passes use beside them.
   id<MTLResidencySet> residency;
+  bool residency_dirty;
   // the queue has the application's set attached, so the buffer's own does without what passes name of it
-  // (metal4_application)
+  // (metal4_application_flags)
   bool queue_resident;
-  NSMutableSet *allocations;
-  uintptr_t recent[512];
+  // allocations held by this buffer's residency set (each entry owns a +1 retain)
+  struct metal4_ptr_set allocations;
+  // what the set holds from the buffer it last served (MullionMetal4Parts): hits transfer ownership into `allocations`
+  // without retain/release, and commit removes only what this buffer did not use
+  struct metal4_ptr_set carried;
+  // unretained subset of `allocations` that must not outlast the buffer (drawables, scratch)
+  struct metal4_ptr_set transient;
+  // new allocations batched for one addAllocations:count: call before commit
+  id<MTLAllocation> *pending_adds;
+  size_t pending_add_count, pending_add_capacity;
   NSMutableSet *objects;
   id<MTLBuffer> bytes;
   uint64_t bytes_used;
@@ -6364,6 +6397,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
   MTLGPUAddress last_addr[Metal4BindingStageCount * 32];
   MTLSize threadgroup;
   struct WMTSampleBufferAttachmentInfo samples;
+  struct metal4_hazard_tracker hazards;
   bool render;
   // a compute encoder that updates a fence of its own overlaps other passes: its end leaves the buffer's fence
   bool overlaps;
@@ -6387,12 +6421,18 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
 }
 @end
 
-// what a command buffer the GPU is done with leaves for the queue's next ones: its residency set, emptied, and its
-// argument tables, with nothing bound: a new set took two microseconds and each new table one, where they were
-// measured, of every command buffer of a frame of many submissions
+// what a command buffer the GPU is done with leaves for the queue's next ones: its residency set with what it
+// used still in it (`carried`), and its argument tables, with nothing bound: a new set took two microseconds
+// and each new table one, where they were measured, of every command buffer of a frame of many submissions
 API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 @public
   id<MTLResidencySet> residency;
+  struct metal4_ptr_set transient;
+  // what `residency` holds, kept alive until a buffer takes the set (MullionMetal4Buffer's `carried`)
+  struct metal4_ptr_set carried;
+  struct metal4_ptr_set spare;
+  id<MTLAllocation> *pending_adds;
+  size_t pending_add_capacity;
   id<MTL4ArgumentTable> tables[Metal4BindingStageCount];
   // what the tables were made for
   struct WMTMetal4BindingCounts bindings;
@@ -6404,9 +6444,37 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
     [tables[i] release];
   [residency release];
+  metal4_ptr_set_destroy(&transient);
+  metal4_ptr_set_destroy_release(&carried);
+  metal4_ptr_set_destroy_release(&spare);
+  free(pending_adds);
   [super dealloc];
 }
 @end
+
+// batches removals from the command buffer's residency set
+static bool
+API_AVAILABLE(macos(26.0)) metal4_remove_allocations(
+    MullionMetal4Buffer *state, const struct metal4_ptr_set *resources
+) {
+  if (!resources->count)
+    return false;
+  id<MTLAllocation> batch[256];
+  NSUInteger count = 0;
+  for (size_t i = 0; i < resources->capacity; i++) {
+    void *entry = resources->entries[i];
+    if (!metal4_ptr_valid(entry))
+      continue;
+    batch[count++] = (id<MTLAllocation>)entry;
+    if (count == sizeof(batch) / sizeof(*batch)) {
+      [state->residency removeAllocations:batch count:count];
+      count = 0;
+    }
+  }
+  if (count)
+    [state->residency removeAllocations:batch count:count];
+  return true;
+}
 
 // a queue's pool of what no work holds, one for each `key`
 static NSMutableArray *
@@ -6502,30 +6570,56 @@ API_AVAILABLE(macos(26.0)) metal4_clear_tables(MullionMetal4Buffer *owner, unsig
   dispatch_release(feedback_ready);
   // the GPU is done with the commands once the buffer's feedback came, and never had those of one not committed
   bool done = finished || feedback.status < WMTCommandBufferStatusCommitted;
-  MullionMetal4Parts *parts = done && residency ? [[MullionMetal4Parts alloc] init] : nil;
-  if (parts) {
+  MullionMetal4Parts *idle = done && residency ? [[MullionMetal4Parts alloc] init] : nil;
+  if (idle) {
     // the next buffer's passes start as with new tables, as the encoders leave them
     metal4_clear_tables(self, 0, Metal4BindingStageCount);
     for (unsigned stage = 0; stage < Metal4BindingStageCount; stage++) {
-      parts->tables[stage] = tables[stage];
+      idle->tables[stage] = tables[stage];
       tables[stage] = nil;
     }
-    // a set gives its allocations up at its next commit
-    [residency removeAllAllocations];
-    [residency commit];
-    parts->residency = residency;
+    if (finished && !feedback.error) {
+      if (metal4_remove_allocations(self, &transient)) {
+        [residency commit];
+        for (size_t i = 0; i < transient.capacity; i++) {
+          void *entry = transient.entries[i];
+          if (metal4_ptr_valid(entry) && metal4_ptr_set_remove(&allocations, entry))
+            [(id)entry release];
+        }
+        metal4_ptr_set_clear(&transient);
+      }
+    } else {
+      // uncommitted or errored buffers may have pending adds or stale carried entries; empty the set before recycling
+      [residency removeAllAllocations];
+      [residency commit];
+      metal4_ptr_set_clear_release(&allocations);
+      metal4_ptr_set_clear_release(&carried);
+      metal4_ptr_set_clear(&transient);
+      pending_add_count = 0;
+    }
+    metal4_ptr_set_transfer(&idle->carried, &allocations);
+    metal4_ptr_set_transfer(&idle->spare, &carried);
+    metal4_ptr_set_transfer(&idle->transient, &transient);
+    idle->pending_adds = pending_adds;
+    idle->pending_add_capacity = pending_add_capacity;
+    pending_adds = NULL;
+    pending_add_count = pending_add_capacity = 0;
+    idle->residency = residency;
     residency = nil;
-    parts->bindings = bindings;
+    idle->bindings = bindings;
     NSMutableArray *pool = metal4_parts(queue);
     @synchronized(pool) {
-      [pool addObject:parts];
+      [pool addObject:idle];
     }
-    [parts release];
+    [idle release];
   }
   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
     [tables[i] release];
   [objects release];
-  [allocations release];
+  metal4_ptr_set_destroy(&transient);
+  metal4_ptr_set_destroy_release(&allocations);
+  metal4_ptr_set_destroy_release(&carried);
+  free(pending_adds);
   [residency release];
   [buffer release];
   if (allocator && done) {
@@ -6546,43 +6640,76 @@ API_AVAILABLE(macos(26.0)) metal4_clear_tables(MullionMetal4Buffer *owner, unsig
 }
 @end
 
-static void
-API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAllocation> resource) {
+enum {
+  Metal4ResidentTexture = 1 << 0,      // id<MTLTexture> (check iosurface for transient drawables)
+  Metal4ResidentMaybeTexture = 1 << 1, // id<MTLResource> of unknown concrete kind (UseResource)
+  Metal4ResidentTransient = 1 << 2,    // must be removed from residency after completion (scratch)
+};
+
+static bool
+API_AVAILABLE(macos(26.0)) metal4_resident_flags(
+    MullionMetal4Buffer *state, id<MTLAllocation> resource, unsigned flags
+) {
   if (!resource)
-    return;
-  uintptr_t h = (uintptr_t)resource;
-  uintptr_t *recent = &state->recent[((h >> 4) ^ (h >> 13)) & 511];
-  if (*recent == h)
-    return;
-  *recent = h;
-  if (![state->allocations containsObject:resource]) {
-    [state->allocations addObject:resource];
-    [state->residency addAllocation:resource];
+    return true;
+  if (!metal4_ptr_set_contains(&state->allocations, resource)) {
+    if (metal4_ptr_set_remove(&state->carried, resource)) {
+      // already in the residency set from the recycled buffer: transfer ownership without retain/release
+      if (!metal4_ptr_set_insert(&state->allocations, resource)) {
+        [resource release];
+        [state fail:nil];
+        return false;
+      }
+    } else {
+      if (state->pending_add_count == state->pending_add_capacity) {
+        size_t next_cap = state->pending_add_capacity ? state->pending_add_capacity * 2 : 64;
+        id<MTLAllocation> *grown = realloc(state->pending_adds, next_cap * sizeof(*grown));
+        if (!grown) {
+          [state fail:nil];
+          return false;
+        }
+        state->pending_adds = grown;
+        state->pending_add_capacity = next_cap;
+      }
+      if (!metal4_ptr_set_insert(&state->allocations, resource)) {
+        [state fail:nil];
+        return false;
+      }
+      [resource retain];
+      state->pending_adds[state->pending_add_count++] = resource;
+      state->residency_dirty = true;
+      if ((flags & Metal4ResidentTexture) && [(id<MTLTexture>)resource iosurface])
+        flags |= Metal4ResidentTransient;
+      else if ((flags & Metal4ResidentMaybeTexture) && [resource respondsToSelector:@selector(iosurface)] &&
+               [(id<MTLTexture>)resource iosurface])
+        flags |= Metal4ResidentTransient;
+    }
   }
+  if (flags & Metal4ResidentTransient) {
+    if (!metal4_ptr_set_insert(&state->transient, resource)) {
+      [state fail:nil];
+      return false;
+    }
+  }
+  return true;
 }
 
 // a buffer or texture of the application's, or one Mullion keeps in the application's set. where the queue has that
-// set, the resource is only kept alive, and `recent` has it with its low bit set: a later metal4_resident of it still
-// adds it
-static void
-API_AVAILABLE(macos(26.0)) metal4_application(MullionMetal4Buffer *state, id<MTLAllocation> resource) {
-  if (!state->queue_resident) {
-    metal4_resident(state, resource);
-    return;
-  }
-  if (!resource)
-    return;
-  uintptr_t h = (uintptr_t)resource;
-  uintptr_t *recent = &state->recent[((h >> 4) ^ (h >> 13)) & 511];
-  if ((*recent & ~(uintptr_t)1) == h)
-    return;
-  *recent = h | 1;
-  [state->objects addObject:resource];
+// set, the resource is only kept alive
+static bool
+API_AVAILABLE(macos(26.0)) metal4_application_flags(
+    MullionMetal4Buffer *state, id<MTLAllocation> resource, unsigned flags
+) {
+  if (!state->queue_resident)
+    return metal4_resident_flags(state, resource, flags);
+  if (resource)
+    [state->objects addObject:resource];
+  return true;
 }
 
 static MTLGPUAddress
 API_AVAILABLE(macos(26.0)) metal4_address(MullionMetal4Buffer *state, obj_handle_t buffer) {
-  metal4_application(state, (id<MTLBuffer>)buffer);
+  metal4_application_flags(state, (id<MTLBuffer>)buffer, 0);
   return [(id<MTLBuffer>)buffer gpuAddress];
 }
 
@@ -6672,9 +6799,10 @@ API_AVAILABLE(macos(26.0)) metal4_bytes(
       [owner fail:nil];
       return;
     }
-    [owner->objects addObject:buffer];
-    metal4_resident(owner, buffer);
+    bool resident = metal4_resident_flags(owner, buffer, 0);
     [buffer release];
+    if (!resident)
+      return;
     owner->bytes = buffer;
     at = 0;
   }
@@ -6687,7 +6815,7 @@ static void
 API_AVAILABLE(macos(26.0)) metal4_texture(
     MullionMetal4Encoder *state, unsigned stage, obj_handle_t texture, unsigned index
 ) {
-  metal4_application(state->owner, (id<MTLTexture>)texture);
+  metal4_application_flags(state->owner, (id<MTLTexture>)texture, Metal4ResidentTexture);
   [metal4_table(state, stage) setTexture:[(id<MTLTexture>)texture gpuResourceID] atIndex:index];
   state->owner->textures_set[stage] = MAX(state->owner->textures_set[stage], index + 1);
 }
@@ -6714,7 +6842,6 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     state->event = [(id<MTLSharedEvent>)p->event retain];
     state->value = p->value;
     state->bindings = p->bindings;
-    state->allocations = [[NSMutableSet alloc] init];
     state->objects = [[NSMutableSet alloc] init];
     state->feedback_ready = dispatch_group_create();
     NSMutableArray *parts_pool = metal4_parts(state->queue);
@@ -6724,13 +6851,22 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       if (parts)
         [parts_pool removeLastObject];
     }
-    // tables made for other counts go with their set
-    if (parts && !memcmp(&parts->bindings, &state->bindings, sizeof(state->bindings))) {
+    if (parts) {
       state->residency = parts->residency;
       parts->residency = nil;
-      for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
-        state->tables[i] = parts->tables[i];
-        parts->tables[i] = nil;
+      metal4_ptr_set_transfer(&state->carried, &parts->carried);
+      metal4_ptr_set_transfer(&state->allocations, &parts->spare);
+      metal4_ptr_set_transfer(&state->transient, &parts->transient);
+      state->pending_adds = parts->pending_adds;
+      state->pending_add_capacity = parts->pending_add_capacity;
+      parts->pending_adds = NULL;
+      parts->pending_add_capacity = 0;
+      // tables made for other counts are discarded
+      if (!memcmp(&parts->bindings, &state->bindings, sizeof(state->bindings))) {
+        for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
+          state->tables[i] = parts->tables[i];
+          parts->tables[i] = nil;
+        }
       }
     }
     [parts release];
@@ -6738,7 +6874,7 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       state->residency =
           [state->device newResidencySetWithDescriptor:[[[MTLResidencySetDescriptor alloc] init] autorelease]
                                                  error:nil];
-    if (!state->buffer || !state->allocator || !state->residency || !state->objects || !state->allocations) {
+    if (!state->buffer || !state->allocator || !state->residency || !state->objects) {
       [state fail:nil];
       p->ret = (obj_handle_t)state;
       return STATUS_SUCCESS;
@@ -6856,6 +6992,7 @@ _MTL4CommandBuffer_encoder(void *obj) {
       }
       owner->stamp_heap = 0;
       state->blits = false;
+      metal4_hazard_reset(&state->hazards);
       metal4_begin_samples(state, sample ? &start : NULL);
       p->ret = (obj_handle_t)state;
       return STATUS_SUCCESS;
@@ -6945,12 +7082,12 @@ _MTL4CommandBuffer_encoder(void *obj) {
       }
 
       for (unsigned i = 0; i < sizeof(info->colors) / sizeof(info->colors[0]); i++) {
-        metal4_application(owner, (id<MTLTexture>)info->colors[i].texture);
-        metal4_application(owner, (id<MTLTexture>)info->colors[i].resolve_texture);
+        metal4_application_flags(owner, (id<MTLTexture>)info->colors[i].texture, Metal4ResidentTexture);
+        metal4_application_flags(owner, (id<MTLTexture>)info->colors[i].resolve_texture, Metal4ResidentTexture);
       }
-      metal4_application(owner, (id<MTLTexture>)info->depth.texture);
-      metal4_application(owner, (id<MTLTexture>)info->stencil.texture);
-      metal4_resident(owner, (id<MTLBuffer>)info->visibility_buffer);
+      metal4_application_flags(owner, (id<MTLTexture>)info->depth.texture, Metal4ResidentTexture);
+      metal4_application_flags(owner, (id<MTLTexture>)info->stencil.texture, Metal4ResidentTexture);
+      metal4_resident_flags(owner, (id<MTLBuffer>)info->visibility_buffer, 0);
       state->encoder = [[owner->buffer renderCommandEncoderWithDescriptor:descriptor] retain];
       [descriptor release];
       owner->render = state->encoder;
@@ -7053,7 +7190,16 @@ _MTL4CommandBuffer_commit(void *obj) {
       state->feedback.status = WMTCommandBufferStatusCommitted;
     }
     [state closeCompute];
-    [state->residency commit];
+    bool removed = metal4_remove_allocations(state, &state->carried);
+    if (state->pending_add_count) {
+      [state->residency addAllocations:state->pending_adds count:state->pending_add_count];
+      state->pending_add_count = 0;
+    }
+    if (removed || state->residency_dirty) {
+      [state->residency commit];
+      state->residency_dirty = false;
+    }
+    metal4_ptr_set_clear_release(&state->carried);
     [state->buffer endCommandBuffer];
     state->begun = false;
     dispatch_group_enter(state->feedback_ready);
@@ -7200,8 +7346,8 @@ _MTL4CommandBuffer_encodeSpatialScale(void *obj) {
     id<MTL4FXSpatialScaler> scaler = (id<MTL4FXSpatialScaler>)params->scaler;
 
     [state closeCompute];
-    metal4_resident(state, (id<MTLTexture>)params->color);
-    metal4_resident(state, (id<MTLTexture>)params->output);
+    metal4_resident_flags(state, (id<MTLTexture>)params->color, Metal4ResidentTexture);
+    metal4_resident_flags(state, (id<MTLTexture>)params->output, Metal4ResidentTexture);
     scaler.colorTexture = (id<MTLTexture>)params->color;
     scaler.outputTexture = (id<MTLTexture>)params->output;
     scaler.fence = (id<MTLFence>)params->fence;
@@ -7219,12 +7365,12 @@ _MTL4CommandBuffer_encodeTemporalScale(void *obj) {
     const struct WMTFXTemporalScalerProps *props = params->props.ptr;
 
     [state closeCompute];
-    metal4_resident(state, (id<MTLTexture>)params->color);
-    metal4_resident(state, (id<MTLTexture>)params->output);
-    metal4_resident(state, (id<MTLTexture>)params->depth);
-    metal4_resident(state, (id<MTLTexture>)params->motion);
-    metal4_resident(state, (id<MTLTexture>)params->exposure);
-    metal4_resident(state, (id<MTLTexture>)params->reactive);
+    metal4_resident_flags(state, (id<MTLTexture>)params->color, Metal4ResidentTexture);
+    metal4_resident_flags(state, (id<MTLTexture>)params->output, Metal4ResidentTexture);
+    metal4_resident_flags(state, (id<MTLTexture>)params->depth, Metal4ResidentTexture);
+    metal4_resident_flags(state, (id<MTLTexture>)params->motion, Metal4ResidentTexture);
+    metal4_resident_flags(state, (id<MTLTexture>)params->exposure, Metal4ResidentTexture);
+    metal4_resident_flags(state, (id<MTLTexture>)params->reactive, Metal4ResidentTexture);
     scaler.colorTexture = (id<MTLTexture>)params->color;
     scaler.outputTexture = (id<MTLTexture>)params->output;
     scaler.depthTexture = (id<MTLTexture>)params->depth;
@@ -7289,7 +7435,7 @@ _MTLCommandBuffer_encodeDenoisedScale(void *obj) {
 
       [state closeCompute];
       for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); i++)
-        metal4_resident(state, (id<MTLTexture>)textures[i]);
+        metal4_resident_flags(state, (id<MTLTexture>)textures[i], Metal4ResidentTexture);
       SET_DENOISED_SCALER(scaler, args);
       [scaler encodeToCommandBuffer:state->buffer];
     } else {
@@ -7369,7 +7515,7 @@ _MTLCommandBuffer_encodeFrameInterpolation(void *obj) {
 
       [state closeCompute];
       for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); i++)
-        metal4_resident(state, (id<MTLTexture>)textures[i]);
+        metal4_resident_flags(state, (id<MTLTexture>)textures[i], Metal4ResidentTexture);
       SET_FRAME_INTERPOLATOR(interpolator, args);
       [interpolator encodeToCommandBuffer:state->buffer];
     } else {
@@ -7455,7 +7601,7 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
       break;
     case WMTRenderCommandUseResource: {
       const struct wmtcmd_render_useresource *body = (const struct wmtcmd_render_useresource *)next;
-      metal4_resident(state->owner, (id<MTLResource>)body->resource);
+      metal4_resident_flags(state->owner, (id<MTLResource>)body->resource, Metal4ResidentMaybeTexture);
       break;
     }
     case WMTRenderCommandSetVertexBuffer: {
@@ -7547,7 +7693,7 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     }
     case WMTRenderCommandSetPSO: {
       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
-      metal4_resident(state->owner, (id<MTLRenderPipelineState>)body->pso);
+      metal4_resident_flags(state->owner, (id<MTLRenderPipelineState>)body->pso, 0);
       if ((state->pipeline = body->pso))
         [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
       break;
@@ -7625,7 +7771,7 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     }
     case WMTRenderCommandDrawIndexedIndirect: {
       struct wmtcmd_render_draw_indexed_indirect *body = (struct wmtcmd_render_draw_indexed_indirect *)next;
-      metal4_application(state->owner, (id<MTLAllocation>)body->index_buffer);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->index_buffer, 0);
       [encoder
           drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
                       indexType:(MTLIndexType)body->index_type
@@ -7702,7 +7848,7 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     case WMTRenderCommandMullionGeometryDrawIndirect: {
       struct wmtcmd_render_mullion_geometry_draw_indirect *body =
           (struct wmtcmd_render_mullion_geometry_draw_indirect *)next;
-      metal4_application(state->owner, (id<MTLAllocation>)body->dispatch_args_buffer);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->dispatch_args_buffer, 0);
       metal4_buffer(
           state, Metal4ObjectBinding, body->indirect_args_buffer, body->indirect_args_offset,
           SM50_BINDING_INDEX_INDIRECT_ARGUMENTS
@@ -7819,14 +7965,14 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     }
     case WMTRenderCommandExecuteCommandsInBuffer: {
       struct wmtcmd_render_executecommands *body = (struct wmtcmd_render_executecommands *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->indirect_command_buffer);
+      metal4_resident_flags(state->owner, (id<MTLAllocation>)body->indirect_command_buffer, 0);
       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                              withRange:NSMakeRange(body->location, body->length)];
       break;
     }
     case WMTRenderCommandExecuteCommandsInBufferIndirect: {
       struct wmtcmd_render_executecommands_indirect *body = (struct wmtcmd_render_executecommands_indirect *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->indirect_command_buffer);
+      metal4_resident_flags(state->owner, (id<MTLAllocation>)body->indirect_command_buffer, 0);
       [encoder
           executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                    indirectBuffer:metal4_address(state->owner, body->indirect_buffer) + body->indirect_buffer_offset];
@@ -7836,6 +7982,118 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     next = next->next.ptr;
   }
 }
+
+static inline struct metal4_range_entry
+API_AVAILABLE(macos(26.0)) metal4_resource_range(id<MTLResource> res) {
+  if (!res)
+    return (struct metal4_range_entry){NULL, 0, 0, false};
+  id<MTLHeap> heap = [res heap];
+  if (heap) {
+    bool placement_non_aliasable = [heap type] == MTLHeapTypePlacement && ![res isAliasable];
+    return metal4_resource_range_calc(
+        (const void *)res, (const void *)heap, placement_non_aliasable,
+        placement_non_aliasable ? [res heapOffset] : 0, placement_non_aliasable ? [res allocatedSize] : 0
+    );
+  }
+  return metal4_resource_range_calc((const void *)res, NULL, false, 0, 0);
+}
+
+static inline struct metal4_range_entry
+API_AVAILABLE(macos(26.0)) metal4_blit_buffer_range(id<MTLBuffer> buf, uint64_t offset, uint64_t length) {
+  if (!buf || !length)
+    return (struct metal4_range_entry){NULL, 0, 0, false};
+  id<MTLHeap> heap = [buf heap];
+  if (heap) {
+    bool placement_non_aliasable = [heap type] == MTLHeapTypePlacement && ![buf isAliasable];
+    return metal4_buffer_range_calc(
+        (const void *)buf, (const void *)heap, placement_non_aliasable,
+        placement_non_aliasable ? [buf heapOffset] : 0, placement_non_aliasable ? [buf allocatedSize] : 0,
+        placement_non_aliasable ? [buf length] : 0, offset, length
+    );
+  }
+  return metal4_buffer_range_calc((const void *)buf, NULL, false, 0, 0, 0, offset, length);
+}
+
+static inline struct metal4_range_entry
+API_AVAILABLE(macos(26.0)) metal4_blit_texture_range(id<MTLTexture> tex, uint32_t level, uint32_t slice) {
+  if (!tex)
+    return (struct metal4_range_entry){NULL, 0, 0, false};
+  uint64_t real_level = level, real_slice = slice;
+  id<MTLTexture> cur = tex;
+  for (;;) {
+    id<MTLBuffer> buf = [cur buffer];
+    if (buf)
+      return metal4_blit_buffer_range(buf, 0, UINT64_MAX);
+    id<MTLTexture> parent = [cur parentTexture];
+    if (!parent)
+      break;
+    real_level += [cur parentRelativeLevel];
+    real_slice += [cur parentRelativeSlice];
+    cur = parent;
+  }
+  if ([cur heap])
+    return metal4_resource_range(cur);
+  uint64_t sub = (real_slice << 16) | (real_level & 0xFFFFu);
+  return (struct metal4_range_entry){(const void *)cur, sub, sub + 1, false};
+}
+
+static inline struct metal4_range_entry
+API_AVAILABLE(macos(26.0)) metal4_blit_texture_all(id<MTLTexture> tex) {
+  if (!tex)
+    return (struct metal4_range_entry){NULL, 0, 0, false};
+  id<MTLTexture> cur = tex;
+  for (;;) {
+    id<MTLBuffer> buf = [cur buffer];
+    if (buf)
+      return metal4_blit_buffer_range(buf, 0, UINT64_MAX);
+    id<MTLTexture> parent = [cur parentTexture];
+    if (!parent)
+      break;
+    cur = parent;
+  }
+  return metal4_resource_range(cur);
+}
+
+static inline void
+API_AVAILABLE(macos(26.0)) metal4_hazard_emit(
+    id<MTL4ComputeCommandEncoder> encoder, struct metal4_hazard_barrier barrier
+) {
+  if (!barrier.emit)
+    return;
+  MTL4VisibilityOptions visibility = barrier.resource_alias
+                                         ? (MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)
+                                         : MTL4VisibilityOptionDevice;
+  [encoder barrierAfterEncoderStages:(MTLStages)barrier.after_stages
+                 beforeEncoderStages:(MTLStages)barrier.before_stages
+                   visibilityOptions:visibility];
+}
+
+static inline void
+API_AVAILABLE(macos(26.0)) metal4_hazard_flush(
+    id<MTL4ComputeCommandEncoder> encoder, struct metal4_hazard_tracker *tracker, MTLStages before_stage
+) {
+  metal4_hazard_emit(
+      encoder, metal4_hazard_plan_flush(
+                   tracker, (uint64_t)before_stage, (uint64_t)(MTLStageBlit | MTLStageAccelerationStructure)
+               )
+  );
+}
+
+static void
+API_AVAILABLE(macos(26.0)) metal4_hazard_sync(
+    id<MTL4ComputeCommandEncoder> encoder, struct metal4_hazard_tracker *tracker, MTLStages stage,
+    const struct metal4_range_entry *reads, uint32_t read_count,
+    const struct metal4_range_entry *writes, uint32_t write_count,
+    bool force_barrier, bool sets_accel_write
+) {
+  metal4_hazard_emit(
+      encoder, metal4_hazard_plan_sync(
+                   tracker, (uint64_t)stage, (uint64_t)MTLStageDispatch, reads, read_count, writes, write_count,
+                   force_barrier, sets_accel_write
+               )
+  );
+}
+
 static void
 API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
   id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
@@ -7858,6 +8116,8 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
       // a grid with no groups runs nothing in Direct3D (D3D11.3 18.6.2), and Metal rejects it
       if (!body->size.width || !body->size.height || !body->size.depth)
         break;
+      metal4_hazard_flush(encoder, &state->hazards, MTLStageDispatch);
+      state->hazards.has_compute_work = true;
       [encoder dispatchThreadgroups:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
               threadsPerThreadgroup:threadgroup_size];
       break;
@@ -7866,6 +8126,8 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
       struct wmtcmd_compute_dispatch_part *body = (struct wmtcmd_compute_dispatch_part *)next;
       if (!body->size.width || !body->size.height || !body->size.depth)
         break;
+      metal4_hazard_flush(encoder, &state->hazards, MTLStageDispatch);
+      state->hazards.has_compute_work = true;
       MTLSize size = MTLSizeMake(body->size.width, body->size.height, body->size.depth);
       MTLSize group =
           MTLSizeMake(body->threadgroup_size.width, body->threadgroup_size.height, body->threadgroup_size.depth);
@@ -7885,8 +8147,10 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
           [owner fail:nil];
           break;
         }
-        metal4_resident(owner, commands);
+        bool resident = metal4_resident_flags(owner, commands, 0);
         [commands release];
+        if (!resident)
+          break;
         owner->parts = commands;
         owner->parts_used = 0;
       }
@@ -7900,12 +8164,16 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
     }
     case WMTComputeCommandDispatchThreads: {
       struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
+      metal4_hazard_flush(encoder, &state->hazards, MTLStageDispatch);
+      state->hazards.has_compute_work = true;
       [encoder dispatchThreads:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
           threadsPerThreadgroup:threadgroup_size];
       break;
     }
     case WMTComputeCommandDispatchIndirect: {
       struct wmtcmd_compute_dispatch_indirect *body = (struct wmtcmd_compute_dispatch_indirect *)next;
+      metal4_hazard_flush(encoder, &state->hazards, MTLStageDispatch);
+      state->hazards.has_compute_work = true;
       [encoder dispatchThreadgroupsWithIndirectBuffer:metal4_address(state->owner, body->indirect_args_buffer) +
                                                       body->indirect_args_offset
                                 threadsPerThreadgroup:threadgroup_size];
@@ -7919,7 +8187,7 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
       threadgroup_size.height = body->threadgroup_size.height;
       threadgroup_size.depth = body->threadgroup_size.depth;
       state->threadgroup = threadgroup_size;
-      metal4_resident(state->owner, (id<MTLComputePipelineState>)body->pso);
+      metal4_resident_flags(state->owner, (id<MTLComputePipelineState>)body->pso, 0);
       break;
     }
     case WMTComputeCommandSetBuffer: {
@@ -7934,7 +8202,7 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
     }
     case WMTComputeCommandUseResource: {
       const struct wmtcmd_compute_useresource *body = (const struct wmtcmd_compute_useresource *)next;
-      metal4_resident(state->owner, (id<MTLResource>)body->resource);
+      metal4_resident_flags(state->owner, (id<MTLResource>)body->resource, Metal4ResidentMaybeTexture);
       break;
     }
     case WMTComputeCommandSetBytes: {
@@ -7956,7 +8224,7 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
     }
     case WMTComputeCommandSetVisibleFunctionTable: {
       struct wmtcmd_compute_setvisiblefunctiontable *body = (struct wmtcmd_compute_setvisiblefunctiontable *)next;
-      metal4_resident(state->owner, (id<MTLVisibleFunctionTable>)body->table);
+      metal4_resident_flags(state->owner, (id<MTLVisibleFunctionTable>)body->table, 0);
       [metal4_table(state, Metal4ComputeBinding) setResource:[(id<MTLVisibleFunctionTable>)body->table gpuResourceID]
                                                atBufferIndex:body->index];
       // a slot of the table's buffers, which the encoder's end empties with them (metal4_clear_tables), and which
@@ -7979,23 +8247,29 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
     }
     case WMTComputeCommandMemoryBarrier: {
       struct wmtcmd_compute_memory_barrier *body = (struct wmtcmd_compute_memory_barrier *)next;
-      [encoder barrierAfterEncoderStages:MTLStageDispatch
-                     beforeEncoderStages:MTLStageDispatch
-                       visibilityOptions:body->scope & WMTBarrierScopeAliases
-                                             ? MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias
-                                             : MTL4VisibilityOptionDevice];
+      metal4_hazard_emit(
+          encoder, metal4_hazard_plan_memory_barrier(
+                       &state->hazards, (uint64_t)MTLStageDispatch,
+                       (uint64_t)(MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure),
+                       (body->scope & WMTBarrierScopeAliases) != 0
+                   )
+      );
       break;
     }
     case WMTComputeCommandExecuteCommandsInBuffer: {
       struct wmtcmd_compute_executecommands *body = (struct wmtcmd_compute_executecommands *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->indirect_command_buffer);
+      metal4_resident_flags(state->owner, (id<MTLAllocation>)body->indirect_command_buffer, 0);
+      metal4_hazard_flush(encoder, &state->hazards, MTLStageDispatch);
+      state->hazards.has_compute_work = true;
       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                              withRange:NSMakeRange(body->location, body->length)];
       break;
     }
     case WMTComputeCommandExecuteCommandsInBufferIndirect: {
       struct wmtcmd_compute_executecommands_indirect *body = (struct wmtcmd_compute_executecommands_indirect *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->indirect_command_buffer);
+      metal4_resident_flags(state->owner, (id<MTLAllocation>)body->indirect_command_buffer, 0);
+      metal4_hazard_flush(encoder, &state->hazards, MTLStageDispatch);
+      state->hazards.has_compute_work = true;
       [encoder
           executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                    indirectBuffer:metal4_address(state->owner, body->indirect_buffer) + body->indirect_buffer_offset];
@@ -8017,8 +8291,15 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
       break;
     case WMTBlitCommandCopyFromBufferToBuffer: {
       struct wmtcmd_blit_copy_from_buffer_to_buffer *body = (struct wmtcmd_blit_copy_from_buffer_to_buffer *)next;
-      metal4_application(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_application(state->owner, (id<MTLAllocation>)body->src);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->dst, 0);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->src, 0);
+      if (body->copy_length) {
+        struct metal4_range_entry rd =
+            metal4_blit_buffer_range((id<MTLBuffer>)body->src, body->src_offset, body->copy_length);
+        struct metal4_range_entry wr =
+            metal4_blit_buffer_range((id<MTLBuffer>)body->dst, body->dst_offset, body->copy_length);
+        metal4_hazard_sync(encoder, &state->hazards, MTLStageBlit, &rd, 1, &wr, 1, false, false);
+      }
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
                      toBuffer:(id<MTLBuffer>)body->dst
@@ -8028,8 +8309,11 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandCopyFromBufferToTexture: {
       struct wmtcmd_blit_copy_from_buffer_to_texture *body = (struct wmtcmd_blit_copy_from_buffer_to_texture *)next;
-      metal4_application(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_application(state->owner, (id<MTLAllocation>)body->src);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->dst, Metal4ResidentTexture);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->src, 0);
+      struct metal4_range_entry rd = metal4_blit_buffer_range((id<MTLBuffer>)body->src, body->src_offset, UINT64_MAX);
+      struct metal4_range_entry wr = metal4_blit_texture_range((id<MTLTexture>)body->dst, body->level, body->slice);
+      metal4_hazard_sync(encoder, &state->hazards, MTLStageBlit, &rd, 1, &wr, 1, false, false);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
             sourceBytesPerRow:body->bytes_per_row
@@ -8044,8 +8328,11 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     case WMTBlitCommandCopyFromBufferToTextureWithBlitOption: {
       struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *body =
           (struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *)next;
-      metal4_application(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_application(state->owner, (id<MTLAllocation>)body->src);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->dst, Metal4ResidentTexture);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->src, 0);
+      struct metal4_range_entry rd = metal4_blit_buffer_range((id<MTLBuffer>)body->src, body->src_offset, UINT64_MAX);
+      struct metal4_range_entry wr = metal4_blit_texture_range((id<MTLTexture>)body->dst, body->level, body->slice);
+      metal4_hazard_sync(encoder, &state->hazards, MTLStageBlit, &rd, 1, &wr, 1, false, false);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
             sourceBytesPerRow:body->bytes_per_row
@@ -8060,8 +8347,11 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandCopyFromTextureToBuffer: {
       struct wmtcmd_blit_copy_from_texture_to_buffer *body = (struct wmtcmd_blit_copy_from_texture_to_buffer *)next;
-      metal4_application(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_application(state->owner, (id<MTLAllocation>)body->src);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->dst, 0);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->src, Metal4ResidentTexture);
+      struct metal4_range_entry rd = metal4_blit_texture_range((id<MTLTexture>)body->src, body->level, body->slice);
+      struct metal4_range_entry wr = metal4_blit_buffer_range((id<MTLBuffer>)body->dst, body->offset, UINT64_MAX);
+      metal4_hazard_sync(encoder, &state->hazards, MTLStageBlit, &rd, 1, &wr, 1, false, false);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                        sourceSlice:body->slice
                        sourceLevel:body->level
@@ -8076,8 +8366,11 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     case WMTBlitCommandCopyFromTextureToBufferWithBlitOption: {
       struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *body =
           (struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *)next;
-      metal4_application(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_application(state->owner, (id<MTLAllocation>)body->src);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->dst, 0);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->src, Metal4ResidentTexture);
+      struct metal4_range_entry rd = metal4_blit_texture_range((id<MTLTexture>)body->src, body->level, body->slice);
+      struct metal4_range_entry wr = metal4_blit_buffer_range((id<MTLBuffer>)body->dst, body->offset, UINT64_MAX);
+      metal4_hazard_sync(encoder, &state->hazards, MTLStageBlit, &rd, 1, &wr, 1, false, false);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                        sourceSlice:body->slice
                        sourceLevel:body->level
@@ -8092,8 +8385,13 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandCopyFromTextureToTexture: {
       struct wmtcmd_blit_copy_from_texture_to_texture *body = (struct wmtcmd_blit_copy_from_texture_to_texture *)next;
-      metal4_application(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_application(state->owner, (id<MTLAllocation>)body->src);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->dst, Metal4ResidentTexture);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->src, Metal4ResidentTexture);
+      struct metal4_range_entry rd =
+          metal4_blit_texture_range((id<MTLTexture>)body->src, body->src_level, body->src_slice);
+      struct metal4_range_entry wr =
+          metal4_blit_texture_range((id<MTLTexture>)body->dst, body->dst_level, body->dst_slice);
+      metal4_hazard_sync(encoder, &state->hazards, MTLStageBlit, &rd, 1, &wr, 1, false, false);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                    sourceSlice:body->src_slice
                    sourceLevel:body->src_level
@@ -8107,7 +8405,9 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandGenerateMipmaps: {
       struct wmtcmd_blit_generate_mipmaps *body = (struct wmtcmd_blit_generate_mipmaps *)next;
-      metal4_application(state->owner, (id<MTLAllocation>)body->texture);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->texture, Metal4ResidentTexture);
+      struct metal4_range_entry whole = metal4_blit_texture_all((id<MTLTexture>)body->texture);
+      metal4_hazard_sync(encoder, &state->hazards, MTLStageBlit, &whole, 1, &whole, 1, false, false);
       [encoder generateMipmapsForTexture:(id<MTLTexture>)body->texture];
       break;
     }
@@ -8123,29 +8423,40 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandFillBuffer: {
       struct wmtcmd_blit_fillbuffer *body = (struct wmtcmd_blit_fillbuffer *)next;
-      metal4_application(state->owner, (id<MTLAllocation>)body->buffer);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->buffer, 0);
+      if (body->length) {
+        struct metal4_range_entry wr = metal4_blit_buffer_range((id<MTLBuffer>)body->buffer, body->offset, body->length);
+        metal4_hazard_sync(encoder, &state->hazards, MTLStageBlit, NULL, 0, &wr, 1, false, false);
+      }
       [encoder fillBuffer:(id<MTLBuffer>)body->buffer range:NSMakeRange(body->offset, body->length) value:body->value];
       break;
     }
     case WMTBlitCommandResetCommandsInBuffer: {
       struct wmtcmd_blit_resetcommands *body = (struct wmtcmd_blit_resetcommands *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->indirect_command_buffer);
+      metal4_resident_flags(state->owner, (id<MTLAllocation>)body->indirect_command_buffer, 0);
+      if (body->length) {
+        struct metal4_range_entry wr = {
+            (const void *)body->indirect_command_buffer, body->location,
+            metal4_range_end(body->location, body->length), false
+        };
+        metal4_hazard_sync(encoder, &state->hazards, MTLStageBlit, NULL, 0, &wr, 1, false, false);
+      }
       [encoder resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                            withRange:NSMakeRange(body->location, body->length)];
       break;
     }
     case WMTBlitCommandCopyTexture: {
       struct wmtcmd_blit_copy_texture *body = (struct wmtcmd_blit_copy_texture *)next;
-      metal4_application(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_application(state->owner, (id<MTLAllocation>)body->src);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->dst, Metal4ResidentTexture);
+      metal4_application_flags(state->owner, (id<MTLAllocation>)body->src, Metal4ResidentTexture);
+      struct metal4_range_entry rd = metal4_blit_texture_all((id<MTLTexture>)body->src);
+      struct metal4_range_entry wr = metal4_blit_texture_all((id<MTLTexture>)body->dst);
+      metal4_hazard_sync(encoder, &state->hazards, MTLStageBlit, &rd, 1, &wr, 1, false, false);
       [encoder copyFromTexture:(id<MTLTexture>)body->src toTexture:(id<MTLTexture>)body->dst];
       break;
     }
     }
 
-    [encoder barrierAfterEncoderStages:MTLStageBlit
-                   beforeEncoderStages:MTLStageBlit
-                     visibilityOptions:MTL4VisibilityOptionDevice];
     next = next->next.ptr;
   }
 }
@@ -8214,8 +8525,72 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
         break;
       case WMTAccelerationStructureCommandBuild: {
         struct wmtcmd_accelerationstructure_build *body = (struct wmtcmd_accelerationstructure_build *)next;
-        metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-        metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+        struct metal4_hazard_tracker *hazards = &state->hazards;
+        metal4_resident_flags(state->owner, (id<MTLAllocation>)body->dst, 0);
+        metal4_resident_flags(state->owner, (id<MTLAllocation>)body->src, 0);
+        if (body->scratch)
+          metal4_resident_flags(state->owner, (id<MTLBuffer>)body->scratch, Metal4ResidentTransient);
+        // TLAS builds indirectly reference BLASes via instance_buffer; serialize after any prior AS write
+        bool force_barrier = body->info.instances && hazards->has_accel_writes;
+        bool geom_has_heap = false;
+        struct metal4_range_entry reads[4];
+        uint32_t read_count = 0;
+        if (body->src)
+          reads[read_count++] = metal4_resource_range((id<MTLResource>)body->src);
+        if (body->info.instances) {
+          if (body->info.instance_buffer)
+            reads[read_count++] = metal4_blit_buffer_range((id<MTLBuffer>)body->info.instance_buffer, 0, UINT64_MAX);
+          if (body->info.instance_count_buffer)
+            reads[read_count++] = metal4_blit_buffer_range(
+                (id<MTLBuffer>)body->info.instance_count_buffer, body->info.instance_count_offset, sizeof(uint32_t)
+            );
+        } else {
+          const struct WMTAccelerationStructureGeometry *geometries = body->info.geometries.ptr;
+          for (uint32_t i = 0; !(force_barrier && geom_has_heap) && i < body->info.geometry_count; i++) {
+            const struct WMTAccelerationStructureGeometry *g = &geometries[i];
+            struct metal4_range_entry bufs[3] = {
+                metal4_blit_buffer_range((id<MTLBuffer>)g->buffer, g->offset, UINT64_MAX),
+                metal4_blit_buffer_range((id<MTLBuffer>)g->index_buffer, g->index_offset, UINT64_MAX),
+                metal4_blit_buffer_range((id<MTLBuffer>)g->transform_buffer, g->transform_offset, UINT64_MAX),
+            };
+            for (unsigned k = 0; k < 3; k++) {
+              geom_has_heap |= bufs[k].is_heap;
+              if (!force_barrier && metal4_range_list_overlaps(hazards->writes, hazards->write_count, &bufs[k]))
+                force_barrier = true;
+            }
+          }
+        }
+        struct metal4_range_entry writes[2];
+        uint32_t write_count = 0;
+        writes[write_count++] = metal4_resource_range((id<MTLResource>)body->dst);
+        if (body->scratch) {
+          uint64_t scratch_len = body->src ? body->info.refit_scratch_size : body->info.build_scratch_size;
+          writes[write_count++] = metal4_blit_buffer_range(
+              (id<MTLBuffer>)body->scratch, body->scratch_offset, scratch_len ? scratch_len : UINT64_MAX
+          );
+        }
+        hazards->has_heap_access |= geom_has_heap;
+        metal4_hazard_sync(
+            encoder, hazards, MTLStageAccelerationStructure, reads, read_count, writes, write_count, force_barrier, true
+        );
+        if (body->info.instances) {
+          hazards->has_tlas_reads = true;
+        } else {
+          const struct WMTAccelerationStructureGeometry *geometries = body->info.geometries.ptr;
+          for (uint32_t i = 0; i < body->info.geometry_count; i++) {
+            const struct WMTAccelerationStructureGeometry *g = &geometries[i];
+            struct metal4_range_entry bufs[3] = {
+                metal4_blit_buffer_range((id<MTLBuffer>)g->buffer, g->offset, UINT64_MAX),
+                metal4_blit_buffer_range((id<MTLBuffer>)g->index_buffer, g->index_offset, UINT64_MAX),
+                metal4_blit_buffer_range((id<MTLBuffer>)g->transform_buffer, g->transform_offset, UINT64_MAX),
+            };
+            for (unsigned k = 0; k < 3; k++) {
+              hazards->has_heap_access |= bufs[k].is_heap;
+              if (!metal4_range_list_add(hazards->reads, &hazards->read_count, &bufs[k]))
+                hazards->reads_overflowed = true;
+            }
+          }
+        }
         MTL4AccelerationStructureDescriptor *desc = metal4_structure_descriptor(state->owner, &body->info);
         if (body->src)
           [encoder refitAccelerationStructure:(id<MTLAccelerationStructure>)body->src
@@ -8230,16 +8605,22 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
       }
       case WMTAccelerationStructureCommandCopy: {
         struct wmtcmd_accelerationstructure_copy *body = (struct wmtcmd_accelerationstructure_copy *)next;
-        metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-        metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+        metal4_resident_flags(state->owner, (id<MTLAllocation>)body->dst, 0);
+        metal4_resident_flags(state->owner, (id<MTLAllocation>)body->src, 0);
+        struct metal4_range_entry rd = metal4_resource_range((id<MTLResource>)body->src);
+        struct metal4_range_entry wr = metal4_resource_range((id<MTLResource>)body->dst);
+        metal4_hazard_sync(encoder, &state->hazards, MTLStageAccelerationStructure, &rd, 1, &wr, 1, false, true);
         [encoder copyAccelerationStructure:(id<MTLAccelerationStructure>)body->src
                    toAccelerationStructure:(id<MTLAccelerationStructure>)body->dst];
         break;
       }
       case WMTAccelerationStructureCommandCopyAndCompact: {
         struct wmtcmd_accelerationstructure_copy *body = (struct wmtcmd_accelerationstructure_copy *)next;
-        metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-        metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+        metal4_resident_flags(state->owner, (id<MTLAllocation>)body->dst, 0);
+        metal4_resident_flags(state->owner, (id<MTLAllocation>)body->src, 0);
+        struct metal4_range_entry rd = metal4_resource_range((id<MTLResource>)body->src);
+        struct metal4_range_entry wr = metal4_resource_range((id<MTLResource>)body->dst);
+        metal4_hazard_sync(encoder, &state->hazards, MTLStageAccelerationStructure, &rd, 1, &wr, 1, false, true);
         [encoder copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)body->src
                              toAccelerationStructure:(id<MTLAccelerationStructure>)body->dst];
         break;
@@ -8247,7 +8628,11 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
       case WMTAccelerationStructureCommandWriteCompactedSize: {
         struct wmtcmd_accelerationstructure_write_compacted_size *body =
             (struct wmtcmd_accelerationstructure_write_compacted_size *)next;
-        metal4_resident(state->owner, (id<MTLAllocation>)body->structure);
+        metal4_resident_flags(state->owner, (id<MTLAllocation>)body->structure, 0);
+        struct metal4_range_entry rd = metal4_resource_range((id<MTLResource>)body->structure);
+        struct metal4_range_entry wr =
+            metal4_blit_buffer_range((id<MTLBuffer>)body->buffer, body->offset, sizeof(uint64_t));
+        metal4_hazard_sync(encoder, &state->hazards, MTLStageAccelerationStructure, &rd, 1, &wr, 1, false, false);
         [encoder writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)body->structure
                                                 toBuffer:metal4_range(state->owner, body->buffer, body->offset)];
         break;
@@ -8264,9 +8649,6 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
       }
       }
     }
-    [encoder barrierAfterEncoderStages:MTLStageAccelerationStructure
-                   beforeEncoderStages:MTLStageAccelerationStructure
-                     visibilityOptions:MTL4VisibilityOptionDevice];
     next = next->next.ptr;
   }
 }

@@ -37,7 +37,7 @@ host_texel_forms host_air_opt host_programmable_offsets host_shader_store host_t
 host_metal_target
 """.split())
 THREADED = set("""
-host_residency host_metal4 host_display_cache host_window_occlusion host_outstanding_waits host_heat_prof host_cache_write
+host_residency host_metal4 host_metal4_state host_display_cache host_window_occlusion host_outstanding_waits host_heat_prof host_cache_write
 host_encoder_relation host_resource_initializer host_diag_background host_allocation_refs
 host_condition_variable host_latency_semaphore host_presenter host_queue_ends host_pipeline_archive
 host_pipeline_compile host_thread_lifetime host_cast_twin host_view_watch

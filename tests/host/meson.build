@@ -139,6 +139,11 @@ test('host_metal4_buffers', executable('host_metal4_buffers', ['metal4_buffers.c
      # of what is left out of its functions
      cpp_args : ['-Wno-missing-field-initializers', '-Wno-unused-variable', '-Wno-unused-but-set-variable'],
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# Metal 4 residency pointer sets and per-encoder blit/AS hazard tracker (mullion_metal4_state.h)
+test('host_metal4_state', executable('host_metal4_state', 'metal4_state_test.cpp',
+     include_directories : include_directories('../../src/winemetal'),
+     dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # Direct3D 12's passes share no name with mullion_context.hpp's (d3d12_command_encoder.hpp)
 test('host_pass_types', executable('host_pass_types', 'pass_types.cpp',
      include_directories : [mullion_include_path, mullion_native_include_path,

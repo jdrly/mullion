@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 #include "winemetal_thunks.h"
+#include "unix/mullion_metal4_state.h"
 
 #define EXPECT(what)                                                                                                   \
   if (!(what))                                                                                                         \
@@ -68,6 +69,8 @@ using NTSTATUS = int;
 using NSUInteger = uint64_t;
 using MTLGPUAddress = uint64_t;
 using MTLPrimitiveType = int;
+using MTLStages = uint64_t;
+enum { Metal4ResidentTexture = 1 << 0, Metal4ResidentMaybeTexture = 1 << 1, Metal4ResidentTransient = 1 << 2 };
 enum { STATUS_SUCCESS };
 enum { MTL4CommandQueueErrorDomain, MTL4CommandQueueErrorOutOfMemory };
 enum { MTLStageDispatch = 1, MTLStageBlit = 2, MTLStageAccelerationStructure = 4, MTLStageAll = 7 };
@@ -319,8 +322,43 @@ template <typename... Args> static id Send(MullionMetal4Buffer *to, const char *
 static NSMutableArray *metal4_allocators(Queue *queue) { return &queue->allocators; }
 static NSMutableArray *metal4_parts(Queue *queue) { return &queue->parts; }
 static MTLGPUAddress metal4_address(MullionMetal4Buffer *, obj_handle_t buffer) { return buffer; }
-static void metal4_application(MullionMetal4Buffer *, id) {}
-static void metal4_resident(MullionMetal4Buffer *, id) {}
+static bool metal4_application_flags(MullionMetal4Buffer *, id, unsigned) { return true; }
+static bool metal4_resident_flags(MullionMetal4Buffer *, id, unsigned) { return true; }
+static bool metal4_remove_allocations(MullionMetal4Buffer *, const struct metal4_ptr_set *resources) {
+  return resources->count != 0;
+}
+static void
+metal4_ptr_set_clear_release(struct metal4_ptr_set *set) {
+  if (set->count) {
+    for (size_t i = 0; i < set->capacity; i++) {
+      void *entry = set->entries[i];
+      if (metal4_ptr_valid(entry))
+        Release(static_cast<Object *>(entry));
+    }
+  }
+  metal4_ptr_set_clear(set);
+}
+static void
+metal4_ptr_set_destroy_release(struct metal4_ptr_set *set) {
+  if (set->count) {
+    for (size_t i = 0; i < set->capacity; i++) {
+      void *entry = set->entries[i];
+      if (metal4_ptr_valid(entry))
+        Release(static_cast<Object *>(entry));
+    }
+  }
+  metal4_ptr_set_destroy(set);
+}
+static void
+metal4_hazard_flush(id encoder, struct metal4_hazard_tracker *tracker, MTLStages before_stage) {
+  struct metal4_hazard_barrier barrier =
+      metal4_hazard_plan_flush(tracker, before_stage, MTLStageBlit | MTLStageAccelerationStructure);
+  if (barrier.emit)
+    Send(encoder, "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:", barrier.after_stages,
+         barrier.before_stages,
+         barrier.resource_alias ? (MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)
+                                : MTL4VisibilityOptionDevice);
+}
 struct MullionMetal4Encoder;
 static void metal4_begin_samples(MullionMetal4Encoder *, const void *) {}
 static void metal4_stamp_after_blits(MullionMetal4Encoder *) {}
