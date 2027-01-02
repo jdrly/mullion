@@ -36,7 +36,7 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id, std::optional<uint32_t> filled
   }
   // a command list's filled allocation, or an immediate one with an older name pending, doubles within a staging block
   // round its stride as BufferAllocation does (D3D11.3 5.6.1: Map pointers are 16-byte aligned)
-  auto names = 2ull * filled.value_or(fifo.empty() ? 0 : name_suballocation_ + 1);
+  auto names = 2ull * (filled ? *filled : fifo.empty() ? 0 : name_suballocation_ + 1);
   return buffer->allocate(flags_, std::min<uint64_t>(names, kStagingBlockSize / align(name_->suballocation_size_, 16)));
 }
 
@@ -65,7 +65,9 @@ DynamicBuffer::recycle(uint64_t current_seq_id, Rc<BufferAllocation> &&allocatio
 
 uint32_t
 DynamicBuffer::nextSuballocation() {
-  if (name_->hasSuballocatoin(name_suballocation_ + 1)) {
+  // a command list's allocation is the name again each time the list is executed, at the same suballocation: the ones
+  // after it can still be in use since the last time
+  if (!owned_by_command_list_.load(std::memory_order_relaxed) && name_->hasSuballocatoin(name_suballocation_ + 1)) {
     return ++name_suballocation_;
   }
   return 0;

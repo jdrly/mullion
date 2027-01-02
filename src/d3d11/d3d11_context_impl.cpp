@@ -56,7 +56,9 @@
 
 namespace mullion {
 
-template<typename Object> Rc<Object> forward_rc(Rc<Object>& obj);
+// a command's reference: an immediate context's command gives it away, and a deferred context's keeps it for the next
+// time its list runs. each context's source has its own (static)
+template<typename Object> static Rc<Object> forward_rc(Rc<Object>& obj);
 
 // what a render pass has bound for its draws besides the shaders' own resources, so that a draw binds only what it
 // reads and the pass doesn't have. tests/host/pass_bindings.cpp compiles this class out of this file
