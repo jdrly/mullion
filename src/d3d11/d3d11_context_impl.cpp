@@ -6232,6 +6232,7 @@ public:
   Subresource(D3D11DepthStencilView *view) {
     TextureViewKey key(view->viewId());
     key.index = 0;
+    key.array_type = 0;
     key.mip_count = 0;
     return key;
   }
