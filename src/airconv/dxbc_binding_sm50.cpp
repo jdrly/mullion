@@ -30,7 +30,12 @@ public:
       return {};
     auto Pointer = GetArgument(Builder, ConstantBufferTableIndex, Iter->second.arg_index);
     auto Metadata = GetArgument(Builder, ConstantBufferTableIndex, Iter->second.arg_metadata_index);
-    return ConstantBufferDescriptor{Pointer, Metadata};
+    ConstantBufferDescriptor Descriptor{Pointer, Metadata};
+    // the buffer's own entry in the table, which the address and the size have just been read from
+    if (UniformRows)
+      Descriptor.Readable =
+          Builder.builder.CreateBitCast(llvm::cast<llvm::LoadInst>(Pointer)->getPointerOperand(), Pointer->getType());
+    return Descriptor;
   }
 
   virtual std::optional<SamplerDescriptor>
@@ -148,6 +153,8 @@ public:
 
   uint32_t ConstantBufferTableIndex = ~0u;
   uint32_t BindingTableIndex = ~0u;
+  // not for the second of two stages in one function: both would count rows for the same uniform registers
+  bool UniformRows = true;
 
   std::map<RangeId, ConstantBufferInfo> ConstantBuffers;
   std::map<RangeId, SamplerInfo> Samplers;
@@ -193,6 +200,7 @@ setup_binding_table2(
     });
   }
 
+  binding_map->UniformRows = argbuffer_constant_slot == SM50_BINDING_INDEX_CONSTANT_BUFFER;
   binding_map->ConstantBuffers = shader_info->cbufferMap;
   binding_map->Samplers = shader_info->samplerMap;
   binding_map->SRVs = shader_info->srvMap;

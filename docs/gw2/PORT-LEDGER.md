@@ -41,6 +41,7 @@ git log --oneline 08d5d969..ab376dd6 -- src/mullion src/winemetal src/airconv sr
 
 | Change | `swtor-arm64` | `nw-on-mac` |
 |---|---|---|
+| [#732](https://github.com/jdrly/gw2-on-mac/issues/732) Mullion (AIRConv): Safe static-row constant buffer clamp-load-select and sign-guard folding | not needed: D3D12 binds constants through root signatures, whose rows this leaves as they were, and a folded sign guard only saves instructions | not needed: D3D12 binds constants through root signatures, whose rows this leaves as they were, and a folded sign guard only saves instructions |
 | [#720](https://github.com/jdrly/gw2-on-mac/issues/720) Mullion (D3D11): Add versionless D3D11 recipe recorder, keying fixes, and IMullionPrewarm replay | not needed: only D3D11 records recipes, and D3D12 has a pipeline replay of its own | not needed: only D3D11 records recipes, and D3D12 has a pipeline replay of its own |
 | [#717](https://github.com/jdrly/gw2-on-mac/issues/717) Mullion (airconv): Replace per-attribute vertex pulling branches with branchless bounds checks | not needed: it only takes branches out, and every vertex reads what it read before | not needed: it only takes branches out, and every vertex reads what it read before |
 | [#718](https://github.com/jdrly/gw2-on-mac/issues/718) Mullion (Metal 4): Narrow fragment-only render fence waits on Apple10+ GPUs | not needed: D3D12 encodes its passes and fences in its own command queue | not needed: D3D12 encodes its passes and fences in its own command queue |

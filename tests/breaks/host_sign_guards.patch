@@ -1,0 +1,12 @@
+# a guard is folded to its constant where the sign is -1 too
+--- a/src/airconv/transforms/fold_sign_guards.cpp
++++ b/src/airconv/transforms/fold_sign_guards.cpp
+@@ -55,7 +55,7 @@
+       // flushes
+       if (match(Zero, m_APFloat(C)) && !C->isDenormal() && MatchSign(Guarded, Layout, X, Negative) &&
+           match(NonZero, m_c_FMul(m_Specific(Guarded), m_Specific(Zero))))
+-        Folded = Negative ? IRBuilder<>(&I).CreateSelect(Negative, ConstantFP::get(I.getType(), -*C), Zero) : Zero;
++        Folded = Zero;
+       else if (match(Zero, m_PosZeroFP()) && MatchSign(NonZero, Layout, X, Negative) && X == Guarded)
+         Folded = NonZero;
+       if (!Folded)

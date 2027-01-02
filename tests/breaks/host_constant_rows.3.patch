@@ -1,0 +1,12 @@
+# a row past the bound ones keeps the value that was loaded in its place
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -148,7 +148,7 @@
+   for (unsigned i = 0; Component < 0 && i < 4; i++)
+     if (Dwords & (1 << i))
+       Value = ir.CreateInsertElement(Value, Load(i), i);
+-  if (Uniform && InBounds)
++  if (false)
+     Value = ir.CreateSelect(InBounds, Value, llvm::Constant::getNullValue(Value->getType()));
+   return Value;
+ }

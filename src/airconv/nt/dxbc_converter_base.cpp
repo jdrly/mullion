@@ -80,20 +80,39 @@ Converter::LoadOperand(const SrcOperandConstantBuffer &SrcOp, mask_t Mask) {
   return ApplySrcModifier(
       SrcOp._,
       LoadConstantBuffer(
-          *descriptor, Row, ComponentFromScalarMask(Mask, SrcOp._.swizzle), MemoryAccessMask(Mask, SrcOp._.swizzle)
+          *descriptor, Row, ComponentFromScalarMask(Mask, SrcOp._.swizzle), MemoryAccessMask(Mask, SrcOp._.swizzle),
+          descriptor->Readable && IsUniformRow(RangeId, SrcOp.regindex)
       ),
       Mask
   );
 }
 
+// a row the shader names itself, and only as many as leave some of the 256 uniform registers of an Apple10 GPU for what
+// else the shader keeps there: what doesn't fit is spilled, and read back by every pixel
+bool
+Converter::IsUniformRow(uint32_t RangeId, const OperandIndex &Row) {
+  constexpr size_t MaxRows = 60;
+  auto Static = std::get_if<uint32_t>(&Row);
+  if (!Static)
+    return false;
+  if (UniformRows.size() < MaxRows)
+    UniformRows.insert({RangeId, *Static});
+  return UniformRows.contains({RangeId, *Static});
+}
+
 llvm::Value *
-Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Value *Row, int Component, mask_t Dwords) {
+Converter::LoadConstantBuffer(
+    const ConstantBufferDescriptor &Buffer, llvm::Value *Row, int Component, mask_t Dwords, bool Uniform
+) {
   auto TyIntVec4 = air.getIntTy(4);
   auto RowPointer = ir.CreateGEP(TyIntVec4, Buffer.Pointer, Row);
-  // rows past the bound buffer's size read 0 (D3D11.3 7.5); root CBVs carry no size. such a row's address is a row of
-  // zeros in the shader's own constant memory: Apple's compiler keeps a constant row's load a uniform load when only
-  // its address is chosen, where choosing the value it loaded (or the row) made each load the threads' own, about 25
-  // times the GPU time of a shader that reads hundreds of constant rows (tests/perf cbv_rows, dttdrv/mullion#32).
+  // rows past the bound buffer's size read 0 (D3D11.3 7.5); root CBVs carry no size. a `Uniform` row past it reads the
+  // first row in its place, or `Readable` when there is no first row, and the value is dropped: Apple's compiler then
+  // loads the row once for the whole draw. it does not when the address may also be in the shader's own constant
+  // memory, and every pixel loads the row itself. there, in a row of zeros, is where the other rows past the size are
+  // read: with the uniform registers full, choosing the value it loaded (or the row) made each load the threads' own,
+  // about 25 times the GPU time of a shader that reads hundreds of constant rows (tests/perf cbv_rows,
+  // dttdrv/mullion#32).
   // for ICB compute pipelines (SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS), GuardOutOfBoundsPass lowers the zero-row select
   // to a guarded load so Metal shader validation does not report an invalid read of the shader-global zero row.
   // MULLION_AIRCONV_SKIP=cbuffer-bounds leaves the check out, to measure what it costs (it is in the shader cache's key)
@@ -101,9 +120,16 @@ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Valu
     auto names = getenv("MULLION_AIRCONV_SKIP");
     return names && strstr(names, "cbuffer-bounds");
   }();
+  llvm::Value *InBounds = nullptr;
   if (Buffer.Metadata && !skip) {
-    auto InBounds = ir.CreateICmpULT(Row, ir.CreateTrunc(ir.CreateLShr(Buffer.Metadata, 4), air.getIntTy()));
-    RowPointer = ir.CreateSelect(InBounds, RowPointer, ZeroRow());
+    auto Rows = ir.CreateTrunc(ir.CreateLShr(Buffer.Metadata, 4), air.getIntTy());
+    InBounds = ir.CreateICmpULT(Row, Rows);
+    if (Uniform) {
+      auto First = ir.CreateSelect(ir.CreateICmpNE(Rows, ir.getInt32(0)), Buffer.Pointer, Buffer.Readable);
+      RowPointer = ir.CreateGEP(TyIntVec4, First, ir.CreateSelect(InBounds, Row, ir.getInt32(0)));
+    } else {
+      RowPointer = ir.CreateSelect(InBounds, RowPointer, ZeroRow());
+    }
   }
   auto Load = [&](unsigned Dword) -> llvm::Value * {
     auto Pointer = ir.CreateGEP(TyIntVec4, RowPointer, {ir.getInt32(0), ir.getInt32(Buffer.Fields ? Dword & ~1u : Dword)});
@@ -122,6 +148,8 @@ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Valu
   for (unsigned i = 0; Component < 0 && i < 4; i++)
     if (Dwords & (1 << i))
       Value = ir.CreateInsertElement(Value, Load(i), i);
+  if (Uniform && InBounds)
+    Value = ir.CreateSelect(InBounds, Value, llvm::Constant::getNullValue(Value->getType()));
   return Value;
 }
 

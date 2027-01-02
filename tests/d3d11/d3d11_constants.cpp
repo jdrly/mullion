@@ -101,11 +101,13 @@ main() {
   reads("a buffer larger than the shader declares", rows, 0, rows);
   context->CSSetConstantBuffers(0, 1, small.GetAddressOf());
   reads("a buffer smaller than the shader declares", few, 0, few);
-  // ranges: inside the buffer, off its end, then none again
-  const UINT first[] = {range, 3 * range}, count[] = {range, 2 * range};
+  // ranges: inside the buffer, off its end, from its end and far past it, then none again
+  const char *const ranges[] = {"a range of the buffer", "a range that falls off the buffer",
+                                "a range from the buffer's end", "a range far past the buffer's end"};
+  const UINT first[] = {range, 3 * range, rows, 0x0ffffff0}, count[] = {range, 2 * range, range, most};
   for (UINT i = 0; i < std::size(first); i++) {
     context1->CSSetConstantBuffers1(0, 1, whole.GetAddressOf(), &first[i], &count[i]);
-    reads(i ? "a range that falls off the buffer" : "a range of the buffer", rows, first[i], count[i]);
+    reads(ranges[i], rows, first[i], count[i]);
   }
   // calls that are dropped: the slot keeps a range set before them
   context1->CSSetConstantBuffers1(0, 1, whole.GetAddressOf(), &first[0], &count[0]);

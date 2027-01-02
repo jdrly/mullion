@@ -1,0 +1,12 @@
+# every row a shader names becomes a uniform
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -91,7 +91,7 @@
+ // else the shader keeps there: what doesn't fit is spilled, and read back by every pixel
+ bool
+ Converter::IsUniformRow(uint32_t RangeId, const OperandIndex &Row) {
+-  constexpr size_t MaxRows = 60;
++  constexpr size_t MaxRows = 4096;
+   auto Static = std::get_if<uint32_t>(&Row);
+   if (!Static)
+     return false;

@@ -1,0 +1,12 @@
+# a row of a buffer with nothing bound is loaded from the buffer's address
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -125,7 +125,7 @@
+     auto Rows = ir.CreateTrunc(ir.CreateLShr(Buffer.Metadata, 4), air.getIntTy());
+     InBounds = ir.CreateICmpULT(Row, Rows);
+     if (Uniform) {
+-      auto First = ir.CreateSelect(ir.CreateICmpNE(Rows, ir.getInt32(0)), Buffer.Pointer, Buffer.Readable);
++      auto First = Buffer.Pointer;
+       RowPointer = ir.CreateGEP(TyIntVec4, First, ir.CreateSelect(InBounds, Row, ir.getInt32(0)));
+     } else {
+       RowPointer = ir.CreateSelect(InBounds, RowPointer, ZeroRow());
