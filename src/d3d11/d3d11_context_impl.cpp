@@ -5079,9 +5079,9 @@ public:
       // address
       if (ShaderStage.Samplers.at(Slot).RawPointer == pSampler)
         continue;
-      if constexpr (Stage == PipelineStage::Pixel)
-        if (!were_unneeded)
-          were_unneeded = UnneededSamplerEmulations();
+      if (!were_unneeded)
+        were_unneeded = UnneededSamplerEmulations<Stage>();
+      ShaderStage.Emulation.bind(Slot, pSampler ? pSampler->sampler()->metadata : 0);
       if (pSampler) {
         bool replaced = false;
         auto &entry = ShaderStage.Samplers.bind(Slot, {pSampler}, replaced);
@@ -5098,9 +5098,12 @@ public:
         }
       }
     }
-    if constexpr (Stage == PipelineStage::Pixel)
-      if (were_unneeded && *were_unneeded != UnneededSamplerEmulations())
+    if (were_unneeded && *were_unneeded != UnneededSamplerEmulations<Stage>()) {
+      if constexpr (Stage == PipelineStage::Compute)
+        InvalidateComputePipeline();
+      else
         InvalidateRenderPipeline();
+    }
   }
 
   template <PipelineStage Stage>
@@ -6847,24 +6850,23 @@ public:
     return ptr ? ptr->GetManagedShader() : nullptr;
   };
 
-  // the emulations the pixel shader leaves out with the samplers bound to it
+  // the emulations the stage's shader leaves out with the samplers bound to it, which are all where it has none
+  template <PipelineStage Stage>
   SM50_SHADER_FLAG
   UnneededSamplerEmulations() {
-    uint32_t needed = 0;
-    if (auto shader = GetManagedShader<PipelineStage::Pixel>())
-      for (const auto &[slot, entry] : state_.ShaderStages[PipelineStage::Pixel].Samplers)
-        needed |= NeededSamplerEmulations(shader->reflection(), slot, entry.Sampler->sampler()->metadata);
-    return SM50_SHADER_FLAG(kSamplerEmulations & ~needed);
+    auto shader = GetManagedShader<Stage>();
+    return shader ? state_.ShaderStages[Stage].Emulation.unneeded(shader->reflection(), Stage == PipelineStage::Pixel)
+                  : kSamplerEmulations;
   }
 
-  // what its recipe keeps of them
+  // what its pipeline's recipe keeps of them
+  template <PipelineStage Stage>
   replay::SamplerFacts
-  PixelSamplerFacts() {
+  BoundSamplerFacts() {
     replay::SamplerFacts facts;
-    if (auto shader = GetManagedShader<PipelineStage::Pixel>()) {
-      auto &ps = shader->reflection();
-      facts.used = ps.SamplerSlotMask | ps.PixelShader.BiasedSamplers | ps.PixelShader.ImplicitSamplers;
-      for (const auto &[slot, entry] : state_.ShaderStages[PipelineStage::Pixel].Samplers)
+    if (auto shader = GetManagedShader<Stage>()) {
+      facts.used = shader->reflection().SamplerSlotMask;
+      for (const auto &[slot, entry] : state_.ShaderStages[Stage].Samplers)
         facts.bind(slot, entry.Sampler->sampler()->metadata);
     }
     return facts;
@@ -6878,7 +6880,13 @@ public:
     auto GS = GetManagedShader<PipelineStage::Geometry>();
     Desc.VertexShader = GetManagedShader<PipelineStage::Vertex>();
     Desc.PixelShader = PS;
-    Desc.UnneededSamplerEmulations = UnneededSamplerEmulations();
+    Desc.UnneededVertexEmulations = SM50_SHADER_FLAG(
+        UnneededSamplerEmulations<PipelineStage::Vertex>() & UnneededSamplerEmulations<PipelineStage::Hull>()
+    );
+    Desc.UnneededGeometryEmulations = SM50_SHADER_FLAG(
+        UnneededSamplerEmulations<PipelineStage::Domain>() & UnneededSamplerEmulations<PipelineStage::Geometry>()
+    );
+    Desc.UnneededPixelEmulations = UnneededSamplerEmulations<PipelineStage::Pixel>();
     // FIXME: ensure valid state: hull and domain shader none or both are bound
     Desc.HullShader = GetManagedShader<PipelineStage::Hull>();
     Desc.DomainShader = GetManagedShader<PipelineStage::Domain>();
@@ -7058,7 +7066,7 @@ public:
       return DrawCallStatus::Invalid;
     }
     if (!pipeline->recorded.exchange(true))
-      device->RecordRecipe(pipelineDesc, {});
+      device->RecordRecipe(pipelineDesc, {}, {});
 
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
       auto render_encoder = enc.currentRenderEncoder();
@@ -7117,7 +7125,7 @@ public:
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
     device->CreateGeometryPipeline(&pipelineDesc, &pipeline);
     if (!pipeline->recorded.exchange(true))
-      device->RecordRecipe(pipelineDesc, {});
+      device->RecordRecipe(pipelineDesc, {}, {});
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
       auto render_encoder = enc.currentRenderEncoder();
       render_encoder->use_geometry = 1;
@@ -7189,11 +7197,12 @@ public:
 
     MTLCompiledGraphicsPipeline *pipeline = RecentGraphicsPipeline(pipelineDesc);
     if (!pipeline->recorded.load(std::memory_order_relaxed))
-      EmitST([=, samplers = PixelSamplerFacts(), device = device](ArgumentEncodingContext &) {
+      EmitST([=, samplers = BoundSamplerFacts<PipelineStage::Vertex>(),
+              pixel_samplers = BoundSamplerFacts<PipelineStage::Pixel>(), device = device](ArgumentEncodingContext &) {
         MTL_COMPILED_GRAPHICS_PIPELINE built{};
         pipeline->GetPipeline(&built); // may block
         if (built.PipelineState && !pipeline->recorded.exchange(true))
-          device->RecordRecipe(*pipeline->description, samplers);
+          device->RecordRecipe(*pipeline->description, samplers, pixel_samplers);
       });
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
       if (enc.pipelineStatisticsActive())
@@ -7557,15 +7566,15 @@ public:
       return false;
     }
     MTLCompiledComputePipeline *pipeline;
-    MTL_COMPUTE_PIPELINE_DESC desc{CS};
+    MTL_COMPUTE_PIPELINE_DESC desc{CS, UnneededSamplerEmulations<PipelineStage::Compute>()};
     device->CreateComputePipeline(&desc, &pipeline);
 
     if (!pipeline->recorded.load(std::memory_order_relaxed))
-      EmitST([=, device = device](ArgumentEncodingContext &) {
+      EmitST([=, samplers = BoundSamplerFacts<PipelineStage::Compute>(), device = device](ArgumentEncodingContext &) {
         MTL_COMPILED_COMPUTE_PIPELINE built{};
         pipeline->GetPipeline(&built); // may block
         if (built.PipelineState && !pipeline->recorded.exchange(true))
-          device->RecordRecipe(desc);
+          device->RecordRecipe(desc, samplers);
       });
     EmitST([pso = std::move(pipeline),
             tg_size = WMTSize{CS->reflection().ThreadgroupSize[0],

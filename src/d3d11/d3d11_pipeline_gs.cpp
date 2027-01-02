@@ -88,11 +88,12 @@ public:
           pDesc->DepthBias && !counting
       };
       VertexShader[counting] = pDesc->VertexShader->get_shader(ShaderVariantGeometryVertex{
-          pDesc->InputLayout, pDesc->GeometryShader, pDesc->IndexBufferFormat, pDesc->GSStripTopology, so});
+          pDesc->InputLayout, pDesc->GeometryShader, pDesc->IndexBufferFormat, pDesc->GSStripTopology, so,
+          pDesc->UnneededVertexEmulations});
       GeometryShader[counting] =
           owner->get_shader(ShaderVariantGeometry{
           pDesc->VertexShader, pDesc->GSStripTopology, so, pDesc->PipelineStatistics, pDesc->ClipDistances != 0,
-          counting ? ShaderVariantConservative{} : conservative});
+          counting ? ShaderVariantConservative{} : conservative, pDesc->UnneededGeometryEmulations});
     }
 
     if (pDesc->PixelShader) {
@@ -114,7 +115,7 @@ public:
               .diamond_lines = pDesc->DiamondLines,
               .depth_bias = pDesc->DepthBias
           },
-          {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->UnneededSamplerEmulations
+          {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->UnneededPixelEmulations
       );
       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
     } else {

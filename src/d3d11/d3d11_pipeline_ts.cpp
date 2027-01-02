@@ -74,7 +74,7 @@ public:
               .clip_distances = pDesc->ClipDistances,
               .unorm24_depth = pDesc->DepthUnorm24
           },
-          {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->UnneededSamplerEmulations
+          {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->UnneededPixelEmulations
       );
       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
     } else {
@@ -115,10 +115,11 @@ public:
       ShaderVariantStreamOutput so{desc.SOLayout, counting};
       VertexHullShader[counting] = desc.HullShader->get_shader(ShaderVariantTessellationVertexHull{
           desc.InputLayout, desc.VertexShader, desc.IndexBufferFormat, max_potential_factor, mesh_vertex_size,
-          desc.GeometryShader, max_mesh_threadgroups, so});
+          desc.GeometryShader, max_mesh_threadgroups, so, desc.UnneededVertexEmulations});
       DomainShader[counting] = desc.DomainShader->get_shader(ShaderVariantTessellationDomain{
           desc.HullShader, max_potential_factor, mesh_vertex_size, counting || !desc.RasterizationEnabled,
-          desc.GeometryShader, max_mesh_threadgroups, !counting && desc.ClipDistances != 0, so});
+          desc.GeometryShader, max_mesh_threadgroups, !counting && desc.ClipDistances != 0, so,
+          desc.UnneededGeometryEmulations});
     }
   }
 

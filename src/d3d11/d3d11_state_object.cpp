@@ -232,7 +232,7 @@ public:
     *pDesc = desc_;
   }
 
-  virtual Rc<Sampler> sampler() { return sampler_; }
+  virtual const Rc<Sampler> &sampler() { return sampler_; }
 
 private:
   Rc<Sampler> sampler_;

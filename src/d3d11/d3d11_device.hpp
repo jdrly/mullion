@@ -64,8 +64,9 @@ public:
                                                  *ppPipeline) = 0;
 
   // stores the recipe of a pipeline that is drawn with, or counts one that has none (d3d11_pipeline_replay.hpp)
-  virtual void RecordRecipe(const MTL_GRAPHICS_PIPELINE_DESC &desc, const replay::SamplerFacts &samplers) = 0;
-  virtual void RecordRecipe(const MTL_COMPUTE_PIPELINE_DESC &desc) = 0;
+  virtual void RecordRecipe(const MTL_GRAPHICS_PIPELINE_DESC &desc, const replay::SamplerFacts &samplers,
+                            const replay::SamplerFacts &pixel_samplers) = 0;
+  virtual void RecordRecipe(const MTL_COMPUTE_PIPELINE_DESC &desc, const replay::SamplerFacts &samplers) = 0;
 
   virtual bool IsTraced() = 0;
 

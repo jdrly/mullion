@@ -2,12 +2,12 @@
 # family native
 --- a/src/d3d11/d3d11_sampler_emulation.hpp
 +++ b/src/d3d11/d3d11_sampler_emulation.hpp
-@@ -20,7 +20,7 @@ NeededSamplerEmulations(const MTL_SHADER_REFLECTION &ps, uint32_t slot, uint64_t
-     needed |= SM50_SHADER_FLAG_NO_MINMAX_FILTER;
-   // the shader's own bias is known only when it samples, the sampler's is the metadata's low 16 bits
-   if (field(SM50_SAMPLER_METADATA_ANISOTROPY, SM50_SAMPLER_METADATA_ANISOTROPY_BITS) > 1 &&
--      (uses(ps.PixelShader.BiasedSamplers) || (uses(ps.PixelShader.ImplicitSamplers) && uint16_t(metadata))))
-+      ((uses(ps.PixelShader.ImplicitSamplers) && uint16_t(metadata))))
-     needed |= SM50_SHADER_FLAG_NO_ANISO_BIAS;
-   return SM50_SHADER_FLAG(needed);
- }
+@@ -38,7 +38,7 @@ struct SamplerEmulation {
+     if (compares_equal & shader.SamplerSlotMask)
+       needed |= SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO;
+     // only a pixel shader has implicit LODs. its own bias is known only when it samples
+-    if (pixel && anisotropic & (shader.PixelShader.BiasedSamplers | (shader.PixelShader.ImplicitSamplers & biased)))
++    if (pixel && anisotropic & (shader.PixelShader.ImplicitSamplers & biased))
+       needed |= SM50_SHADER_FLAG_NO_ANISO_BIAS;
+     return SM50_SHADER_FLAG(kSamplerEmulations & ~needed);
+   }

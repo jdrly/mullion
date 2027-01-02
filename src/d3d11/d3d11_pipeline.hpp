@@ -3,6 +3,7 @@
 #include "Metal.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_input_layout.hpp"
+#include "d3d11_sampler_emulation.hpp"
 #include "d3d11_shader.hpp"
 #include "d3d11_state_object.hpp"
 #include "util_hash.hpp"
@@ -51,12 +52,17 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   // (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples); 0 for none
   uint32_t ForcedSamples;
   bool PipelineStatistics = false;
-  // what the pixel shader leaves out with the samplers bound to it (kSamplerEmulations)
-  SM50_SHADER_FLAG UnneededSamplerEmulations{};
+  // what the shaders leave out with the samplers bound to them (kSamplerEmulations): the vertex and hull shaders, which
+  // are converted together where both are there, as the domain and geometry shaders are, and the pixel shader
+  SM50_SHADER_FLAG UnneededVertexEmulations{};
+  SM50_SHADER_FLAG UnneededGeometryEmulations{};
+  SM50_SHADER_FLAG UnneededPixelEmulations{};
 };
 
 struct MTL_COMPUTE_PIPELINE_DESC {
   ManagedShader ComputeShader;
+  SM50_SHADER_FLAG UnneededEmulations;
+  bool operator==(const MTL_COMPUTE_PIPELINE_DESC &) const = default;
 };
 
 struct MTL_COMPILED_GRAPHICS_PIPELINE {
@@ -121,7 +127,9 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add(v.DepthBias);
     state.add(v.ForcedSamples);
     state.add(v.PipelineStatistics);
-    state.add(v.UnneededSamplerEmulations);
+    state.add(v.UnneededVertexEmulations);
+    state.add(v.UnneededGeometryEmulations);
+    state.add(v.UnneededPixelEmulations);
     state.add((size_t)v.SampleCount);
     state.add((size_t)v.NumColorAttachments);
     for (unsigned i = 0; i < v.NumColorAttachments; i++) {
@@ -161,8 +169,18 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
            (x.InputPrimitive == y.InputPrimitive) && (x.PassThrough == y.PassThrough) && (x.QuadLines == y.QuadLines) &&
            (x.DiamondLines == y.DiamondLines) && (x.DepthBias == y.DepthBias) && (x.ForcedSamples == y.ForcedSamples) &&
            (x.PipelineStatistics == y.PipelineStatistics) &&
-           (x.UnneededSamplerEmulations == y.UnneededSamplerEmulations);
+           (x.UnneededVertexEmulations == y.UnneededVertexEmulations) &&
+           (x.UnneededGeometryEmulations == y.UnneededGeometryEmulations) &&
+           (x.UnneededPixelEmulations == y.UnneededPixelEmulations);
   }
+};
+template <> struct hash<MTL_COMPUTE_PIPELINE_DESC> {
+  size_t operator()(const MTL_COMPUTE_PIPELINE_DESC &v) const noexcept {
+    mullion::HashState state;
+    state.add((size_t)v.ComputeShader);
+    state.add(v.UnneededEmulations);
+    return state;
+  };
 };
 } // namespace std
 
@@ -202,7 +220,8 @@ public:
 std::unique_ptr<MTLCompiledGraphicsPipeline>
 CreateGraphicsPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc);
 
-std::unique_ptr<MTLCompiledComputePipeline> CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader);
+std::unique_ptr<MTLCompiledComputePipeline>
+CreateComputePipeline(MTLD3D11Device *pDevice, MTL_COMPUTE_PIPELINE_DESC *pDesc);
 
 std::unique_ptr<MTLCompiledGeometryPipeline>
 CreateGeometryPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc);

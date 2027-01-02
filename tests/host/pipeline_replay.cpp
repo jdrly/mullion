@@ -2,7 +2,7 @@
 // description again from another process's objects: equal, with the same hash, and never one the draw would not have
 // had. it survives the store and a seed whole; a seed that is damaged anywhere is refused; the sampler emulations a
 // shader leaves out are computed anew by the build that replays, which builds nothing it would have to guess for
-// (NeededSamplerEmulations); index buffers don't split ordinary pipelines (FinalizeCurrentRenderPipeline); and a
+// (UnneededEmulations); index buffers don't split ordinary pipelines (FinalizeCurrentRenderPipeline); and a
 // replay builds each recipe whose shaders it was given once, on the workers' bulk lane (d3d11_pipeline_replay.hpp).
 // the device is a fake here, its scheduler, its blend states' comparison and the bridge's store are the real ones
 #include "util_win32_compat.h"
@@ -183,8 +183,10 @@ static std::vector<Bytecode> vertex, pixel, compute;
 static void
 MakeShaders() {
   for (int i = 0; i < 6; i++) {
-    vertex.push_back({"vertex shader " + std::to_string(i), D3D10_SB_VERTEX_SHADER});
-    compute.push_back({"compute shader " + std::to_string(i), D3D11_SB_COMPUTE_SHADER});
+    MTL_SHADER_REFLECTION reflection{};
+    reflection.SamplerSlotMask = i % 2 ? 0x11 << i : 0;
+    vertex.push_back({"vertex shader " + std::to_string(i), D3D10_SB_VERTEX_SHADER, reflection});
+    compute.push_back({"compute shader " + std::to_string(i), D3D11_SB_COMPUTE_SHADER, reflection});
     Bytecode ps{"pixel shader " + std::to_string(i), D3D10_SB_PIXEL_SHADER};
     ps.reflection.PixelShader.ImplicitSamplers = 0x0f0f >> i;
     ps.reflection.PixelShader.BiasedSamplers = i % 2 ? 0 : 0x11 << i;
@@ -215,7 +217,7 @@ public:
   std::vector<std::unique_ptr<MTLD3D11BlendState>> blends;
   std::mutex mutex;
   std::unordered_map<Desc, std::unique_ptr<Pipeline>> pipelines;
-  std::map<ManagedShader, std::unique_ptr<Pipeline>> compute_pipelines;
+  std::unordered_map<MTL_COMPUTE_PIPELINE_DESC, std::unique_ptr<Pipeline>> compute_pipelines;
   std::vector<uint32_t> order; // the pipelines' sample masks as they were made
   uint32_t fails = 0;          // the sample mask of one that Metal refuses
   PipelineReplay replay{*this};
@@ -280,10 +282,14 @@ public:
     }
     return pipeline.get();
   }
+  bool
+  DescribeRecipe(const Recipe &recipe, MTL_COMPUTE_PIPELINE_DESC &desc) override {
+    return Describe(recipe, Known(recipe.shader), desc);
+  }
   ThreadpoolWork *
-  BuildCompute(const ShaderIdentity &shader) override {
+  BuildCompute(MTL_COMPUTE_PIPELINE_DESC &desc) override {
     std::lock_guard lock(mutex);
-    auto &pipeline = compute_pipelines[Known(shader)];
+    auto &pipeline = compute_pipelines[desc];
     if (!pipeline) {
       pipeline = std::make_unique<Pipeline>();
       scheduler.submit_bulk(pipeline.get(), true);
@@ -339,14 +345,31 @@ RandomBlend() {
 static uint64_t
 RandomSampler() {
   return uint64_t(Below(3)) << SM50_SAMPLER_METADATA_REDUCTION | uint64_t(Below(17)) << SM50_SAMPLER_METADATA_ANISOTROPY |
-         (Below(2) ? Below(0x10000) : 0) |
+         (Below(2) ? Below(0x10000) : 0) | uint64_t(Below(8)) << SM50_SAMPLER_METADATA_COMPARE |
+         uint64_t(Below(4)) << SM50_SAMPLER_METADATA_MIN_LINEAR |
          // the fields around them, which no recipe keeps
-         7ull << SM50_SAMPLER_METADATA_MIN_LINEAR | 31ull << SM50_SAMPLER_METADATA_ADDRESS;
+         1ull << SM50_SAMPLER_METADATA_MIP_LINEAR | 31ull << SM50_SAMPLER_METADATA_ADDRESS;
+}
+
+// binds samplers to half the slots of a stage, and gives what its shader leaves out with them
+static SM50_SHADER_FLAG
+RandomSamplers(ManagedShader shader, SamplerFacts &samplers) {
+  if (!shader)
+    return kSamplerEmulations;
+  SamplerEmulation emulation;
+  samplers.used = shader->reflection().SamplerSlotMask;
+  for (uint32_t slot = 0; slot < 16; slot++)
+    if (Below(2)) {
+      auto metadata = RandomSampler();
+      samplers.bind(slot, metadata);
+      emulation.bind(slot, metadata);
+    }
+  return emulation.unneeded(shader->reflection(), shader->identity().stage == D3D10_SB_PIXEL_SHADER);
 }
 
 struct Drawn {
   Desc desc;
-  SamplerFacts samplers;
+  SamplerFacts samplers, pixel_samplers;
 };
 
 // what InitializeGraphicsPipelineDesc can make of an ordinary draw
@@ -386,20 +409,29 @@ RandomDraw(TestDevice &device) {
   desc.PairedSamples = Below(2);
   desc.ClipDistances = Below(9);
 
+  Drawn drawn;
+  desc.UnneededVertexEmulations = RandomSamplers(desc.VertexShader, drawn.samplers);
+  desc.UnneededGeometryEmulations = kSamplerEmulations;
+  desc.UnneededPixelEmulations = RandomSamplers(desc.PixelShader, drawn.pixel_samplers);
+  drawn.desc = desc;
+  return drawn;
+}
+
+static std::optional<Recipe>
+RecipeOf(const Drawn &drawn) {
+  return RecipeOf(drawn.desc, drawn.samplers, drawn.pixel_samplers);
+}
+
+struct Dispatched {
+  MTL_COMPUTE_PIPELINE_DESC desc;
   SamplerFacts samplers;
-  uint32_t needed = 0;
-  if (desc.PixelShader) {
-    auto &ps = desc.PixelShader->reflection();
-    samplers.used = ps.SamplerSlotMask | ps.PixelShader.BiasedSamplers | ps.PixelShader.ImplicitSamplers;
-    for (uint32_t slot = 0; slot < 16; slot++)
-      if (Below(2)) {
-        auto metadata = RandomSampler();
-        samplers.bind(slot, metadata);
-        needed |= NeededSamplerEmulations(ps, slot, metadata);
-      }
-  }
-  desc.UnneededSamplerEmulations = SM50_SHADER_FLAG(kSamplerEmulations & ~needed);
-  return {desc, samplers};
+};
+
+static Dispatched
+RandomDispatch(ManagedShader shader) {
+  Dispatched dispatched{};
+  dispatched.desc = {shader, RandomSamplers(shader, dispatched.samplers)};
+  return dispatched;
 }
 
 static bool
@@ -439,7 +471,7 @@ RoundTrip() {
   }
   for (int i = 0; i < 1500; i++) {
     draws.push_back(RandomDraw(game));
-    auto recipe = RecipeOf(draws.back().desc, draws.back().samplers);
+    auto recipe = RecipeOf(draws.back());
     EXPECT(recipe && !recipe->compute());
     auto name = Name(*recipe);
     // a name is a pipeline's: the same one for equal descriptions and for no others
@@ -452,10 +484,22 @@ RoundTrip() {
   }
   EXPECT(recipes.size() > 1000);
   for (auto &code : compute) {
-    recipes.push_back(RecipeOf(MTL_COMPUTE_PIPELINE_DESC{game.Shader(code)}));
-    EXPECT(recipes.back().compute() && recipes.back().shader == code.identity());
-    EXPECT(places.emplace(Name(recipes.back()), recipes.size() - 1).second);
-    store.record(recipes.back());
+    std::unordered_map<MTL_COMPUTE_PIPELINE_DESC, std::string> dispatched;
+    for (int i = 0; i < 50; i++) {
+      auto [desc, samplers] = RandomDispatch(game.Shader(code));
+      auto recipe = RecipeOf(desc, samplers);
+      EXPECT(recipe.compute() && recipe.shader == code.identity());
+      MTL_COMPUTE_PIPELINE_DESC again{};
+      EXPECT(game.DescribeRecipe(recipe, again) && again == desc);
+      auto [known, added] = dispatched.emplace(desc, Name(recipe));
+      EXPECT(known->second == Name(recipe) && added == places.emplace(Name(recipe), recipes.size()).second);
+      if (!added)
+        continue;
+      recipes.push_back(recipe);
+      store.record(recipe);
+    }
+    // a minimum, a point comparison, both or none, where it has a sampler
+    EXPECT(dispatched.size() == (code.reflection.SamplerSlotMask ? 4 : 1));
   }
   EXPECT(!store.unrecorded());
 
@@ -472,7 +516,7 @@ RoundTrip() {
   }
 
   for (auto &draw : draws) {
-    auto &recipe = recipes[places[Name(*RecipeOf(draw.desc, draw.samplers))]];
+    auto &recipe = recipes[places[Name(*RecipeOf(draw))]];
     // the game asks for the pipeline that was replayed in its own process
     Desc again{};
     EXPECT(game.DescribeRecipe(recipe, again));
@@ -480,7 +524,7 @@ RoundTrip() {
     // and another process's description is the same but for whose objects it names
     Desc other{};
     EXPECT(helper.DescribeRecipe(recipe, other));
-    auto back = RecipeOf(other, recipe.samplers);
+    auto back = RecipeOf(other, recipe.samplers, recipe.pixel_samplers);
     EXPECT(back && Same(*back, recipe));
     EXPECT(!other.InputLayout == !draw.desc.InputLayout && !other.PixelShader == !draw.desc.PixelShader);
   }
@@ -498,11 +542,11 @@ OthersHaveNone() {
   do
     draw = RandomDraw(device);
   while (!draw.desc.PixelShader);
-  EXPECT(RecipeOf(draw.desc, draw.samplers));
+  EXPECT(RecipeOf(draw));
   auto none = [&](auto change) {
-    auto desc = draw.desc;
-    change(desc);
-    return !RecipeOf(desc, draw.samplers);
+    auto changed = draw;
+    change(changed.desc);
+    return !RecipeOf(changed);
   };
   auto shader = draw.desc.VertexShader;
   EXPECT(none([&](Desc &d) { d.HullShader = shader; }) && none([&](Desc &d) { d.DomainShader = shader; }));
@@ -519,9 +563,12 @@ OthersHaveNone() {
 // knew nothing of
 static void
 Emulations() {
-  constexpr auto kMinMax = SM50_SHADER_FLAG_NO_MINMAX_FILTER, kBiased = SM50_SHADER_FLAG_NO_ANISO_BIAS;
-  auto metadata = [](uint64_t reduction, uint64_t anisotropy, uint16_t bias) {
-    return reduction << SM50_SAMPLER_METADATA_REDUCTION | anisotropy << SM50_SAMPLER_METADATA_ANISOTROPY | bias;
+  constexpr auto kMinMax = SM50_SHADER_FLAG_NO_MINMAX_FILTER, kBiased = SM50_SHADER_FLAG_NO_ANISO_BIAS,
+                 kPoint = SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO;
+  constexpr auto without = [](SM50_SHADER_FLAG needed) { return SM50_SHADER_FLAG(kSamplerEmulations & ~needed); };
+  auto metadata = [](uint64_t reduction, uint64_t anisotropy, uint16_t bias, uint64_t compare = 0) {
+    return reduction << SM50_SAMPLER_METADATA_REDUCTION | anisotropy << SM50_SAMPLER_METADATA_ANISOTROPY | bias |
+           compare << SM50_SAMPLER_METADATA_COMPARE;
   };
   auto shader = [](uint32_t implicit, uint32_t biased, uint32_t others = 0) {
     MTL_SHADER_REFLECTION ps{};
@@ -531,29 +578,37 @@ Emulations() {
     return ps;
   };
   Recipe recipe;
-  recipe.known_emulations = recipe.unneeded_emulations = kSamplerEmulations;
-  recipe.samplers.used = 0b111;
-  recipe.samplers.bind(0, metadata(0, 16, 0));
-  recipe.samplers.bind(1, metadata(1, 1, 5));
-  recipe.samplers.bind(5, metadata(1, 16, 5)); // no slot of the shader's
-  EXPECT(recipe.samplers.bound == 0b011 && !recipe.samplers.metadata[5]);
+  recipe.known_emulations = kSamplerEmulations;
+  recipe.pixel_samplers.used = 0b1111;
+  recipe.pixel_samplers.bind(0, metadata(0, 16, 0));
+  recipe.pixel_samplers.bind(1, metadata(1, 1, 5));
+  recipe.pixel_samplers.bind(3, metadata(0, 1, 0, WMTCompareFunctionNotEqual));
+  recipe.pixel_samplers.bind(5, metadata(1, 16, 5)); // no slot of the shader's
+  EXPECT(recipe.pixel_samplers.bound == 0b1011 && !recipe.pixel_samplers.metadata[5]);
 
-  auto unneeded = [&](const MTL_SHADER_REFLECTION &ps) { return UnneededEmulations(recipe, ps); };
+  auto unneeded = [&](const MTL_SHADER_REFLECTION &ps) { return UnneededEmulations(recipe, ps, true); };
   EXPECT(unneeded(shader(0b001, 0)) == kSamplerEmulations);
   // what the recording build computed doesn't count: this one finds the shader's own bias in slot 0
-  EXPECT(unneeded(shader(0, 0b001)) == kMinMax);
-  EXPECT(unneeded(shader(0b011, 0)) == kBiased);
-  EXPECT(unneeded(shader(0b010, 0b001)) == SM50_SHADER_FLAG(0));
+  EXPECT(unneeded(shader(0, 0b001)) == without(kBiased));
+  EXPECT(unneeded(shader(0b011, 0)) == without(kMinMax));
+  EXPECT(unneeded(shader(0b1000, 0)) == without(kPoint));
+  EXPECT(unneeded(shader(0b1010, 0b001)) == SM50_SHADER_FLAG(0));
   // a slot that had no sampler needs nothing
   EXPECT(unneeded(shader(0b100, 0b100)) == kSamplerEmulations);
-  // one the recording build didn't look at can need either
-  EXPECT(!unneeded(shader(0b1000, 0)) && !unneeded(shader(0, 0, 0b1000)));
+  // one the recording build didn't look at can need any
+  EXPECT(!unneeded(shader(0b10000, 0)) && !unneeded(shader(0, 0, 0b10000)));
+  // the vertex shader's are its own
+  EXPECT(!UnneededEmulations(recipe, shader(0, 0, 0b010), false));
+  EXPECT(UnneededEmulations(recipe, shader(0, 0), false) == kSamplerEmulations);
+  std::swap(recipe.samplers, recipe.pixel_samplers);
+  EXPECT(UnneededEmulations(recipe, shader(0, 0, 0b1010), false) == kBiased && !unneeded(shader(0, 0, 0b010)));
+  std::swap(recipe.samplers, recipe.pixel_samplers);
 
   // the recording build had no such emulation: only a shader that can't need it is known
-  recipe.known_emulations = recipe.unneeded_emulations = kMinMax;
+  recipe.known_emulations = SM50_SHADER_FLAG(kMinMax | kPoint);
   EXPECT(!unneeded(shader(0b001, 0)) && !unneeded(shader(0, 0b100)));
-  EXPECT(unneeded(shader(0, 0, 0b001)) == kSamplerEmulations && unneeded(shader(0, 0, 0b010)) == kBiased);
-  recipe.known_emulations = recipe.unneeded_emulations = kBiased;
+  EXPECT(unneeded(shader(0, 0, 0b001)) == kSamplerEmulations && unneeded(shader(0, 0, 0b010)) == without(kMinMax));
+  recipe.known_emulations = SM50_SHADER_FLAG(kMinMax | kBiased);
   EXPECT(!unneeded(shader(0, 0, 0b001)));
   EXPECT(unneeded(shader(0, 0)) == kSamplerEmulations);
 
@@ -562,26 +617,65 @@ Emulations() {
   Drawn draw;
   do
     draw = RandomDraw(device);
-  while (!draw.desc.PixelShader || draw.desc.UnneededSamplerEmulations != kSamplerEmulations);
-  auto recorded = *RecipeOf(draw.desc, draw.samplers);
-  recorded.known_emulations = recorded.unneeded_emulations = kMinMax;
+  while (!draw.desc.PixelShader || draw.desc.UnneededPixelEmulations != kSamplerEmulations ||
+         draw.desc.UnneededVertexEmulations != kSamplerEmulations || !draw.samplers.bound);
+  auto recorded = *RecipeOf(draw);
+  recorded.known_emulations = recorded.unneeded_emulations = recorded.unneeded_pixel_emulations = kMinMax;
   auto read = Read(WriteSeed({recorded}));
   EXPECT(read && (*read)[0].known_emulations == kMinMax && Same((*read)[0], recorded));
   Desc desc;
   EXPECT(!device.DescribeRecipe(recorded, desc));
-  auto facts = recorded, flags = recorded;
-  facts.samplers = {};
+  auto facts = recorded, flags = recorded, pixel_flags = recorded;
+  facts.samplers = facts.pixel_samplers = {};
   flags.unneeded_emulations = {};
+  pixel_flags.unneeded_pixel_emulations = {};
   EXPECT(Name(facts) == Name(recorded) && Name(flags) != Name(recorded));
+  EXPECT(Name(pixel_flags) != Name(recorded) && Name(pixel_flags) != Name(flags));
+}
+
+// a row of schema 1, whose builds left nothing out of a vertex shader and kept less of the pixel shader's samplers
+static void
+FirstSchema() {
+  TestDevice device;
+  Drawn draw;
+  do
+    draw = RandomDraw(device);
+  while (!draw.desc.PixelShader);
+  auto recipe = *RecipeOf(draw);
+  recipe.known_emulations = SM50_SHADER_FLAG(SM50_SHADER_FLAG_NO_MINMAX_FILTER | SM50_SHADER_FLAG_NO_ANISO_BIAS);
+  recipe.unneeded_pixel_emulations = SM50_SHADER_FLAG(recipe.unneeded_pixel_emulations & recipe.known_emulations);
+  recipe.unneeded_emulations = {};
+  recipe.samplers = {};
+  for (auto &metadata : recipe.pixel_samplers.metadata)
+    metadata &= kReduction | kAnisotropy | kBias;
+  auto rows = StoreBatch(recipe);
+  size_t last = 0, size = 0;
+  for (size_t at = 0; at < rows.size(); at += sizeof(recipe_row) + size) {
+    last = at;
+    size = Reader{std::string_view(rows).substr(at + offsetof(recipe_row, size))}.u32();
+  }
+  constexpr size_t kAdded = 2 * 4 + 16 * 4;
+  EXPECT(size == 281 + kAdded && rows.substr(rows.size() - kAdded) == std::string(kAdded, '\0'));
+  rows.resize(rows.size() - kAdded);
+  Writer row;
+  row.u32(uint32_t(size - kAdded));
+  rows.replace(last + offsetof(recipe_row, size), 4, row.bytes);
+  auto read = ReadStore(rows);
+  EXPECT(read.size() == 1 && Same(read[0], recipe));
+  // it is built where neither shader has a sampler
+  Desc desc;
+  EXPECT(device.DescribeRecipe(read[0], desc) ==
+         !(draw.desc.VertexShader->reflection().SamplerSlotMask | draw.desc.PixelShader->reflection().SamplerSlotMask));
 }
 
 static void
 Seeds() {
   TestDevice device;
-  std::vector<Recipe> recipes{RecipeOf(MTL_COMPUTE_PIPELINE_DESC{device.Shader(compute[0])})};
+  auto [dispatch_desc, dispatch_samplers] = RandomDispatch(device.Shader(compute[1]));
+  std::vector<Recipe> recipes{RecipeOf(dispatch_desc, dispatch_samplers)};
   while (recipes.size() < 6)
     if (auto draw = RandomDraw(device); draw.desc.PixelShader && draw.desc.InputLayout)
-      recipes.push_back(*RecipeOf(draw.desc, draw.samplers));
+      recipes.push_back(*RecipeOf(draw));
   const auto seed = WriteSeed(recipes);
   EXPECT(seed.starts_with("MULLD11S") && Read(seed));
   EXPECT(Read(WriteSeed({})) && Read(WriteSeed({}))->empty());
@@ -644,12 +738,19 @@ Seeds() {
            (kNone.contains(format) || (format > 55 && format < 0x100)));
   }
   EXPECT(refused([](Recipe &r) { r.layout = {1, {{32, 0, 0, 1, D3D11_INPUT_PER_VERTEX_DATA, 0}}}; }));
-  EXPECT(refused([](Recipe &r) { r.samplers.bound = ~r.samplers.used & 0xffff; }));
-  EXPECT(refused([](Recipe &r) { r.samplers = {.used = 1, .bound = 0, .metadata = {1}}; }));
+  for (auto samplers : {&Recipe::samplers, &Recipe::pixel_samplers}) {
+    EXPECT(refused([&](Recipe &r) { (r.*samplers).bound = ~(r.*samplers).used & 0xffff; }));
+    EXPECT(refused([&](Recipe &r) { r.*samplers = {.used = 1, .bound = 0, .metadata = {1}}; }));
+    EXPECT(refused([&](Recipe &r) { r.*samplers = {.used = 1, .bound = 1, .metadata = {kReduction}}; }));
+  }
   EXPECT(refused([](Recipe &r) { r.known_emulations = {}, r.unneeded_emulations = kSamplerEmulations; }));
+  EXPECT(refused([](Recipe &r) { r.known_emulations = {}, r.unneeded_pixel_emulations = kSamplerEmulations; }));
   auto dispatch = recipes[0];
   EXPECT(Read(WriteSeed({dispatch})));
   dispatch.sample_mask = 1;
+  EXPECT(!Read(WriteSeed({dispatch})));
+  dispatch = recipes[0];
+  dispatch.pixel_samplers.used = 1;
   EXPECT(!Read(WriteSeed({dispatch})));
 
   // the store's rows, too, are left out one by one
@@ -684,12 +785,12 @@ Replay() {
   for (uint32_t i = 0; i < 40; i++) {
     draw.desc.VertexShader = other.Shader(vertex.back());
     draw.desc.SampleMask = 1000 + i;
-    recipes.push_back(*RecipeOf(draw.desc, draw.samplers));
+    recipes.push_back(*RecipeOf(draw));
   }
   // one of them no build could describe
   auto unknown = recipes[0];
   unknown.sample_mask = 999;
-  unknown.known_emulations = unknown.unneeded_emulations = {};
+  unknown.known_emulations = unknown.unneeded_emulations = unknown.unneeded_pixel_emulations = {};
   recipes.push_back(unknown);
   device.fails = 1007;
 
@@ -721,7 +822,7 @@ Replay() {
   EXPECT(device.pipelines.size() == 40);
   // a draw of the game finds its pipeline
   draw.desc.SampleMask = 1020;
-  auto recipe = *RecipeOf(draw.desc, draw.samplers);
+  auto recipe = *RecipeOf(draw);
   Desc desc{};
   EXPECT(device.DescribeRecipe(recipe, desc) && device.pipelines.contains(desc));
   // what was only replayed isn't stored
@@ -797,8 +898,11 @@ struct Context {
   };
   using MTLCompiledGraphicsPipeline = Pipeline;
   struct FakeDevice {
-    std::vector<std::pair<Desc, SamplerFacts>> recorded;
-    void RecordRecipe(const Desc &desc, const SamplerFacts &samplers) { recorded.push_back({desc, samplers}); }
+    std::vector<Drawn> recorded;
+    void
+    RecordRecipe(const Desc &desc, const SamplerFacts &samplers, const SamplerFacts &pixel_samplers) {
+      recorded.push_back({desc, samplers, pixel_samplers});
+    }
   } made, *device = &made;
   struct Samplers : std::vector<std::pair<uint32_t, Entry>> {
     void set_dirty() {}
@@ -806,6 +910,7 @@ struct Context {
   struct StageState {
     ManagedShader Shader = nullptr;
     context::Context::Samplers Samplers;
+    SamplerEmulation Emulation;
     Dirty ConstantBuffers, SRVs;
   };
   struct {
@@ -835,7 +940,8 @@ struct Context {
   void
   InitializeGraphicsPipelineDesc(Desc &desc) {
     desc = drawn;
-    desc.UnneededSamplerEmulations = UnneededSamplerEmulations();
+    desc.UnneededVertexEmulations = UnneededSamplerEmulations<PipelineStage::Vertex>();
+    desc.UnneededPixelEmulations = UnneededSamplerEmulations<PipelineStage::Pixel>();
     desc.IndexBufferFormat = IndexedDraw ? SM50_INDEX_BUFFER_FORMAT_UINT32 : SM50_INDEX_BUFFER_FORMAT_NONE;
   }
   Pipeline *
@@ -872,21 +978,27 @@ Draws() {
   while (!context.drawn.PixelShader);
   context.state_.ShaderStages[PipelineStage::Vertex].Shader = context.drawn.VertexShader;
   context.state_.ShaderStages[PipelineStage::Pixel].Shader = context.drawn.PixelShader;
-  TestSampler samplers[16];
-  for (uint32_t slot = 0; slot < 16; slot += 2) {
-    samplers[slot].metadata = RandomSampler();
-    context.state_.ShaderStages[PipelineStage::Pixel].Samplers.push_back({slot, {&samplers[slot]}});
-  }
+  TestSampler samplers[2][16];
+  for (auto type : {PipelineStage::Vertex, PipelineStage::Pixel})
+    for (uint32_t slot = type == PipelineStage::Pixel; slot < 16; slot += 2) {
+      auto &sampler = samplers[type == PipelineStage::Pixel][slot];
+      sampler.metadata = RandomSampler();
+      context.state_.ShaderStages[type].Samplers.push_back({slot, {&sampler}});
+      context.state_.ShaderStages[type].Emulation.bind(slot, sampler.metadata);
+    }
   // with and without an index buffer it is one pipeline, recorded once, at its first draw
   EXPECT(draw(true) == DrawCallStatus::Ordinary && draw(false) == DrawCallStatus::Ordinary);
   EXPECT(draw(true) == DrawCallStatus::Ordinary);
   EXPECT(context.pipelines.size() == 1 && context.made.recorded.size() == 1);
-  auto &[desc, facts] = context.made.recorded[0];
+  auto &[desc, facts, pixel_facts] = context.made.recorded[0];
   EXPECT(desc.IndexBufferFormat == SM50_INDEX_BUFFER_FORMAT_NONE);
   // from what the context took of the samplers the emulations come out as it computed them
-  auto recipe = RecipeOf(desc, facts);
-  EXPECT(recipe && facts.bound == (facts.used & 0x5555));
-  EXPECT(UnneededEmulations(*recipe, desc.PixelShader->reflection()) == context.UnneededSamplerEmulations());
+  auto recipe = RecipeOf(context.made.recorded[0]);
+  EXPECT(recipe && facts.bound == (facts.used & 0x5555) && pixel_facts.bound == (pixel_facts.used & 0xaaaa));
+  EXPECT(facts.used == desc.VertexShader->reflection().SamplerSlotMask &&
+         pixel_facts.used == desc.PixelShader->reflection().SamplerSlotMask);
+  EXPECT(UnneededEmulations(*recipe, desc.VertexShader->reflection(), false) == desc.UnneededVertexEmulations);
+  EXPECT(UnneededEmulations(*recipe, desc.PixelShader->reflection(), true) == desc.UnneededPixelEmulations);
 
   // one that couldn't be built has no recipe
   context.builds = false;
@@ -912,6 +1024,7 @@ main() {
   RoundTrip();
   OthersHaveNone();
   Emulations();
+  FirstSchema();
   Seeds();
   Replay();
   context::Draws();

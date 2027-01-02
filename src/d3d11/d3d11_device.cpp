@@ -1576,13 +1576,14 @@ public:
   };
 
   void
-  RecordRecipe(const MTL_GRAPHICS_PIPELINE_DESC &desc, const replay::SamplerFacts &samplers) override {
-    replay::RecipeStore::getInstance().record(replay::RecipeOf(desc, samplers));
+  RecordRecipe(const MTL_GRAPHICS_PIPELINE_DESC &desc, const replay::SamplerFacts &samplers,
+               const replay::SamplerFacts &pixel_samplers) override {
+    replay::RecipeStore::getInstance().record(replay::RecipeOf(desc, samplers, pixel_samplers));
   }
 
   void
-  RecordRecipe(const MTL_COMPUTE_PIPELINE_DESC &desc) override {
-    replay::RecipeStore::getInstance().record(replay::RecipeOf(desc));
+  RecordRecipe(const MTL_COMPUTE_PIPELINE_DESC &desc, const replay::SamplerFacts &samplers) override {
+    replay::RecipeStore::getInstance().record(replay::RecipeOf(desc, samplers));
   }
 
   Device &GetMullionDevice() override { return device_; };

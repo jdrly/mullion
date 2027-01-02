@@ -24,7 +24,10 @@ getGlobalShaderFlag(MTLD3D11Device *pDevice) {
   static SM50_SHADER_FLAG shader_flag;
   static std::once_flag get_shader_flag_once;
   std::call_once(get_shader_flag_once, [=]() {
-    shader_flag = GPUShaderFlags(pDevice->GetMullionDevice().device());
+    // no Direct3D 11 sampler has a border the shaders emulate (Sampler::createSampler's border_color)
+    shader_flag = SM50_SHADER_FLAG(
+        GPUShaderFlags(pDevice->GetMullionDevice().device()) | SM50_SHADER_FLAG_NO_CUSTOM_BORDER
+    );
     if (!Config::getInstance().getOption<bool>("d3d11.sampleNaNToZero", true))
       shader_flag = SM50_SHADER_FLAG(shader_flag & ~SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO);
     if (Config::getInstance().getOption<bool>("d3d11.defuseFma", false))
@@ -37,12 +40,13 @@ template <typename Proc>
 class GeneralShaderCompileTask : public CompiledShader {
 public:
   GeneralShaderCompileTask(MTLD3D11Device *pDevice, ManagedShader shader,
-                           Proc &&proc, std::string func_name, const Sha1Digest& variant_digest)
+                           Proc &&proc, std::string func_name, const Sha1Digest& variant_digest,
+                           SM50_SHADER_FLAG flags)
       : CompiledShader(), proc(std::forward<Proc>(proc)), func_name(func_name), device_(pDevice),
         shader_(shader), variant_digest_(variant_digest) {
     sm50_common.type = SM50_SHADER_COMMON;
     sm50_common.metal_version = (SM50_SHADER_METAL_VERSION)pDevice->GetMullionDevice().metalVersion();
-    sm50_common.flags = getGlobalShaderFlag(pDevice);
+    sm50_common.flags = flags;
     sm50_common.simd_width = 0; // DXBC has no wave operations
     sm50_common.next = nullptr;
   }
@@ -132,8 +136,9 @@ template <>
 std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantVertex variant) {
+  auto flags = SM50_SHADER_FLAG(getGlobalShaderFlag(pDevice) | variant.unneeded_emulations);
   Sha1HashState h;
-  h.update(getGlobalShaderFlag(pDevice));
+  h.update(flags);
   h.update(variant.gs_passthrough);
   h.update(variant.rasterization_disabled);
   h.update(variant.clip_distance_varyings);
@@ -177,15 +182,16 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     return compile_result;
   };
   return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+      pDevice, shader, std::move(proc), func_name, variant_digest, flags);
 };
 
 template <>
 std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantPixel variant) {
+  auto flags = SM50_SHADER_FLAG(getGlobalShaderFlag(pDevice) | variant.unneeded_emulations);
   Sha1HashState h;
-  h.update(getGlobalShaderFlag(pDevice));
+  h.update(flags);
   h.update(variant.sample_mask);
   h.update(variant.unorm_output_reg_mask);
   h.update(variant.dual_source_blending);
@@ -203,16 +209,13 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.diamond_lines);
   h.update(variant.depth_bias);
   h.update(variant.blend);
-  h.update(variant.unneeded_emulations);
   auto variant_digest = h.final();
   std::string func_name = "ps_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
 
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
     SM50_SHADER_PSO_PIXEL_SHADER_DATA data{};
     data.type = SM50_SHADER_PSO_PIXEL_SHADER;
-    auto specialized_common = *common;
-    specialized_common.flags |= variant.unneeded_emulations;
-    data.next = &specialized_common;
+    data.next = common;
     data.sample_mask = variant.sample_mask;
     data.dual_source_blending = variant.dual_source_blending;
     data.disable_depth_output = variant.disable_depth_output;
@@ -254,15 +257,16 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     return compile_result;
   };
   return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+      pDevice, shader, std::move(proc), func_name, variant_digest, flags);
 };
 
 template <>
 std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
-                    ShaderVariantDefault) {
+                    ShaderVariantDefault variant) {
+  auto flags = SM50_SHADER_FLAG(getGlobalShaderFlag(pDevice) | variant.unneeded_emulations);
   Sha1HashState h;
-  h.update(getGlobalShaderFlag(pDevice));
+  h.update(flags);
   auto variant_digest = h.final();
   std::string func_name = "cs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
@@ -280,7 +284,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     return compile_result;
   };
   return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+      pDevice, shader, std::move(proc), func_name, variant_digest, flags);
 };
 
 // stream output's compilation argument, in front of `next`
@@ -314,8 +318,9 @@ template <>
 std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantTessellationVertexHull variant) {
+  auto flags = SM50_SHADER_FLAG(getGlobalShaderFlag(pDevice) | variant.unneeded_emulations);
   Sha1HashState h;
-  h.update(getGlobalShaderFlag(pDevice));
+  h.update(flags);
   h.update(variant.vertex_shader_handle->sha1());
   h.update(variant.index_buffer_format);
   h.update(variant.max_potential_tess_factor);
@@ -368,15 +373,16 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     return compile_result;
   };
   return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+      pDevice, shader, std::move(proc), func_name, variant_digest, flags);
 }
 
 template <>
 std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantTessellationDomain variant) {
+  auto flags = SM50_SHADER_FLAG(getGlobalShaderFlag(pDevice) | variant.unneeded_emulations);
   Sha1HashState h;
-  h.update(getGlobalShaderFlag(pDevice));
+  h.update(flags);
   h.update(variant.hull_shader_handle->sha1());
   h.update(variant.rasterization_disabled);
   h.update(variant.max_potential_tess_factor);
@@ -421,15 +427,16 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     return compile_result;
   };
   return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+      pDevice, shader, std::move(proc), func_name, variant_digest, flags);
 }
 
 template <>
 std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantGeometryVertex variant) {
+  auto flags = SM50_SHADER_FLAG(getGlobalShaderFlag(pDevice) | variant.unneeded_emulations);
   Sha1HashState h;
-  h.update(getGlobalShaderFlag(pDevice));
+  h.update(flags);
   if (variant.geometry_shader_handle)
     h.update(variant.geometry_shader_handle->sha1());
   h.update(variant.index_buffer_format);
@@ -483,15 +490,16 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     return compile_result;
   };
   return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+      pDevice, shader, std::move(proc), func_name, variant_digest, flags);
 }
 
 template <>
 std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantGeometry variant) {
+  auto flags = SM50_SHADER_FLAG(getGlobalShaderFlag(pDevice) | variant.unneeded_emulations);
   Sha1HashState h;
-  h.update(getGlobalShaderFlag(pDevice));
+  h.update(flags);
   h.update(variant.vertex_shader_handle->sha1());
   h.update(variant.strip_topology);
   hash_stream_output(h, variant.stream_output);
@@ -542,7 +550,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     return compile_result;
   };
   return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+      pDevice, shader, std::move(proc), func_name, variant_digest, flags);
 }
 
 } // namespace mullion

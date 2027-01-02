@@ -150,9 +150,10 @@ test('host_pass_bindings', executable('host_pass_bindings', ['pass_bindings.cpp'
 # (d3d11_subsample.hpp)
 test('host_subsample', executable('host_subsample', 'subsample.cpp', override_options : ['cpp_std=c++20'],
                                   native : true), suite : 'host')
-# which emulations a D3D11 pixel shader leaves out with the samplers bound to it (d3d11_sampler_emulation.hpp)
+# which emulations a D3D11 shader leaves out with the samplers bound to it (d3d11_sampler_emulation.hpp)
 test('host_sampler_emulation', executable('host_sampler_emulation', 'sampler_emulation.cpp',
-                                          include_directories : include_directories('../../src/airconv'),
+                                          include_directories : include_directories('../../src/airconv',
+                                                                                    '../../src/winemetal'),
                                           override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # which clears a render pass takes and what they wait for (ArgumentEncodingContext::checkEncoderRelation), and the order of
 # an encoder's commands (flushCommands), with the bridge faked as far as these call it: what else mullion_context.cpp

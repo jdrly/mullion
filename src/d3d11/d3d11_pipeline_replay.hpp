@@ -16,14 +16,15 @@ struct MULLION_PREWARM_PROGRESS;
 // pipelines and compute pipelines have one, those with a geometry, hull or domain shader or stream output don't
 namespace mullion::replay {
 
-// what the records below hold and mean
-constexpr uint32_t kRecipeSchema = 1;
+// what the records below hold and mean. a seed of another schema is refused, and the store's rows, which have their
+// sizes, are still read where they are of schema 1
+constexpr uint32_t kRecipeSchema = 2;
 
-// the samplers bound to the slots a pixel shader uses, as far as its emulations depend on them (kSamplerEmulations)
+// the samplers bound to the slots a shader uses, as far as its emulations depend on them (SamplerEmulation)
 struct SamplerFacts {
   uint32_t used = 0;  // the slots the shader used when it was drawn
   uint32_t bound = 0; // of those, the ones with a sampler
-  std::array<uint64_t, 16> metadata{}; // SM50_SAMPLER_METADATA's reduction, anisotropy and LOD bias, 0 without one
+  std::array<uint64_t, 16> metadata{}; // kSamplerFacts of SM50_SAMPLER_METADATA, 0 without one
   bool operator==(const SamplerFacts &) const = default;
 
   void bind(uint32_t slot, uint64_t sampler);
@@ -46,25 +47,30 @@ struct Recipe {
   uint32_t gs_passthrough = 0;
   bool depth_unorm24 = false, rasterization = false;
   bool centered_samples = false, single_raster_sample = false, paired_samples = false;
-  // which emulations the recording build could leave out, and which it did; and what it knew of the samplers
-  SM50_SHADER_FLAG known_emulations{}, unneeded_emulations{};
-  SamplerFacts samplers;
+  // which emulations the recording build could leave out, and which it did in `shader` and in `pixel`; and what it knew
+  // of their samplers
+  SM50_SHADER_FLAG known_emulations{}, unneeded_emulations{}, unneeded_pixel_emulations{};
+  SamplerFacts samplers, pixel_samplers;
 
   bool compute() const;
 };
 
-// the pipeline's recipe, none where it has no ordinary pipeline's description
-std::optional<Recipe> RecipeOf(const MTL_GRAPHICS_PIPELINE_DESC &desc, const SamplerFacts &samplers);
-Recipe RecipeOf(const MTL_COMPUTE_PIPELINE_DESC &desc);
+// the pipeline's recipe, none where it has no ordinary pipeline's description. `samplers` are the vertex or compute
+// shader's
+std::optional<Recipe>
+RecipeOf(const MTL_GRAPHICS_PIPELINE_DESC &desc, const SamplerFacts &samplers, const SamplerFacts &pixel_samplers);
+Recipe RecipeOf(const MTL_COMPUTE_PIPELINE_DESC &desc, const SamplerFacts &samplers);
 
-// the emulations a pixel shader leaves out in the recipe's pipeline, by this build's reflection of it. none where the
-// recipe doesn't know what this shader needs
-std::optional<SM50_SHADER_FLAG> UnneededEmulations(const Recipe &recipe, const MTL_SHADER_REFLECTION &ps);
+// the emulations that `shader` or `pixel` leaves out in the recipe's pipeline, by this build's reflection of it. none
+// where the recipe doesn't know what this shader needs
+std::optional<SM50_SHADER_FLAG>
+UnneededEmulations(const Recipe &recipe, const MTL_SHADER_REFLECTION &shader, bool pixel);
 
-// the description a draw of the recipe has, from the device's objects for its parts. false where UnneededEmulations
-// has none
+// the description a draw or dispatch of the recipe has, from the device's objects for its parts. false where
+// UnneededEmulations has none
 bool Describe(const Recipe &recipe, ManagedShader vertex, ManagedShader pixel, ManagedInputLayout layout,
               IMTLD3D11BlendState *blend, MTL_GRAPHICS_PIPELINE_DESC &desc);
+bool Describe(const Recipe &recipe, ManagedShader shader, MTL_COMPUTE_PIPELINE_DESC &desc);
 
 // the recipe's name: the SHA-256 of its record without the samplers, which don't make another pipeline
 Sha256Digest KeyOf(const Recipe &recipe);
@@ -118,9 +124,10 @@ public:
     virtual bool AddShader(const void *bytecode, const ShaderIdentity &shader) = 0;
     // the description of the recipe's pipeline: on the caller's thread, which holds the device
     virtual bool DescribeRecipe(const Recipe &recipe, MTL_GRAPHICS_PIPELINE_DESC &desc) = 0;
+    virtual bool DescribeRecipe(const Recipe &recipe, MTL_COMPUTE_PIPELINE_DESC &desc) = 0;
     // on a worker: makes and queues the pipeline, or finds it
     virtual ThreadpoolWork *BuildGraphics(MTL_GRAPHICS_PIPELINE_DESC &desc) = 0;
-    virtual ThreadpoolWork *BuildCompute(const ShaderIdentity &shader) = 0;
+    virtual ThreadpoolWork *BuildCompute(MTL_COMPUTE_PIPELINE_DESC &desc) = 0;
     // whether the pipeline, which is done, has a Metal pipeline
     virtual bool Succeeded(ThreadpoolWork *pipeline, bool compute) = 0;
     virtual void SubmitReplay(ThreadpoolWork *work) = 0;

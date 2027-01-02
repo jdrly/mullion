@@ -1,6 +1,5 @@
 #include "d3d11_pipeline_replay.hpp"
 #include "d3d11_prewarm.hpp"
-#include "d3d11_sampler_emulation.hpp"
 #include "mullion_shader_cache.hpp"
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
 #include "log/log.hpp"
@@ -27,8 +26,9 @@ constexpr uint32_t kNone = ~0u;
 constexpr uint32_t kMaxElements = D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT;
 
 // a record's bit for each of kSamplerEmulations, whose own values belong to one AIRCONV_VERSION
-constexpr SM50_SHADER_FLAG kEmulationBits[] = {SM50_SHADER_FLAG_NO_MINMAX_FILTER, SM50_SHADER_FLAG_NO_ANISO_BIAS};
-static_assert((kEmulationBits[0] | kEmulationBits[1]) == kSamplerEmulations);
+constexpr SM50_SHADER_FLAG kEmulationBits[] = {SM50_SHADER_FLAG_NO_MINMAX_FILTER, SM50_SHADER_FLAG_NO_ANISO_BIAS,
+                                               SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO};
+static_assert((kEmulationBits[0] | kEmulationBits[1] | kEmulationBits[2]) == kSamplerEmulations);
 
 constexpr uint64_t
 Field(unsigned shift, unsigned bits) {
@@ -37,6 +37,11 @@ Field(unsigned shift, unsigned bits) {
 constexpr uint64_t kReduction = Field(SM50_SAMPLER_METADATA_REDUCTION, SM50_SAMPLER_METADATA_REDUCTION_BITS);
 constexpr uint64_t kAnisotropy = Field(SM50_SAMPLER_METADATA_ANISOTROPY, SM50_SAMPLER_METADATA_ANISOTROPY_BITS);
 constexpr uint64_t kBias = Field(0, 16);
+constexpr uint64_t kCompare =
+    Field(SM50_SAMPLER_METADATA_COMPARE, SM50_SAMPLER_METADATA_ADDRESS - SM50_SAMPLER_METADATA_COMPARE);
+static_assert(SM50_SAMPLER_METADATA_MAG_LINEAR == SM50_SAMPLER_METADATA_MIN_LINEAR + 1);
+constexpr uint64_t kLinear = Field(SM50_SAMPLER_METADATA_MIN_LINEAR, 2);
+constexpr uint64_t kSamplerFacts = kReduction | kAnisotropy | kBias | kCompare | kLinear;
 
 struct Writer {
   std::string bytes;
@@ -275,9 +280,9 @@ ReadBlend(Reader &r) {
   return blend;
 }
 
-uint32_t
+uint16_t
 EmulationBits(SM50_SHADER_FLAG flags) {
-  uint32_t bits = 0;
+  uint16_t bits = 0;
   for (uint32_t i = 0; i < std::size(kEmulationBits); i++)
     bits |= flags & kEmulationBits[i] ? 1u << i : 0;
   return bits;
@@ -285,11 +290,47 @@ EmulationBits(SM50_SHADER_FLAG flags) {
 
 SM50_SHADER_FLAG
 ReadEmulations(Reader &r) {
-  uint32_t bits = r.u32(), flags = 0;
+  uint32_t bits = r.u16(), flags = 0;
   r.ok &= bits < 1u << std::size(kEmulationBits);
   for (uint32_t i = 0; i < std::size(kEmulationBits); i++)
     flags |= bits >> i & 1 ? uint32_t(kEmulationBits[i]) : 0;
   return SM50_SHADER_FLAG(flags);
+}
+
+// a sampler's first byte has its reduction, its comparison function and which of its filters are linear
+constexpr unsigned kCompareShift = 2, kLinearShift = 5;
+
+void
+WriteSamplers(Writer &w, const SamplerFacts &samplers) {
+  w.u32(samplers.used);
+  w.u32(samplers.bound);
+  for (auto metadata : samplers.metadata) {
+    w.u8(uint8_t((metadata & kReduction) >> SM50_SAMPLER_METADATA_REDUCTION |
+                 (metadata & kCompare) >> SM50_SAMPLER_METADATA_COMPARE << kCompareShift |
+                 (metadata & kLinear) >> SM50_SAMPLER_METADATA_MIN_LINEAR << kLinearShift));
+    w.u8(uint8_t((metadata & kAnisotropy) >> SM50_SAMPLER_METADATA_ANISOTROPY));
+    w.u16(uint16_t(metadata & kBias));
+  }
+}
+
+SamplerFacts
+ReadSamplers(Reader &r) {
+  SamplerFacts samplers;
+  samplers.used = r.u32();
+  samplers.bound = r.u32();
+  for (uint32_t slot = 0; slot < samplers.metadata.size(); slot++) {
+    uint64_t kind = r.u8(), anisotropy = r.u8(), bias = r.u16();
+    uint64_t reduction = kind & ((1u << kCompareShift) - 1);
+    samplers.metadata[slot] = reduction << SM50_SAMPLER_METADATA_REDUCTION |
+                              (kind << (SM50_SAMPLER_METADATA_COMPARE - kCompareShift) & kCompare) |
+                              (kind << (SM50_SAMPLER_METADATA_MIN_LINEAR - kLinearShift) & kLinear) |
+                              anisotropy << SM50_SAMPLER_METADATA_ANISOTROPY | bias;
+    r.ok &= kind < 1u << (kLinearShift + 2) && reduction <= SM50_SAMPLER_REDUCTION_MAXIMUM &&
+            anisotropy < 1u << SM50_SAMPLER_METADATA_ANISOTROPY_BITS &&
+            (!samplers.metadata[slot] || samplers.bound >> slot & 1);
+  }
+  r.ok &= samplers.used <= UINT16_MAX && !(samplers.bound & ~samplers.used);
+  return samplers;
 }
 
 // a recipe's own fields. its name is made of the record up to `samplers`
@@ -315,16 +356,13 @@ WriteRecipe(const Recipe &recipe, auto &&part) {
   for (bool field : {recipe.depth_unorm24, recipe.rasterization, recipe.centered_samples, recipe.single_raster_sample,
                      recipe.paired_samples})
     w.u8(field);
-  w.u32(EmulationBits(recipe.known_emulations));
-  w.u32(EmulationBits(recipe.unneeded_emulations));
+  w.u16(EmulationBits(recipe.known_emulations));
+  w.u16(0);
+  w.u16(EmulationBits(recipe.unneeded_pixel_emulations));
+  w.u16(EmulationBits(recipe.unneeded_emulations));
   size_t samplers = w.bytes.size();
-  w.u32(recipe.samplers.used);
-  w.u32(recipe.samplers.bound);
-  for (auto metadata : recipe.samplers.metadata) {
-    w.u8(uint8_t((metadata & kReduction) >> SM50_SAMPLER_METADATA_REDUCTION));
-    w.u8(uint8_t((metadata & kAnisotropy) >> SM50_SAMPLER_METADATA_ANISOTROPY));
-    w.u16(uint16_t(metadata & kBias));
-  }
+  WriteSamplers(w, recipe.pixel_samplers);
+  WriteSamplers(w, recipe.samplers);
   return {std::move(w.bytes), samplers};
 }
 
@@ -367,25 +405,23 @@ ReadRecipe(Reader &r, const Parts &parts, auto &&part) {
                      &recipe.single_raster_sample, &recipe.paired_samples})
     *field = r.flag();
   recipe.known_emulations = ReadEmulations(r);
+  r.ok &= !r.u16();
+  recipe.unneeded_pixel_emulations = ReadEmulations(r);
   recipe.unneeded_emulations = ReadEmulations(r);
-  auto &samplers = recipe.samplers;
-  samplers.used = r.u32();
-  samplers.bound = r.u32();
-  for (uint32_t slot = 0; slot < samplers.metadata.size(); slot++) {
-    uint64_t reduction = r.u8(), anisotropy = r.u8(), bias = r.u16();
-    samplers.metadata[slot] =
-        reduction << SM50_SAMPLER_METADATA_REDUCTION | anisotropy << SM50_SAMPLER_METADATA_ANISOTROPY | bias;
-    r.ok &= reduction <= SM50_SAMPLER_REDUCTION_MAXIMUM && anisotropy < 1u << SM50_SAMPLER_METADATA_ANISOTROPY_BITS &&
-            (!samplers.metadata[slot] || samplers.bound >> slot & 1);
-  }
-  r.ok &= samplers.used <= UINT16_MAX && !(samplers.bound & ~samplers.used) &&
-          !(recipe.unneeded_emulations & ~recipe.known_emulations);
+  recipe.pixel_samplers = ReadSamplers(r);
+  // schema 1 ends here: its builds gave only pixel shaders variants, and kept nothing of the other samplers
+  if (!r.bytes.empty())
+    recipe.samplers = ReadSamplers(r);
+  r.ok &= !((recipe.unneeded_emulations | recipe.unneeded_pixel_emulations) & ~recipe.known_emulations);
   if (!r.ok)
     return recipe;
   if (kind == 1) {
-    // nothing but its shader
+    // nothing but its shader and that one's samplers
     Recipe alone;
     alone.shader = recipe.shader;
+    alone.known_emulations = recipe.known_emulations;
+    alone.unneeded_emulations = recipe.unneeded_emulations;
+    alone.samplers = recipe.samplers;
     auto none = [](Writer &, Table, const std::string &) {};
     r.ok = recipe.compute() && pixel == kNone && layout == kNone &&
            WriteRecipe(recipe, none).bytes == WriteRecipe(alone, none).bytes;
@@ -429,7 +465,7 @@ SamplerFacts::bind(uint32_t slot, uint64_t sampler) {
   if (slot >= metadata.size() || !(used >> slot & 1))
     return;
   bound |= 1u << slot;
-  metadata[slot] = sampler & (kReduction | kAnisotropy | kBias);
+  metadata[slot] = sampler & kSamplerFacts;
 }
 
 Sha256Digest
@@ -590,7 +626,7 @@ ReadSeed(std::string_view seed, const Sha256Digest &sha256) {
 }
 
 std::optional<Recipe>
-RecipeOf(const MTL_GRAPHICS_PIPELINE_DESC &desc, const SamplerFacts &samplers) {
+RecipeOf(const MTL_GRAPHICS_PIPELINE_DESC &desc, const SamplerFacts &samplers, const SamplerFacts &pixel_samplers) {
   if (!desc.VertexShader || !desc.BlendState || desc.HullShader || desc.DomainShader || desc.GeometryShader ||
       desc.SOLayout || desc.GSStripTopology || desc.GSPassthrough != ~0u || desc.InputPrimitive || desc.PassThrough ||
       desc.QuadLines || desc.DiamondLines || desc.DepthBias || desc.ForcedSamples || desc.PipelineStatistics ||
@@ -624,39 +660,52 @@ RecipeOf(const MTL_GRAPHICS_PIPELINE_DESC &desc, const SamplerFacts &samplers) {
   recipe.single_raster_sample = desc.SingleRasterSample;
   recipe.paired_samples = desc.PairedSamples;
   recipe.known_emulations = kSamplerEmulations;
-  recipe.unneeded_emulations = desc.UnneededSamplerEmulations;
+  recipe.unneeded_emulations = desc.UnneededVertexEmulations;
+  recipe.unneeded_pixel_emulations = desc.UnneededPixelEmulations;
   recipe.samplers = samplers;
+  recipe.pixel_samplers = pixel_samplers;
   return recipe;
 }
 
 Recipe
-RecipeOf(const MTL_COMPUTE_PIPELINE_DESC &desc) {
+RecipeOf(const MTL_COMPUTE_PIPELINE_DESC &desc, const SamplerFacts &samplers) {
   Recipe recipe;
   recipe.shader = desc.ComputeShader->identity();
+  recipe.known_emulations = kSamplerEmulations;
+  recipe.unneeded_emulations = desc.UnneededEmulations;
+  recipe.samplers = samplers;
   return recipe;
 }
 
 std::optional<SM50_SHADER_FLAG>
-UnneededEmulations(const Recipe &recipe, const MTL_SHADER_REFLECTION &ps) {
-  // a sampler that needs every emulation its slot can need
-  constexpr uint64_t any = kReduction | kAnisotropy | kBias;
-  uint32_t needed = 0;
-  for (auto emulation : kEmulationBits)
-    for (uint32_t slot = 0; slot < recipe.samplers.metadata.size(); slot++) {
-      if (recipe.known_emulations & emulation && recipe.samplers.used >> slot & 1)
-        needed |= NeededSamplerEmulations(ps, slot, recipe.samplers.metadata[slot]) & emulation;
-      else if (NeededSamplerEmulations(ps, slot, any) & emulation)
-        return {};
+UnneededEmulations(const Recipe &recipe, const MTL_SHADER_REFLECTION &shader, bool pixel) {
+  auto &samplers = pixel ? recipe.pixel_samplers : recipe.samplers;
+  // with `unknown` for the samplers the recipe says nothing of
+  auto unneeded = [&](uint64_t unknown) {
+    uint32_t flags = 0;
+    for (auto emulation : kEmulationBits) {
+      SamplerEmulation bound;
+      for (uint32_t slot = 0; slot < samplers.metadata.size(); slot++)
+        bound.bind(slot, recipe.known_emulations & emulation && samplers.used >> slot & 1 ? samplers.metadata[slot]
+                                                                                           : unknown);
+      flags |= bound.unneeded(shader, pixel) & emulation;
     }
-  return SM50_SHADER_FLAG(kSamplerEmulations & ~needed);
+    return SM50_SHADER_FLAG(flags);
+  };
+  // one that needs every emulation its slot can need
+  constexpr uint64_t any =
+      kReduction | kAnisotropy | kBias | uint64_t(WMTCompareFunctionEqual) << SM50_SAMPLER_METADATA_COMPARE;
+  auto flags = unneeded(0);
+  return flags == unneeded(any) ? std::optional(flags) : std::nullopt;
 }
 
 bool
 Describe(const Recipe &recipe, ManagedShader vertex, ManagedShader pixel, ManagedInputLayout layout,
          IMTLD3D11BlendState *blend, MTL_GRAPHICS_PIPELINE_DESC &desc) {
   // a draw without a pixel shader leaves out every emulation
-  auto unneeded = pixel ? UnneededEmulations(recipe, pixel->reflection()) : kSamplerEmulations;
-  if (!unneeded)
+  auto unneeded = UnneededEmulations(recipe, vertex->reflection(), false);
+  auto unneeded_pixel = pixel ? UnneededEmulations(recipe, pixel->reflection(), true) : kSamplerEmulations;
+  if (!unneeded || !unneeded_pixel)
     return false;
   desc = {};
   desc.VertexShader = vertex;
@@ -678,8 +727,18 @@ Describe(const Recipe &recipe, ManagedShader vertex, ManagedShader pixel, Manage
   desc.PairedSamples = recipe.paired_samples;
   desc.ClipDistances = recipe.clip_distances;
   desc.GSPassthrough = recipe.gs_passthrough;
-  desc.UnneededSamplerEmulations = *unneeded;
+  desc.UnneededVertexEmulations = *unneeded;
+  desc.UnneededGeometryEmulations = kSamplerEmulations;
+  desc.UnneededPixelEmulations = *unneeded_pixel;
   return true;
+}
+
+bool
+Describe(const Recipe &recipe, ManagedShader shader, MTL_COMPUTE_PIPELINE_DESC &desc) {
+  auto unneeded = UnneededEmulations(recipe, shader->reflection(), false);
+  if (unneeded)
+    desc = {shader, *unneeded};
+  return bool(unneeded);
 }
 
 RecipeStore &
@@ -728,15 +787,16 @@ RecipeStore::flush() {
 // one recipe's way through the scheduler: its first run makes the pipeline and waits for it, its second counts it
 class PipelineReplay::Task final : public ThreadpoolWork {
 public:
-  Task(PipelineReplay &replay, Entry &entry, size_t number, const MTL_GRAPHICS_PIPELINE_DESC &desc)
-      : replay_(replay), entry_(entry), number_(number), desc_(desc) {}
+  Task(PipelineReplay &replay, Entry &entry, size_t number, const MTL_GRAPHICS_PIPELINE_DESC &desc,
+       const MTL_COMPUTE_PIPELINE_DESC &compute)
+      : replay_(replay), entry_(entry), number_(number), desc_(desc), compute_(compute) {}
 
   ThreadpoolWork *
   RunThreadpoolWork() override {
     auto &builder = replay_.builder_;
     bool compute = entry_.recipe.compute(), cancelled = false;
     if (!pipeline_ && !(cancelled = number_ < replay_.cancelled_.load())) {
-      pipeline_ = compute ? builder.BuildCompute(entry_.recipe.shader) : builder.BuildGraphics(desc_);
+      pipeline_ = compute ? builder.BuildCompute(compute_) : builder.BuildGraphics(desc_);
       return pipeline_;
     }
     bool built = !cancelled && builder.Succeeded(pipeline_, compute);
@@ -761,6 +821,7 @@ private:
   Entry &entry_;
   const size_t number_;
   MTL_GRAPHICS_PIPELINE_DESC desc_;
+  MTL_COMPUTE_PIPELINE_DESC compute_;
   ThreadpoolWork *pipeline_ = nullptr;
   std::atomic_bool done_ = false;
 };
@@ -833,7 +894,8 @@ PipelineReplay::Enqueue() {
         (recipe.pixel && !builder_.HasShader(*recipe.pixel)))
       continue;
     MTL_GRAPHICS_PIPELINE_DESC desc{};
-    if (!recipe.compute() && !builder_.DescribeRecipe(recipe, desc)) {
+    MTL_COMPUTE_PIPELINE_DESC compute{};
+    if (!(recipe.compute() ? builder_.DescribeRecipe(recipe, compute) : builder_.DescribeRecipe(recipe, desc))) {
       entry.state = State::Finished;
       skipped_++;
       continue;
@@ -841,7 +903,9 @@ PipelineReplay::Enqueue() {
     entry.state = State::Queued;
     pending_++;
     queued++;
-    builder_.SubmitReplay(tasks_.emplace_back(std::make_unique<Task>(*this, entry, tasks_.size(), desc)).get());
+    builder_.SubmitReplay(
+        tasks_.emplace_back(std::make_unique<Task>(*this, entry, tasks_.size(), desc, compute)).get()
+    );
   }
   return queued;
 }
