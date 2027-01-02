@@ -1,0 +1,11 @@
+# an output does not take its resource out of the slots that read it
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -3469,7 +3469,6 @@
+     for (auto it = SRVs.hazard_begin(); it != SRVs.hazard_end(); it++) {
+       const auto & [Slot, Bound] = *it;
+       if (CheckOverlap(Bound.SRV.ptr(), pViewOrBuffer)) {
+-        SRVs.unbind(Slot);
+         hazard = true;
+       }
+     }

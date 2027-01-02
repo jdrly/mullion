@@ -1,10 +1,12 @@
 #pragma once
 // the database of D3D11 pipeline recipes (d3d11_pipeline_replay.hpp), recipes_d3d11.db in the shader cache's folder.
 // only SQLite here, so the host test builds it without a Mac. a store is used by one thread at a time (cache.c)
+#include <errno.h>
 #include <sqlite3.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -23,7 +25,9 @@ struct recipe_row {
 };
 
 struct recipe_store {
-  sqlite3 *db;
+  char *path;
+  sqlite3 *db;  // NULL until something is read or written
+  bool refused; // it couldn't be opened, which isn't tried again
   sqlite3_stmt *insert[kRecipeTables];
   int64_t session; // this process's number in the sessions table, 0 until its first recipe
 };
@@ -45,27 +49,65 @@ recipe_store_number(struct recipe_store *store, const char *sql) {
   return number;
 }
 
+// the store at `path`, whose file the first batch makes: a process that has nothing to store leaves none
+static void
+recipe_store_init(struct recipe_store *store, const char *path) {
+  memset(store, 0, sizeof(*store));
+  store->path = strdup(path);
+}
+
+static void
+recipe_store_disconnect(struct recipe_store *store) {
+  for (int i = 0; i < kRecipeTables; i++) {
+    sqlite3_finalize(store->insert[i]);
+    store->insert[i] = NULL;
+  }
+  sqlite3_close(store->db);
+  store->db = NULL;
+}
+
 static void
 recipe_store_close(struct recipe_store *store) {
-  for (int i = 0; i < kRecipeTables; i++)
-    sqlite3_finalize(store->insert[i]);
-  sqlite3_close(store->db);
+  recipe_store_disconnect(store);
+  free(store->path);
   memset(store, 0, sizeof(*store));
 }
 
-// false when the file can't be opened, is no database, or is of a newer schema, which is left as it is
+// where SQLite can't switch a file to WAL mode, it gives the mode the file stays in, and no error. and it has no
+// process that finds another one switching wait, whatever the busy timeout: this does, for 2 seconds
 static bool
-recipe_store_open(struct recipe_store *store, const char *path) {
-  memset(store, 0, sizeof(*store));
-  if (sqlite3_open_v2(path, &store->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL) !=
-      SQLITE_OK) {
-    recipe_store_close(store);
+recipe_store_wal(struct recipe_store *store) {
+  int rc = SQLITE_BUSY;
+  bool wal = false;
+  for (int i = 0; rc == SQLITE_BUSY && i < 200; i++) {
+    sqlite3_stmt *stmt = NULL;
+    if (i)
+      sqlite3_sleep(10);
+    rc = sqlite3_prepare_v2(store->db, "PRAGMA journal_mode=WAL;", -1, &stmt, NULL);
+    if (rc == SQLITE_OK)
+      rc = sqlite3_step(stmt);
+    wal = rc == SQLITE_ROW && !sqlite3_stricmp((const char *)sqlite3_column_text(stmt, 0), "wal");
+    sqlite3_finalize(stmt);
+  }
+  return wal;
+}
+
+// false when the file can't be opened, is no database, has no WAL mode, or is of a newer schema, which is left as it is
+static bool
+recipe_store_open(struct recipe_store *store) {
+  if (store->db || store->refused)
+    return !store->refused;
+  int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX;
+  if (sqlite3_open_v2(store->path, &store->db, flags, NULL) != SQLITE_OK) {
+    recipe_store_disconnect(store);
+    store->refused = true;
     return false;
   }
+  bool ok = recipe_store_wal(store);
   // another process of the game can be writing
   sqlite3_busy_timeout(store->db, 2000);
   // the lock before the version is read: of two processes that find no tables, one makes them
-  bool ok = recipe_store_exec(store, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; BEGIN IMMEDIATE;");
+  ok = ok && recipe_store_exec(store, "PRAGMA synchronous=NORMAL; BEGIN IMMEDIATE;");
   int64_t schema = ok ? recipe_store_number(store, "PRAGMA user_version;") : -1;
   if (schema == 0)
     ok = recipe_store_exec(
@@ -94,7 +136,8 @@ recipe_store_open(struct recipe_store *store, const char *path) {
     ok = sqlite3_prepare_v2(store->db, sql, -1, &store->insert[i], NULL) == SQLITE_OK;
   }
   if (!ok)
-    recipe_store_close(store);
+    recipe_store_disconnect(store);
+  store->refused = !ok;
   return ok;
 }
 
@@ -113,10 +156,10 @@ recipe_store_insert(struct recipe_store *store, const struct recipe_row *row, co
   return ok;
 }
 
-// stores a batch whole or not at all. its recipes were first drawn `use_ms` after the process opened the store
+// stores a batch whole or not at all. its recipes were first drawn `use_ms` after the process asked for the store
 static bool
 recipe_store_merge(struct recipe_store *store, const void *batch, size_t size, int64_t use_ms) {
-  if (!recipe_store_exec(store, "BEGIN IMMEDIATE;"))
+  if (!recipe_store_open(store) || !recipe_store_exec(store, "BEGIN IMMEDIATE;"))
     return false;
   int64_t session = store->session;
   if (!session && recipe_store_exec(store, "INSERT INTO sessions(started) VALUES(strftime('%s', 'now'));"))
@@ -141,11 +184,14 @@ recipe_store_merge(struct recipe_store *store, const void *batch, size_t size, i
 }
 
 // gives every row to `append`, as a batch has them: the recipes used in the most sessions first, then the latest used,
-// then those a session needs first. of one moment, whatever another process writes meanwhile
+// then those a session needs first. of one moment, whatever another process writes meanwhile. no row where there is no
+// file, which it doesn't make
 static bool
 recipe_store_load(struct recipe_store *store, void (*append)(void *context, const void *bytes, size_t size),
                   void *context) {
-  if (!recipe_store_exec(store, "BEGIN;"))
+  if (!store->db && access(store->path, F_OK) && errno == ENOENT)
+    return true;
+  if (!recipe_store_open(store) || !recipe_store_exec(store, "BEGIN;"))
     return false;
   bool ok = true;
   for (uint32_t i = 0; ok && i < kRecipeTables; i++) {

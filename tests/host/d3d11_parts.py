@@ -41,9 +41,9 @@ parts = {
     + [
         member(context, name)
         for name in (
-            "FindFragmentAccess", "ClearFragmentAccess", "IsInPass", "RaiseToPass", "UsedInPass", "WrittenInPass",
-            "HoistedUpdate", "HoistedCopy", "AddPrelude", "RecentSlot", "EachStageResource", "PreRasterAfterFragment",
-            "RecordStageAccess",
+            "FindFragmentAccess", "ClearFragmentAccess", "PassesOf", "IsInPass", "RaiseToPass", "UsedInPass",
+            "WrittenInPass", "HoistedUpdate", "HoistedCopy", "AddPrelude", "RecentSlot", "EachStageResource",
+            "PreRasterAfterFragment", "RecordStageAccess",
         )
     ],
     "RENAMED_COPIES": [
@@ -66,7 +66,7 @@ parts = {
     "SOURCE_RENDERED": [one("source_rendered", r"\.source_rendered = ([^\n]*),\n", context)],
     "ORDINARY_PIPELINE": [
         member(context, name)
-        for name in ("UnneededSamplerEmulations", "PixelSamplerFacts", "FinalizeCurrentRenderPipeline")
+        for name in ("UnneededSamplerEmulations", "BoundSamplerFacts", "FinalizeCurrentRenderPipeline")
     ],
     "BLEND_STATE": [member(states, "PipelineHash"), member(states, "PipelineEqual")],
     "BLEND_STATE_WORDS": [region(states, "    for (unsigned i = 0; i < 8; i++) {\n      auto &t = desc_",

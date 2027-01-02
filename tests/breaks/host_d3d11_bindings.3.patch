@@ -1,0 +1,12 @@
+# an update is taken for the same as the last when its first constant is
+--- a/src/d3d11/d3d11_constant_ring.hpp
++++ b/src/d3d11/d3d11_constant_ring.hpp
+@@ -80,7 +80,7 @@
+     const uint32_t length = buffer->constants_length_;
+     const uint64_t seq = queue_.CurrentSeqId();
+     auto row = Find(buffer);
+-    if (row && row->written == seq && length <= kCompared && !std::memcmp(row->Contents(), data, length))
++    if (row && row->written == seq && length <= kCompared && !std::memcmp(row->Contents(), data, 16))
+       return Update::Same;
+     if ((blocks_.empty() || blocks_.back().used + length > kBlock) && !NextBlock()) {
+       if (row)

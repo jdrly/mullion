@@ -6,45 +6,43 @@
 
 namespace mullion {
 
-void d3d11_device_mutex::lock() {
-  if (!protected_)
-    return;
-  uint32_t tid = mullion::this_thread::get_id();
-  uint32_t expected = 0;
-  while(!owner_.compare_exchange_weak(expected, tid, std::memory_order_acquire)) {
-    if (unlikely(expected == tid))
-      break;
+void d3d11_device_mutex::lock_slow() {
+  const uint32_t tid = mullion::this_thread::get_id();
+  // what the last owner did is there for this thread however it gets in, also when that turned the protection off
+  uint64_t state = state_.load(std::memory_order_acquire);
+  while (state & kProtected) {
+    const uint32_t owner = uint32_t(state);
+    if (!owner || owner == tid) {
+      if (state_.compare_exchange_weak(state, (state + kOnce) | tid, std::memory_order_acquire))
+        return;
+      continue;
+    }
     // better to spin here
-    while (owner_.load(std::memory_order_relaxed)) {
 #if defined(MULLION_ARCH_X86)
-      _mm_pause();
+    _mm_pause();
 #elif defined(MULLION_ARCH_ARM64)
-      __asm__ __volatile__("yield");
+    __asm__ __volatile__("yield");
 #else
 // do nothing
 #endif
-    }
-    expected = 0;
+    state = state_.load(std::memory_order_acquire);
   }
-  counter_++;
 }
-void d3d11_device_mutex::unlock() noexcept {
-  if (!protected_)
-    return;
-  counter_--;
-  if (likely(counter_ == 0))
-    owner_.store(0, std::memory_order_release);
+void d3d11_device_mutex::unlock_slow() noexcept {
+  const uint32_t tid = mullion::this_thread::get_id();
+  uint64_t state = state_.load(std::memory_order_relaxed);
+  // a thread that locked without protection, or before it was last turned off, holds nothing: the lock may be another's
+  while (uint32_t(state) == tid) {
+    const uint64_t left = state - kOnce;
+    if (state_.compare_exchange_weak(state, left == (kProtected | tid) ? kProtected : left, std::memory_order_release,
+                                     std::memory_order_relaxed))
+      return;
+  }
 }
 
 bool d3d11_device_mutex::set_protected(bool Protected) {
-  bool ret = protected_;
-  protected_ = Protected;
-  if (ret && !Protected) {
-    counter_ = 0;
-    owner_.store(0, std::memory_order_release);
-  }
-  return ret;
+  const uint64_t before = Protected ? state_.fetch_or(kProtected) : state_.exchange(0);
+  return before & kProtected;
 }
-bool d3d11_device_mutex::get_protected() { return protected_; }
 
 }; // namespace mullion

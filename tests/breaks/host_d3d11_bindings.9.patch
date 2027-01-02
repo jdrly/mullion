@@ -1,0 +1,12 @@
+# only the first chunk that reads a resource holds a reference to it
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4719,7 +4719,7 @@
+   void
+   KeepResource(D3D11ResourceCommon *resource) {
+     if constexpr (!kDeferred)
+-      if (auto seq = ctx_state.cmd_queue.CurrentSeqId(); std::exchange(resource->kept_in_chunk_, seq) == seq)
++      if (auto seq = ctx_state.cmd_queue.CurrentSeqId(); std::exchange(resource->kept_in_chunk_, seq))
+         return;
+     EmitST([buffer = resource->buffer(), texture = resource->texture()](ArgumentEncodingContext &) {});
+   }

@@ -1,0 +1,11 @@
+# a copy into a constant buffer leaves its older contents in the ring, where draws go on reading them
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5334,7 +5334,6 @@
+          (DstX % dst_desc.StructureByteStride ||
+           (SrcBox.right - SrcBox.left) % dst_desc.StructureByteStride)))
+       return;
+-    SettleConstants(GetResourceCommon(pDstResource));
+     SettleConstants(GetResourceCommon(pSrcResource));
+     if (auto staging_dst = GetStagingResource(pDstResource, DstSubresource)) {
+       if (auto staging_src = GetStagingResource(pSrcResource, SrcSubresource)) {

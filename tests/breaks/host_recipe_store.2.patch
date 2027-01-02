@@ -1,0 +1,12 @@
+# a store that SQLite leaves out of WAL mode is used all the same
+--- a/src/winemetal/unix/mullion_recipes.h
++++ b/src/winemetal/unix/mullion_recipes.h
+@@ -89,7 +89,7 @@
+     wal = rc == SQLITE_ROW && !sqlite3_stricmp((const char *)sqlite3_column_text(stmt, 0), "wal");
+     sqlite3_finalize(stmt);
+   }
+-  return wal;
++  return wal || rc == SQLITE_ROW;
+ }
+ 
+ // false when the file can't be opened, is no database, has no WAL mode, or is of a newer schema, which is left as it is

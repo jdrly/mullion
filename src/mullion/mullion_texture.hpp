@@ -60,7 +60,8 @@ struct TextureViewDescriptor {
 struct TextureViewKey {
   union {
     struct {
-      uint64_t index       : 28;
+      uint64_t index       : 27;
+      uint64_t array_type  : 1; // as Metal has it: 1DArray, 2DArray, CubeArray and 2DMultisampleArray
       uint64_t mip_count   : 4;
       uint64_t mip_start   : 4;
       uint64_t array_start : 12;
@@ -79,6 +80,7 @@ struct TextureViewKey {
     mip_end = descriptor.firstMiplevel + descriptor.miplevelCount;
     array_end = descriptor.firstArraySlice + descriptor.arraySize;
     mip_count = total_mip_count;
+    array_type = 0b0101001010 >> uint32_t(descriptor.type) & 1;
     this->index = index;
   }
   TextureViewKey(uint64_t impl) {
@@ -384,7 +386,11 @@ public:
   TextureView &view(TextureViewKey key);
   TextureView &view(TextureViewKey key, TextureAllocation *allocation);
 
-  TextureViewKey checkViewUseArray(TextureViewKey key, bool isArray);
+  // the view a shader that declares an array, or none, reads through
+  TextureViewKey
+  checkViewUseArray(TextureViewKey key, bool isArray) {
+    return likely(key.array_type == isArray) ? key : viewOfOtherArrayness(key);
+  }
   TextureViewKey checkViewUseFormat(TextureViewKey key, WMTPixelFormat format);
 
   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);
@@ -399,6 +405,7 @@ public:
   );
 
 private:
+  TextureViewKey viewOfOtherArrayness(TextureViewKey key);
   void prepareAllocationViews(TextureAllocation* allocation);
   // a view in another layout than the texture's own, not its sRGB twin, needs Metal's format view
   bool castsLayout(WMTPixelFormat format) const;

@@ -1,0 +1,16 @@
+# a sampler that needs an emulation the others did not leaves the draw the shader without it
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5151,12 +5151,6 @@
+         // BIND NULL
+         ShaderStage.Samplers.unbind(Slot);
+       }
+-    }
+-    if (were_unneeded && *were_unneeded != UnneededSamplerEmulations<Stage>()) {
+-      if constexpr (Stage == PipelineStage::Compute)
+-        InvalidateComputePipeline();
+-      else
+-        InvalidateRenderPipeline();
+     }
+   }
+ 

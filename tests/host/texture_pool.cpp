@@ -96,6 +96,31 @@ Views() {
   }
 }
 
+// a shader that declares an array, or none, gets a view of that type, which is the bound view where that is one
+static void
+ArrayViews() {
+  Fixture f;
+  auto info = f.Info();
+  info.type = WMTTextureType2DArray;
+  info.array_length = 6;
+  auto texture = f.Create(info);
+  EXPECT(texture->checkViewUseArray(texture->fullView, true) == texture->fullView);
+  for (auto [single, array] : {std::pair(WMTTextureType1D, WMTTextureType1DArray),
+                               std::pair(WMTTextureType2D, WMTTextureType2DArray),
+                               std::pair(WMTTextureType2DMultisample, WMTTextureType2DMultisampleArray),
+                               std::pair(WMTTextureTypeCube, WMTTextureTypeCubeArray)}) {
+    auto bound = texture->createView(
+        {.format = WMTPixelFormatBGRA8Unorm, .type = single, .arraySize = single == WMTTextureTypeCube ? 6u : 1u}
+    );
+    EXPECT(texture->checkViewUseArray(bound, false) == bound);
+    auto other = texture->checkViewUseArray(bound, true);
+    EXPECT(texture->textureType(other) == array && texture->checkViewUseArray(other, true) == other);
+    EXPECT(texture->checkViewUseArray(other, false) == bound);
+  }
+  auto volume = texture->createView({.format = WMTPixelFormatBGRA8Unorm, .type = WMTTextureType3D});
+  EXPECT(texture->checkViewUseArray(volume, false) == volume);
+}
+
 // the longest parked makes room, and leaves the set at a commit; one larger than the pool is never kept
 static void
 Cap() {
@@ -250,6 +275,7 @@ main() {
   Descriptions();
   Uploads();
   Views();
+  ArrayViews();
   Cap();
   Age();
   Pressure();

@@ -414,8 +414,8 @@ writes(void) {
 @end
 
 @interface RecipeJournal () {
-  struct recipe_store _store; // used on the writes' queue only, once it is open
-  uint64_t _opened;
+  struct recipe_store _store; // used on the writes' queue only
+  uint64_t _created;
   bool _failed; // a batch since the last flush, on the queue
 }
 @end
@@ -425,23 +425,32 @@ writes(void) {
 - (instancetype)initWithPath:(NSString *)path {
   if ((self = [super init])) {
     NSString *resolved = resolve_cache_dir(path, true);
-    _opened = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!resolved || !recipe_store_open(&_store, [resolved fileSystemRepresentation])) {
-      NSLog(@"[RecipeJournal] Failed to open %@", resolved);
+    if (!resolved) {
+      NSLog(@"[RecipeJournal] Failed to resolve cache path");
       [self release];
       return nil;
     }
+    recipe_store_init(&_store, [resolved fileSystemRepresentation]);
+    _created = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   }
   return self;
 }
 
+static void
+log_store_failure(const struct recipe_store *store, const char *what) {
+  NSLog(@"[RecipeJournal] Failed to %s %s: %s", what, store->path,
+        store->db ? sqlite3_errmsg(store->db) : "it can't be opened, and no recipe is kept");
+}
+
 - (void)merge:(NSData *)batch {
-  int64_t use_ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _opened) / 1000000;
+  int64_t use_ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _created) / 1000000;
   [batch retain];
   RecipeJournal *journal = [self retain];
   dispatch_async(writes(), ^{
+    bool refused = journal->_store.refused; // said once, not for every recipe
     if (!recipe_store_merge(&journal->_store, batch.bytes, batch.length, use_ms)) {
-      NSLog(@"[RecipeJournal] Failed to write: %s", sqlite3_errmsg(journal->_store.db));
+      if (!refused)
+        log_store_failure(&journal->_store, "write");
       journal->_failed = true;
     }
     [batch release];
@@ -460,7 +469,7 @@ append_rows(void *context, const void *bytes, size_t size) {
   dispatch_sync(writes(), ^{
     loaded = recipe_store_load(&_store, append_rows, rows);
     if (!loaded)
-      NSLog(@"[RecipeJournal] Failed to read: %s", sqlite3_errmsg(_store.db));
+      log_store_failure(&_store, "read");
   });
   dispatch_data_t result =
       loaded ? dispatch_data_create(rows.bytes, rows.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT) : nil;

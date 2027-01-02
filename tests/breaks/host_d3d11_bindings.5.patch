@@ -1,0 +1,11 @@
+# a command list runs before the constant buffers it reads have their newest contents
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -754,7 +754,6 @@
+     std::lock_guard<d3d11_device_mutex> lock(mutex);
+ 
+     ResetEncodingContextState();
+-    SettleConstantsIf([](auto &) { return true; });
+     promote_flush = false;
+     Execute(pCommandList);
+     pass_planes_.Restart(true);

@@ -216,7 +216,7 @@ class PipelineCache final : public MTLD3D11PipelineCacheBase, replay::PipelineRe
   std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledTessellationMeshPipeline>> pipelines_ts_;
   mullion::mutex mutex_ts_;
 
-  std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
+  std::unordered_map<MTL_COMPUTE_PIPELINE_DESC, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
   mullion::mutex mutex_cs_;
 
   replay::PipelineReplay replay_{*this};
@@ -406,10 +406,11 @@ class PipelineCache final : public MTLD3D11PipelineCacheBase, replay::PipelineRe
       return S_FALSE;
     *ppShader =
         ref(new TShaderBase<ID3D11ComputeShader>(device, managed_shader));
-    // its pipeline depends only on its shader: compile it on the pool now, while the game is still creating
-    // shaders, instead of at its first dispatch (GetComputePipeline only queues the compile)
+    // its pipeline depends only on its shader, but for the few samplers that need an emulation: compile it on the pool
+    // now, while the game is still creating shaders, instead of at its first dispatch (GetComputePipeline only queues
+    // the compile)
     MTLCompiledComputePipeline *pipeline;
-    MTL_COMPUTE_PIPELINE_DESC desc{managed_shader};
+    MTL_COMPUTE_PIPELINE_DESC desc{managed_shader, kSamplerEmulations};
     GetComputePipeline(&desc, &pipeline);
     return S_OK;
   }
@@ -525,8 +526,7 @@ class PipelineCache final : public MTLD3D11PipelineCacheBase, replay::PipelineRe
 
   void GetComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc,
                                   MTLCompiledComputePipeline **ppPipeline) override {
-    *ppPipeline = GetOrMake(pipelines_cs_, mutex_cs_, pDesc->ComputeShader,
-                            [&] { return CreateComputePipeline(device, pDesc->ComputeShader); });
+    *ppPipeline = GetOrMake(pipelines_cs_, mutex_cs_, *pDesc, [&] { return CreateComputePipeline(device, pDesc); });
   }
 
   replay::PipelineReplay &Replay() override { return replay_; }
@@ -573,6 +573,11 @@ class PipelineCache final : public MTLD3D11PipelineCacheBase, replay::PipelineRe
                             recipe.pixel ? FindShader(recipe.pixel->sha1) : nullptr, layout, blend.ptr(), desc);
   }
 
+  bool
+  DescribeRecipe(const replay::Recipe &recipe, MTL_COMPUTE_PIPELINE_DESC &desc) override {
+    return replay::Describe(recipe, FindShader(recipe.shader.sha1), desc);
+  }
+
   ThreadpoolWork *
   BuildGraphics(MTL_GRAPHICS_PIPELINE_DESC &desc) override {
     MTLCompiledGraphicsPipeline *pipeline;
@@ -583,9 +588,8 @@ class PipelineCache final : public MTLD3D11PipelineCacheBase, replay::PipelineRe
   }
 
   ThreadpoolWork *
-  BuildCompute(const ShaderIdentity &shader) override {
+  BuildCompute(MTL_COMPUTE_PIPELINE_DESC &desc) override {
     MTLCompiledComputePipeline *pipeline;
-    MTL_COMPUTE_PIPELINE_DESC desc{FindShader(shader.sha1)};
     replaying_ = true;
     GetComputePipeline(&desc, &pipeline);
     replaying_ = false;
@@ -612,7 +616,7 @@ public:
       device(pDevice),
       blend_states(pDevice),
       so_layouts(pDevice) {
-    // opened here, not at the first draw
+    // here, not at the first draw: a recipe's first use is counted from it
     replay::RecipeStore::getInstance();
   };
 };

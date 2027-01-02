@@ -1,7 +1,8 @@
-// contract: a D3D11 pixel shader leaves out the emulation of an LOD bias under anisotropic filtering only when no
-// sample of it can have both. D3D11.3 7.18.11 adds the sampler's bias and the shader's to the LOD of the clamped
-// footprint, which Metal gives by itself without anisotropy or without a bias. a level-zero comparison's emulation
-// (D3D11.3 22.4.3) stays always, and minimum and maximum filters keep theirs (5.9.4.5.6)
+// contract: a D3D11 shader leaves out an emulation only when no sampler bound to a slot it samples with can need it.
+// a pixel shader's LOD bias under anisotropic filtering: D3D11.3 7.18.11 adds the sampler's bias and the shader's to
+// the LOD of the clamped footprint, which Metal gives by itself without anisotropy or without a bias. a level-zero
+// comparison of a point sampler for equality, whose denormal texels are zeros (22.4.3). minimum and maximum filters
+// (5.9.4.5.6)
 #include "../../src/d3d11/d3d11_sampler_emulation.hpp"
 #include <cmath>
 #include <cstdio>
@@ -15,14 +16,19 @@ using namespace mullion;
   if (!(what))                                                                                                         \
   std::printf("failed: line %d: %s\n", __LINE__, #what), std::exit(1)
 
-// a sampler's metadata as Sampler::createSampler packs these fields
+// a sampler's metadata as Sampler::createSampler packs these fields. `linear`: its minification, magnification and mip
+// filters, a bit each
 static uint64_t
-Metadata(unsigned anisotropy, float bias, unsigned reduction = SM50_SAMPLER_REDUCTION_NONE, unsigned compare = 0) {
+Metadata(
+    unsigned anisotropy, float bias, unsigned reduction = SM50_SAMPLER_REDUCTION_NONE, unsigned compare = 0,
+    unsigned linear = 7
+) {
   auto steps = std::lround(std::ldexp(bias, SM50_SAMPLER_METADATA_LOD_FRACTION_BITS));
   return uint16_t(int16_t(steps)) | uint64_t(anisotropy) << SM50_SAMPLER_METADATA_ANISOTROPY |
          uint64_t(reduction) << SM50_SAMPLER_METADATA_REDUCTION | uint64_t(compare) << SM50_SAMPLER_METADATA_COMPARE |
-         // the fields around them: linear filters, addresses, clamps
-         7ull << SM50_SAMPLER_METADATA_MIN_LINEAR | 7ull << SM50_SAMPLER_METADATA_ADDRESS_W |
+         uint64_t(linear) << SM50_SAMPLER_METADATA_MIN_LINEAR |
+         // the fields around them: addresses, clamps
+         7ull << SM50_SAMPLER_METADATA_ADDRESS_W |
          0xffffffull << SM50_SAMPLER_METADATA_MIN_LOD | 31ull << SM50_SAMPLER_METADATA_ADDRESS;
 }
 
@@ -38,14 +44,20 @@ Shader(uint32_t implicit, uint32_t biased, uint32_t others = 0) {
 // whether the shader leaves `emulation` out with these samplers bound, each a slot and its metadata
 static bool
 LeavesOut(
-    SM50_SHADER_FLAG emulation, const MTL_SHADER_REFLECTION &ps,
-    std::initializer_list<std::pair<uint32_t, uint64_t>> bound
+    SM50_SHADER_FLAG emulation, const MTL_SHADER_REFLECTION &shader,
+    std::initializer_list<std::pair<uint32_t, uint64_t>> bound, bool pixel = true
 ) {
-  uint32_t needed = 0;
+  SamplerEmulation samplers;
+  // what a slot had before makes no difference
+  for (uint32_t slot = 0; slot < 16; slot++)
+    samplers.bind(slot, Metadata(16, 1, SM50_SAMPLER_REDUCTION_MINIMUM, WMTCompareFunctionEqual, 0));
+  for (uint32_t slot = 0; slot < 16; slot++)
+    samplers.bind(slot, 0);
   for (auto [slot, metadata] : bound)
-    needed |= NeededSamplerEmulations(ps, slot, metadata);
-  EXPECT(!(needed & ~uint32_t(kSamplerEmulations)));
-  return !(needed & emulation);
+    samplers.bind(slot, metadata);
+  auto unneeded = samplers.unneeded(shader, pixel);
+  EXPECT(!(unneeded & ~uint32_t(kSamplerEmulations)));
+  return unneeded & emulation;
 }
 
 static void
@@ -79,23 +91,37 @@ AnisotropicBias() {
   EXPECT(LeavesOut(flag, both, {}) && LeavesOut(flag, both, {{0, 0}}));
 }
 
+// what any stage's shader needs, of any kind of sample, and each emulation by itself
 static void
-OthersStay() {
-  // the point comparison's emulation is never left out, whatever compares
-  EXPECT(!(kSamplerEmulations & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO));
-  constexpr auto flag = SM50_SHADER_FLAG_NO_MINMAX_FILTER;
-  for (auto reduction : {SM50_SAMPLER_REDUCTION_MINIMUM, SM50_SAMPLER_REDUCTION_MAXIMUM}) {
-    auto sampler = Metadata(1, 0, reduction);
-    // of any kind of sample, and each emulation by itself
-    EXPECT(!LeavesOut(flag, Shader(0, 0, 4), {{2, sampler}}) && LeavesOut(flag, Shader(0, 0, 4), {{1, sampler}}));
-    EXPECT(LeavesOut(SM50_SHADER_FLAG_NO_ANISO_BIAS, Shader(4, 0), {{2, sampler}}));
+EveryStage() {
+  constexpr auto minmax = SM50_SHADER_FLAG_NO_MINMAX_FILTER, point = SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO,
+                 aniso = SM50_SHADER_FLAG_NO_ANISO_BIAS;
+  for (bool pixel : {true, false}) {
+    for (auto reduction : {SM50_SAMPLER_REDUCTION_MINIMUM, SM50_SAMPLER_REDUCTION_MAXIMUM}) {
+      auto sampler = Metadata(1, 0, reduction);
+      EXPECT(!LeavesOut(minmax, Shader(0, 0, 4), {{2, sampler}}, pixel));
+      EXPECT(LeavesOut(minmax, Shader(0, 0, 4), {{1, sampler}}, pixel));
+      EXPECT(LeavesOut(aniso, Shader(4, 0), {{2, sampler}}, pixel));
+      EXPECT(LeavesOut(point, Shader(4, 0), {{2, sampler}}, pixel));
+    }
+    // the mip filter has no part in a comparison at one level
+    for (unsigned compare = WMTCompareFunctionNever; compare <= WMTCompareFunctionAlways; compare++)
+      for (unsigned linear = 0; linear < 8; linear++) {
+        bool exact = (compare == WMTCompareFunctionEqual || compare == WMTCompareFunctionNotEqual) && !(linear & 3);
+        auto sampler = Metadata(1, 0, SM50_SAMPLER_REDUCTION_NONE, compare, linear);
+        EXPECT(LeavesOut(point, Shader(0, 0, 4), {{2, sampler}}, pixel) == !exact);
+        EXPECT(LeavesOut(point, Shader(0, 0, 4), {{3, sampler}}, pixel));
+        EXPECT(LeavesOut(minmax, Shader(0, 0, 4), {{2, sampler}}, pixel));
+      }
+    EXPECT(LeavesOut(minmax, Shader(1, 1), {{0, Metadata(16, -1)}}, pixel));
   }
-  EXPECT(LeavesOut(flag, Shader(1, 1), {{0, Metadata(16, -1)}}));
+  // what the other stages' reflections have in the pixel shader's place is no slot of theirs
+  EXPECT(LeavesOut(aniso, Shader(1, 1), {{0, Metadata(16, -1)}}, false));
 }
 
 int
 main() {
   AnisotropicBias();
-  OthersStay();
+  EveryStage();
   std::printf("ok\n");
 }

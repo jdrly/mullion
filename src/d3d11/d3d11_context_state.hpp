@@ -4,6 +4,7 @@
 #include "com/com_pointer.hpp"
 #include "d3d11_input_layout.hpp"
 #include "d3d11_query.hpp"
+#include "d3d11_sampler_emulation.hpp"
 #include "d3d11_shader.hpp"
 #include "d3d11_state_object.hpp"
 #include "d3d11_view.hpp"
@@ -76,6 +77,7 @@ template <> struct redundant_binding_trait<SRV_B> {
 struct D3D11ShaderStageState {
   SRVBindingSet SRVs;
   SamplerBindingSet Samplers;
+  SamplerEmulation Emulation; // of Samplers
   ConstantBufferBindingSet ConstantBuffers;
   Com<IMTLD3D11Shader, false> Shader;
 };

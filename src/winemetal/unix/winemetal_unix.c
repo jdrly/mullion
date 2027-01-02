@@ -6235,6 +6235,8 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   // buffers, drawables' textures and uploaded bytes that passes use beside them. `recent` is the allocations last
   // asked about, by address: a pass binds the same few for each of its draws
   id<MTLResidencySet> residency;
+  // the set is new, or has allocations no commit has applied
+  bool residency_dirty;
   // the queue has the application's set attached, so the buffer's own does without what passes name of it
   // (metal4_application)
   bool queue_resident;
@@ -6409,8 +6411,10 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
       tables[stage] = nil;
     }
     // a set gives its allocations up at its next commit
-    [residency removeAllAllocations];
-    [residency commit];
+    if (residency_dirty || [allocations count]) {
+      [residency removeAllAllocations];
+      [residency commit];
+    }
     parts->residency = residency;
     residency = nil;
     parts->bindings = bindings;
@@ -6456,6 +6460,7 @@ API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAll
   if (![state->allocations containsObject:resource]) {
     [state->allocations addObject:resource];
     [state->residency addAllocation:resource];
+    state->residency_dirty = true;
   }
 }
 
@@ -6632,10 +6637,12 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       }
     }
     [parts release];
-    if (!state->residency)
+    if (!state->residency) {
       state->residency =
           [state->device newResidencySetWithDescriptor:[[[MTLResidencySetDescriptor alloc] init] autorelease]
                                                  error:nil];
+      state->residency_dirty = true;
+    }
     if (!state->buffer || !state->allocator || !state->residency || !state->objects || !state->allocations) {
       [state fail:nil];
       p->ret = (obj_handle_t)state;
@@ -6965,7 +6972,9 @@ _MTL4CommandBuffer_commit(void *obj) {
       state->feedback.status = WMTCommandBufferStatusCommitted;
     }
     [state closeCompute];
-    [state->residency commit];
+    if (state->residency_dirty)
+      [state->residency commit];
+    state->residency_dirty = false;
     [state->buffer endCommandBuffer];
     dispatch_group_enter(state->feedback_ready);
     MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];

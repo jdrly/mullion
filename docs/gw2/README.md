@@ -18,7 +18,8 @@ My decisions are in [`adr/`](adr/README.md).
 - A Direct3D 11 timestamp query reads its command buffers' GPU time, below.
 - A Direct3D 11 device keeps its memory resident in one `MTLResidencySet`, below.
 - A Direct3D 11 render pass attaches only the depth and stencil planes its draws use, below.
-- A Direct3D 11 pixel shader leaves out the LOD bias emulation its bound samplers don't need, below.
+- An update of a whole constant buffer goes to a ring of shared memory on Direct3D 11's immediate context, below.
+- A Direct3D 11 shader leaves out the emulations its bound samplers don't need, below.
 - Direct3D 11 records what the pipelines a game draws with are made of, and a helper process can build them again before
   the game starts, below.
 - `d3d11.metalSpatialUpscale` upscales the game's 3D scene and leaves its UI alone, below. Upstream's upscales the
@@ -119,24 +120,46 @@ that needs a plane its pass left out ends that pass and starts another. That is 
 only where a pass begins with draws that use less than later ones. In a command list, and after one ran, the first
 pass of each depth-stencil view attaches all its planes: a clear it can't see may be waiting.
 
+## Direct3D 11 constant buffers and bindings
+
+Upstream records a command for the encoding thread for every `UpdateSubresource` of a whole buffer, and for every
+texture and sampler that is set, each with a reference. Here
+
+- an update of a whole constant buffer of up to 64 KB on the immediate context copies its bytes to a ring and records
+  nothing. A draw reads them there. The buffer's own memory gets them when a map, a copy, an update of a part or a
+  command list needs it, or once the game no longer updates the buffer (`src/d3d11/d3d11_constant_ring.hpp`);
+- up to 1024 bytes that are there already, from the same chunk, aren't written again;
+- setting a texture or a sampler only changes the context's state. When a draw or dispatch needs a new argument table,
+  its command brings what is bound to the slots the shader reads.
+
+[ADR 0004](adr/0004-constant-ring-and-argument-tables.md) has the reasons. `tests/host/d3d11_bindings.cpp` runs the real
+device and contexts on a software Metal (`tests/host/software_metal`), and compares what each draw reads with a model of
+the same calls.
+
 ## Direct3D 11 sampler emulation
 
-Metal applies an LOD bias to an anisotropic sample differently than Direct3D, so the converter adds a test and a second
-way to sample to every implicit sample of a 2D texture in a pixel shader. Upstream's Direct3D 12 leaves that out while the
-device has no anisotropic sampler, its Direct3D 11 never. Here a pixel shader leaves it out unless a sampler bound to it
-is anisotropic and
+Some samplers need more than Metal's own, so the converter adds a test and a second way to sample. Upstream's
+Direct3D 12 leaves these emulations out while the device has no sampler that needs one. Its Direct3D 11 does that only
+for the first of them, in pixel shaders. Here a shader of any stage leaves each of them out unless a sampler bound to it
+needs it:
 
-- has a bias of its own, `d3d11.samplerLodBias` included, in a slot the shader samples with `Sample` or `SampleCmp`, or
-- is in a slot the shader samples with `SampleBias`, whatever the bias.
+- **Minimum and maximum filters:** a sampler with one, in any slot the shader has.
+- **Point comparisons for equality:** a comparison sampler with point filters and `EQUAL` or `NOT_EQUAL`, in any slot
+  the shader has.
+- **An LOD bias under anisotropic filtering**, which Metal applies differently than Direct3D. Only pixel shaders have
+  it, for an anisotropic sampler with a bias of its own, `d3d11.samplerLodBias` included, in a slot the shader samples
+  with `Sample` or `SampleCmp`, and for any anisotropic sampler in a slot it samples with `SampleBias`.
 
-The converter reports those slots (`ImplicitSamplers` and `BiasedSamplers` in `src/airconv/airconv_public.h`), and
-`src/d3d11/d3d11_sampler_emulation.hpp` compares them with the bound samplers when a sampler or the shader changes. The
-answer is part of the pipeline's and the shader's key, in one value with the one for minimum and maximum filters, so a
-shader is converted a second time only if a draw needs the other variant. The emulation of point comparisons at level 0
-always stays.
+The converter reports the slots (`SamplerSlotMask`, `ImplicitSamplers` and `BiasedSamplers` in
+`src/airconv/airconv_public.h`), and a stage keeps which of its slots have such a sampler
+(`src/d3d11/d3d11_sampler_emulation.hpp`), so the answer takes a few bit operations when a sampler or the shader
+changes. It is part of the pipeline's and the shader's key, so a shader is converted a second time only if a draw needs
+the other variant. With tessellation, the vertex and the hull shader share an answer, and so do the domain and the
+geometry shader, because each pair becomes one function.
 
-Of the 703 pixel shaders in GW2's executable 688 need no emulation with anisotropic samplers without a bias. All 703
-together convert to 42% fewer AIR instructions and 78% fewer conditional branches. I haven't measured GPU time yet.
+Of the 703 pixel shaders in GW2's executable 688 need no LOD bias emulation with anisotropic samplers without a bias.
+All 703 together convert to 42% fewer AIR instructions and 78% fewer conditional branches. I haven't measured GPU time
+yet.
 
 ## Hitches in a profile
 
@@ -210,6 +233,10 @@ The files of one archive belong together: the bridge's calls are numbered, so a 
 `winemetal.so` of its own build. Direct3D 12, NVAPI and NGX are off (`-Denable_d3d12=false`,
 `-Denable_nvapi=false`, `-Denable_nvngx=false`).
 
+The ARM64X files are compiled for the M1 (`-mcpu=apple-m1` in `build-arm64ec.txt`), which every Apple silicon Mac can
+run, so an atomic operation is one instruction and no loop. llvm-mingw's own C++ runtime, which is linked in, is still
+built for Armv8.0.
+
 The build runs on `nomac`, a clean Mac of NoMac's for each job, with Xcode 27.2. I pay for it by the minute, so what I
 try out in between I build on my own Mac, below. The `toolchain:` line of `VERSION` names the Xcode that built it.
 
@@ -267,10 +294,11 @@ What it doesn't do:
 
 At a pipeline's first draw in a session, Direct3D 11 writes its recipe to `recipes_d3d11.db`, beside the shader cache
 and off the drawing threads. A recipe has the shaders' digests, stages and lengths, the input layout, the blend state, the
-targets' formats, the raster and sample state, and what decides the pixel shader's sampler emulations. It has no
+targets' formats, the raster and sample state, and what decides its shaders' sampler emulations. It has no
 shader bytecode and no names. It belongs to no converter or macOS version, so it outlives both: the build that replays
 it works out the pipeline's variants anew. Only ordinary graphics pipelines and compute pipelines have one. Those with a
-geometry, hull or domain shader or stream output are only counted.
+geometry, hull or domain shader or stream output are only counted. The file is made with the first recipe, so a process
+that only reads them leaves none behind.
 
 A helper process replays them through `IMullionPrewarm` (`src/d3d11/d3d11_prewarm.hpp`), which
 `ID3D11Device::QueryInterface` gives:
@@ -278,13 +306,15 @@ A helper process replays them through `IMullionPrewarm` (`src/d3d11/d3d11_prewar
 1. `GetCacheInfo` names the folders and versions. What the helper builds helps the game only if both have the same Metal
    folder.
 2. `LoadSeed` adds a `MULLD11S` seed (`src/d3d11/d3d11_pipeline_replay.hpp`), if there is one. It stays in memory, and a
-   recipe of it is stored only once the game draws with it.
+   recipe of it is stored only once the game draws with it. A seed has to be of this build's recipe schema, which
+   `GetCacheInfo` names and #734 raised to 2. `mullion-prewarm.exe` ends with status 1 at any other.
 3. `ProvideShader` takes the bytecode. Only a shader that a recipe names, by SHA-1, SHA-256 and length, is kept.
 4. `EnqueueReplay` queues every recipe whose shaders are there, through the same code a draw uses. The workers take
    them when nothing else is queued, and a draw that needs one of them moves it ahead.
 5. `PollProgress`, `Cancel` and `Flush` say how far it is, stop it, and wait until what was converted is stored.
 
-A recipe that doesn't say what a shader needs of a sampler is skipped, never guessed.
+A recipe that doesn't say what a shader needs of a sampler is skipped, never guessed. One recorded before #734 doesn't
+say it for point comparisons, or for a vertex or compute shader's samplers.
 
 `mullion-prewarm.exe` (`tools/prewarm/mullion_prewarm.cpp`, whose header has its arguments, output and exit status) is
 that process. It takes the shaders from `gw2-shader-extract`, the app's helper, on stdin. An arm64 process runs its ARM64

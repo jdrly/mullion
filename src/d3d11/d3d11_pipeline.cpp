@@ -28,7 +28,8 @@ public:
     }
 
     VertexShader = pDesc->VertexShader->get_shader(ShaderVariantVertex{
-        pDesc->InputLayout, pDesc->GSPassthrough, !pDesc->RasterizationEnabled, pDesc->ClipDistances != 0});
+        pDesc->InputLayout, pDesc->GSPassthrough, !pDesc->RasterizationEnabled, pDesc->ClipDistances != 0,
+        pDesc->UnneededVertexEmulations});
 
     if (pDesc->PixelShader) {
       PixelShader = pDesc->PixelShader->get_pixel_shader(
@@ -45,7 +46,7 @@ public:
               .clip_distances = pDesc->ClipDistances,
               .unorm24_depth = pDesc->DepthUnorm24
           },
-          {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->UnneededSamplerEmulations
+          {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->UnneededPixelEmulations
       );
       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
     } else {
@@ -156,9 +157,10 @@ CreateGraphicsPipeline(MTLD3D11Device *pDevice,
 class MTLCompiledComputePipelineImpl
     : public MTLCompiledComputePipeline {
 public:
-  MTLCompiledComputePipelineImpl(MTLD3D11Device *pDevice, ManagedShader shader)
+  MTLCompiledComputePipelineImpl(MTLD3D11Device *pDevice, MTL_COMPUTE_PIPELINE_DESC *pDesc)
       : device_(pDevice) {
-    ComputeShader = shader->get_shader(ShaderVariantDefault{});
+    auto shader = pDesc->ComputeShader;
+    ComputeShader = shader->get_shader(ShaderVariantDefault{pDesc->UnneededEmulations});
     uint32_t total_tgsize = shader->reflection().ThreadgroupSize[0] *
                             shader->reflection().ThreadgroupSize[1] *
                             shader->reflection().ThreadgroupSize[2];
@@ -221,8 +223,8 @@ private:
 };
 
 std::unique_ptr<MTLCompiledComputePipeline>
-CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader) {
-  return std::make_unique<MTLCompiledComputePipelineImpl>(pDevice, ComputeShader);
+CreateComputePipeline(MTLD3D11Device *pDevice, MTL_COMPUTE_PIPELINE_DESC *pDesc) {
+  return std::make_unique<MTLCompiledComputePipelineImpl>(pDevice, pDesc);
 }
 
 } // namespace mullion

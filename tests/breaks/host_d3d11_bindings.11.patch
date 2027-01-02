@@ -1,0 +1,12 @@
+# the draws after the one that stretches a game's scene sample its upscale too
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4160,8 +4160,6 @@
+     }
+     UpscaledScene(const UpscaledScene &) = delete;
+     ~UpscaledScene() {
+-      if (slot >= 0)
+-        context->BindSceneTexture(slot, {});
+     }
+   };
+   // the upscale while the scene's draw is recorded, or null

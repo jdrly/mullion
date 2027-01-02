@@ -50,7 +50,8 @@ private:
   mullion::mutex mutex_;
   Rc<BufferAllocation> name_;
   uint32_t name_suballocation_ = 0;
-  bool owned_by_command_list_ = false;
+  // cleared by the thread that lets go of the list
+  std::atomic<bool> owned_by_command_list_ = false;
 };
 
 class DynamicLinearTexture {

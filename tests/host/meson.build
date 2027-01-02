@@ -45,6 +45,11 @@ test('host_buffer_pool', executable('host_buffer_pool',
      cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers'],
      dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# the lock ID3D11Multithread protects a device with (d3d11_multithread.hpp)
+test('host_device_mutex', executable('host_device_mutex', 'device_mutex.cpp',
+     include_directories : [mullion_native_include_path, include_directories('../../src/util')],
+     cpp_args : ['-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # the database of D3D11 pipeline recipes (unix/mullion_recipes.h)
 test('host_recipe_store', executable('host_recipe_store', 'recipe_store.c', link_args : ['-lsqlite3'], native : true),
      suite : 'host')
@@ -145,9 +150,10 @@ test('host_pass_bindings', executable('host_pass_bindings', ['pass_bindings.cpp'
 # (d3d11_subsample.hpp)
 test('host_subsample', executable('host_subsample', 'subsample.cpp', override_options : ['cpp_std=c++20'],
                                   native : true), suite : 'host')
-# which emulations a D3D11 pixel shader leaves out with the samplers bound to it (d3d11_sampler_emulation.hpp)
+# which emulations a D3D11 shader leaves out with the samplers bound to it (d3d11_sampler_emulation.hpp)
 test('host_sampler_emulation', executable('host_sampler_emulation', 'sampler_emulation.cpp',
-                                          include_directories : include_directories('../../src/airconv'),
+                                          include_directories : include_directories('../../src/airconv',
+                                                                                    '../../src/winemetal'),
                                           override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # which clears a render pass takes and what they wait for (ArgumentEncodingContext::checkEncoderRelation), and the order of
 # an encoder's commands (flushCommands), with the bridge faked as far as these call it: what else mullion_context.cpp
@@ -162,6 +168,20 @@ test('host_encoder_relation', executable('host_encoder_relation',
      cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers', '-fno-sanitize=vptr'],
      link_args : ['-Wl,-dead_strip'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# what Direct3D 11's contexts bind to draws, whole: the real device on a software Metal (software_metal/)
+test('host_d3d11_bindings', executable('host_d3d11_bindings',
+     ['d3d11_bindings.cpp', 'software_metal/mullion.cpp', 'software_metal/d3d11.cpp', 'software_metal/util.cpp',
+      '../../src/d3d11/d3d11_context_imm.cpp', '../../src/d3d11/d3d11_context_def.cpp', 'software_metal/unused.c',
+      '../../src/util/sha1/sha1.c'],
+     include_directories : [mullion_include_path, mullion_native_include_path, include_directories('software_metal',
+                            'metal', '../../src', '../../src/mullion', '../../src/winemetal', '../../src/util',
+                            '../../src/airconv', '../../src/airconv/shaders', '../../src/dxgi', '../../src/d3d11')],
+     # -O0 and -w: 20,000 lines that another compiler builds and warns of. a resource is called through interfaces it
+     # has the functions of and doesn't derive from, which vptr checks refuse
+     cpp_args : ['-O0', '-w', '-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-fno-sanitize=vptr',
+                 '-include', 'windows_rest.hpp'],
+     link_args : ['-Wl,-dead_strip'], dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host', timeout : 300)
 # a slot's hazard mark follows the view bound to it (mullion_binding_set.hpp)
 test('host_binding_set', executable('host_binding_set', 'binding_set.cpp',
                                     include_directories : include_directories('../../src/util'),

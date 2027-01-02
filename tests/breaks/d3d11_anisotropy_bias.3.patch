@@ -2,12 +2,12 @@
 # family native
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -5095,7 +5095,7 @@ public:
+@@ -5152,7 +5152,7 @@
+         ShaderStage.Samplers.unbind(Slot);
        }
      }
-     if constexpr (Stage == PipelineStage::Pixel)
--      if (were_unneeded && *were_unneeded != UnneededSamplerEmulations())
-+      if (false)
-         InvalidateRenderPipeline();
-   }
- 
+-    if (were_unneeded && *were_unneeded != UnneededSamplerEmulations<Stage>()) {
++    if (false) {
+       if constexpr (Stage == PipelineStage::Compute)
+         InvalidateComputePipeline();
+       else

@@ -98,18 +98,16 @@ public:
   ManagedShader GetManagedShader() { return shader; }
 };
 
+// each variant's `unneeded_emulations` are those of kSamplerEmulations that its samples leave out
+
 struct ShaderVariantVertex {
   using this_type = ShaderVariantVertex;
   ManagedInputLayout input_layout_handle;
   uint32_t gs_passthrough;
   bool rasterization_disabled;
   bool clip_distance_varyings;
-  bool operator==(const this_type &rhs) const {
-    return input_layout_handle == rhs.input_layout_handle &&
-           gs_passthrough == rhs.gs_passthrough &&
-           rasterization_disabled == rhs.rasterization_disabled &&
-           clip_distance_varyings == rhs.clip_distance_varyings;
-  }
+  SM50_SHADER_FLAG unneeded_emulations;
+  bool operator==(const this_type &rhs) const = default;
 };
 
 struct ShaderVariantPixel {
@@ -133,7 +131,6 @@ struct ShaderVariantPixel {
   bool depth_bias = false;
   std::array<uint32_t, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats)> pixel_formats{};
   std::array<SM50_SHADER_BLEND, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.blend)> blend{};
-  // of kSamplerEmulations
   SM50_SHADER_FLAG unneeded_emulations{};
   bool operator==(const this_type &rhs) const = default;
 };
@@ -167,6 +164,7 @@ struct ShaderVariantTessellationVertexHull {
   uint32_t max_mesh_threadgroups;
   // stream output's layout and pass, which the geometry shader or its place has (dxbc::tessellation_geometry)
   ShaderVariantStreamOutput stream_output;
+  SM50_SHADER_FLAG unneeded_emulations; // by both shaders
   bool operator==(const this_type &rhs) const = default;
 };
 
@@ -180,6 +178,7 @@ struct ShaderVariantTessellationDomain {
   uint32_t max_mesh_threadgroups;
   bool clip_distance_varyings;
   ShaderVariantStreamOutput stream_output;
+  SM50_SHADER_FLAG unneeded_emulations; // by the geometry shader, too
   bool operator==(const this_type &rhs) const = default;
 };
 
@@ -190,6 +189,7 @@ struct ShaderVariantGeometryVertex {
   SM50_INDEX_BUFFER_FORMAT index_buffer_format;
   bool strip_topology;
   ShaderVariantStreamOutput stream_output;
+  SM50_SHADER_FLAG unneeded_emulations;
   bool operator==(const this_type &rhs) const = default;
 };
 
@@ -214,13 +214,15 @@ struct ShaderVariantGeometry {
   ShaderVariantStreamOutput stream_output;
   bool pipeline_statistics;
   bool clip_distance_varyings;
-  ShaderVariantConservative conservative{};
+  ShaderVariantConservative conservative;
+  SM50_SHADER_FLAG unneeded_emulations;
   bool operator==(const this_type &rhs) const = default;
 };
 
 struct ShaderVariantDefault {
   using this_type = ShaderVariantDefault;
-  bool operator==(const this_type &rhs) const { return true; }
+  SM50_SHADER_FLAG unneeded_emulations;
+  bool operator==(const this_type &rhs) const = default;
 };
 
 using ShaderVariant =

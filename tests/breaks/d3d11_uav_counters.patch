@@ -1,7 +1,7 @@
 # copies a hidden counter into the next destination word.
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1208,7 +1208,7 @@
+@@ -1372,7 +1372,7 @@
            cmd.src = counter_buffer->buffer();
            cmd.src_offset = counter_offset;
            cmd.dst = dst_buffer->buffer();
@@ -9,4 +9,4 @@
 +          cmd.dst_offset = DstAlignedByteOffset + dst_offset + sizeof(uint32_t);
          });
        } else if (auto dst_bind = GetResourceCommon(pDstBuffer)) {
-         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+         SettleConstants(dst_bind);

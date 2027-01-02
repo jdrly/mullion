@@ -160,11 +160,18 @@ struct D3D11ResourceCommon : ID3D11Resource {
   DXGI_USAGE dxgi_usage_{};
   Rc<KeyedMutex> keyed_mutex_{};
   Rc<Counter> so_filled_{};
-  // the numbers of the latest render passes, of any context, that used and that wrote the resource
-  // (MTLD3D11Device::NextPassNumber). they only grow, so a context whose open pass has number N finds N or more after
-  // its own use, whatever contexts recording on other threads do. more than N may be only theirs, which is taken as a
-  // use too: that ends a pass, where a use missed would reorder it
-  std::atomic<uint64_t> used_in_pass_ = 0, written_in_pass_ = 0;
+  // the numbers of the latest render passes that used and that wrote the resource (MTLD3D11Device::NextPassNumber),
+  // which only grow: the immediate context's, and those of all deferred contexts, which record on other threads at the
+  // same time. a context whose open pass has number N finds N or more after its own use. more than N may be only
+  // another deferred context's, which is taken as a use too: that ends a pass, where a use missed would reorder it
+  struct PassNumbers {
+    std::atomic<uint64_t> used = 0, written = 0;
+  } immediate_passes_, deferred_passes_;
+  // the immediate context's last chunk that holds a reference to buffer_ and texture_ (KeepResource)
+  uint64_t kept_in_chunk_ = 0;
+  // a constant buffer's length if an UpdateSubresource of the whole of it on the immediate context goes to that
+  // context's ConstantRing, or 0, and 1 + its row there, which only that context looks at, or 0
+  uint32_t constants_length_ = 0, constants_row_ = 0;
 
   const Rc<Buffer> &buffer() const {
     return buffer_;

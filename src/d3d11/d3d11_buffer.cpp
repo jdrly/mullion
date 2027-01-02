@@ -22,6 +22,7 @@
 #include "mullion_buffer.hpp"
 #include "mullion_dynamic.hpp"
 #include "mullion_format.hpp"
+#include "d3d11_constant_ring.hpp"
 #include "d3d11_resource.hpp"
 #include "util_env.hpp"
 #include <random>
@@ -192,6 +193,10 @@ public:
     allow_raw_view = pDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
     if (!(desc.BindFlags & kD3D11OutputBindFlags)) {
       dynamic_ = new DynamicBuffer(buffer_.ptr(), flags);
+      // one that only a stage's constants or a copy reads
+      if (desc.BindFlags == D3D11_BIND_CONSTANT_BUFFER && desc.ByteWidth <= ConstantRing::kLargest &&
+          !(desc.MiscFlags & D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS))
+        constants_length_ = desc.ByteWidth;
     }
   }
 

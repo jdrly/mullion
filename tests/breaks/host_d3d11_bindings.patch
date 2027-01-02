@@ -1,0 +1,12 @@
+# a block of the constant buffers' ring is written again while the GPU may still read it
+--- a/src/d3d11/d3d11_constant_ring.hpp
++++ b/src/d3d11/d3d11_constant_ring.hpp
+@@ -32,7 +32,7 @@
+ 
+     bool
+     Free(uint64_t coherent) const {
+-      return !rows && read <= coherent;
++      return !rows;
+     }
+   };
+ 

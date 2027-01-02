@@ -37,6 +37,7 @@
 #include "../airconv/airconv_public.h"
 #include <atomic>
 #include <cassert>
+#include <span>
 
 #define MULLION_IMPLEMENT_ME __builtin_unreachable();
 #define MULLION_UNREACHABLE __builtin_unreachable();
@@ -66,8 +67,6 @@ enum class PipelineStage { Vertex = 0, Pixel = 1, Geometry = 2, Hull = 3, Domain
 
 enum class PipelineKind { Ordinary, Tessellation, Geometry };
 
-constexpr unsigned kStages = 6;
-constexpr unsigned kSRVBindings = 128;
 constexpr unsigned kUAVBindings = 64;
 constexpr unsigned kVertexBufferSlots = 32;
 constexpr unsigned kStreamOutputSlots = 4;
@@ -78,22 +77,23 @@ struct VertexBufferBinding {
   unsigned stride;
 };
 
-// the constants of the buffer a stage sees: `length` bytes from `offset`
+// what an argument table has for an argument of its shader. whoever records the table keeps what it names until the
+// command that encodes it has run
+
+// the constants of a slot: `length` bytes from `offset` of the buffer, or without one from the GPU address `offset`
 struct ConstantBufferBinding {
-  Rc<Buffer> buffer;
-  unsigned offset;
-  unsigned length;
+  Buffer *buffer = nullptr;
+  uint64_t offset = 0;
+  uint32_t length = 0;
 };
 
-struct SamplerBinding {
-  Rc<Sampler> sampler;
-};
-
-struct ResourceViewBinding {
-  uint64_t viewId;
-  Rc<Buffer> buffer;
-  Rc<Texture> texture;
-  BufferSlice slice;
+// a sampler, or a view of a buffer or a texture, or none of them where nothing is bound
+struct ShaderResourceBinding {
+  const Sampler *sampler = nullptr;
+  Buffer *buffer = nullptr;
+  Texture *texture = nullptr;
+  uint64_t viewId = 0;
+  BufferSlice slice{};
 };
 
 struct UnorderedAccessViewBinding {
@@ -375,19 +375,31 @@ public:
 public:
   template<PipelineStage stage = PipelineStage::Compute>
   std::pair<BufferAllocation *, uint64_t>
-  access(Rc<Buffer> const &buffer, uint64_t offset, unsigned length, int flags) {
+  access(Buffer *buffer, uint64_t offset, unsigned length, int flags) {
     auto allocation = buffer->current();
     trackBuffer<stage>(allocation, flags);
     return {allocation, allocation->currentSuballocationOffset()};
   }
 
   template<PipelineStage stage = PipelineStage::Compute>
+  std::pair<BufferAllocation *, uint64_t>
+  access(Rc<Buffer> const &buffer, uint64_t offset, unsigned length, int flags) {
+    return access<stage>(buffer.ptr(), offset, length, flags);
+  }
+
+  template<PipelineStage stage = PipelineStage::Compute>
   std::pair<BufferView &, uint64_t>
-  accessView(Rc<Buffer> const &buffer, uint64_t viewId, int flags, uint64_t first) {
+  accessView(Buffer *buffer, uint64_t viewId, int flags, uint64_t first) {
     auto allocation = buffer->current();
     trackBuffer<stage>(allocation, flags);
     auto texel = first + allocation->currentSuballocationOffset(buffer->view_(viewId, allocation).suballocation_texel);
     return buffer->view_(viewId, allocation, texel);
+  }
+
+  template<PipelineStage stage = PipelineStage::Compute>
+  std::pair<BufferView &, uint64_t>
+  accessView(Rc<Buffer> const &buffer, uint64_t viewId, int flags, uint64_t first) {
+    return accessView<stage>(buffer.ptr(), viewId, flags, first);
   }
 
   template<PipelineStage stage = PipelineStage::Compute>
@@ -410,6 +422,12 @@ public:
   template<PipelineStage stage = PipelineStage::Compute>
   TextureView &
   access(Rc<Texture> const &texture, uint64_t viewId, int flags) {
+    return access<stage>(texture.ptr(), viewId, flags);
+  }
+
+  template<PipelineStage stage = PipelineStage::Compute>
+  TextureView &
+  access(Texture *texture, uint64_t viewId, int flags) {
     assert(viewId);
     auto allocation = texture->current();
     retainAllocation(allocation);
@@ -448,54 +466,6 @@ public:
     auto allocation = getCounterAllocation(counter);
     retainAllocation(allocation);
     return {allocation->buffer(), allocation->offset()};
-  }
-
-  template <PipelineStage stage>
-  void
-  bindConstantBuffer(unsigned slot, unsigned offset, unsigned length, Rc<Buffer> &&buffer) {
-    unsigned idx = slot + 14 * unsigned(stage);
-    auto &entry = cbuf_[idx];
-    entry.offset = offset;
-    entry.length = length;
-    entry.buffer = std::move(buffer);
-  }
-
-  template <PipelineStage stage>
-  void
-  bindConstantBufferOffset(unsigned slot, unsigned offset, unsigned length) {
-    unsigned idx = slot + 14 * unsigned(stage);
-    auto &entry = cbuf_[idx];
-    entry.offset = offset;
-    entry.length = length;
-  }
-
-  template <PipelineStage stage>
-  void
-  bindSampler(unsigned slot, Rc<Sampler> sampler) {
-    unsigned idx = slot + 16 * unsigned(stage);
-    auto &entry = sampler_[idx];
-    entry.sampler = sampler;
-  }
-
-  template <PipelineStage stage>
-  void
-  bindBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, BufferSlice slice) {
-    unsigned idx = slot + kSRVBindings * unsigned(stage);
-    auto &entry = resview_[idx];
-    entry.texture = {};
-    entry.buffer = std::move(buffer);
-    entry.viewId = viewId;
-    entry.slice = slice;
-  }
-
-  template <PipelineStage stage>
-  void
-  bindTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId) {
-    unsigned idx = slot + kSRVBindings * unsigned(stage);
-    auto &entry = resview_[idx];
-    entry.buffer = {};
-    entry.texture = std::move(texture);
-    entry.viewId = viewId;
   }
 
   template <PipelineStage stage>
@@ -573,23 +543,23 @@ public:
   void clearState() {
     vbuf_ = {{}};
     ibuf_ = {};
-    cbuf_ = {{}};
-    sampler_ = {{}};
-    resview_ = {{}};
     om_uav_ = {{}};
     cs_uav_ = {{}};
     so_ = {{}};
   }
 
   template <PipelineKind kind> void encodeVertexBuffers(uint32_t ia_slot_mask, uint64_t argument_buffer_offset);
+  // bindings: those of the shader's constant buffers, in their order
   template <PipelineStage stage, PipelineKind kind>
   void encodeConstantBuffers(
-      const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+      const MTL_SM50_SHADER_ARGUMENT *constant_buffers, std::span<const ConstantBufferBinding> bindings,
       uint64_t argument_buffer_offset
   );
+  // bindings: of the shader's arguments, in their order. an unordered access view's is empty: it has what
+  // bindOutputBuffer and bindOutputTexture bound
   template <PipelineStage stage, PipelineKind kind>
   void encodeShaderResources(
-      const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments,
+      const MTL_SM50_SHADER_ARGUMENT *arguments, std::span<const ShaderResourceBinding> bindings,
       uint64_t argument_buffer_offset
   );
   // the targets' offset in the encoder's `so_targets`, and their GPU address
@@ -912,10 +882,6 @@ private:
 
   std::array<VertexBufferBinding, kVertexBufferSlots> vbuf_;
   Rc<Buffer> ibuf_;
-
-  std::array<ConstantBufferBinding, 14 * kStages> cbuf_;
-  std::array<SamplerBinding, 16 * kStages> sampler_;
-  std::array<ResourceViewBinding, kSRVBindings * kStages> resview_;
 
   std::array<UnorderedAccessViewBinding, kUAVBindings> om_uav_;
   std::array<UnorderedAccessViewBinding, kUAVBindings> cs_uav_;

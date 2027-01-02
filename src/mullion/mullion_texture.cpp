@@ -361,53 +361,48 @@ Texture::view(TextureViewKey key, TextureAllocation* allocation) {
   return view;
 }
 
-TextureViewKey Texture::checkViewUseArray(TextureViewKey key, bool isArray) {
+TextureViewKey Texture::viewOfOtherArrayness(TextureViewKey key) {
   std::shared_lock<mullion::shared_mutex> shared_lock(mutex_);
-  auto view = viewDescriptors_[key.index];
+  auto new_view_desc = viewDescriptors_[key.index];
   shared_lock = {};
-  static constexpr uint32_t ARRAY_TYPE_MASK = 0b0101001010;
-  if (unlikely(bool((1 << uint32_t(view.type)) & ARRAY_TYPE_MASK) != isArray)) {
-    // TODO: this process can be cached
-    auto new_view_desc = view;
-    switch (view.type) {
-    case WMTTextureType1D:
-      new_view_desc.type = WMTTextureType1DArray;
-      new_view_desc.arraySize = 1;
-      break;
-    case WMTTextureType1DArray:
-      new_view_desc.type = WMTTextureType1D;
-      new_view_desc.arraySize = 1;
-      break;
-    case WMTTextureType2D:
-      new_view_desc.type = WMTTextureType2DArray;
-      new_view_desc.arraySize = 1;
-      break;
-    case WMTTextureType2DArray:
-      new_view_desc.type = WMTTextureType2D;
-      new_view_desc.arraySize = 1;
-      break;
-    case WMTTextureType2DMultisample:
-      new_view_desc.type = WMTTextureType2DMultisampleArray;
-      new_view_desc.arraySize = 1;
-      break;
-    case WMTTextureType2DMultisampleArray:
-      new_view_desc.type = WMTTextureType2DMultisample;
-      new_view_desc.arraySize = 1;
-      break;
-    case WMTTextureTypeCube:
-      new_view_desc.type = WMTTextureTypeCubeArray;
-      new_view_desc.arraySize = 6;
-      break;
-    case WMTTextureTypeCubeArray:
-      new_view_desc.type = WMTTextureTypeCube;
-      new_view_desc.arraySize = 6;
-      break;
-    default:
-      return key; // should be unreachable
-    }
-    return createView(new_view_desc);
+  // TODO: this process can be cached
+  switch (new_view_desc.type) {
+  case WMTTextureType1D:
+    new_view_desc.type = WMTTextureType1DArray;
+    new_view_desc.arraySize = 1;
+    break;
+  case WMTTextureType1DArray:
+    new_view_desc.type = WMTTextureType1D;
+    new_view_desc.arraySize = 1;
+    break;
+  case WMTTextureType2D:
+    new_view_desc.type = WMTTextureType2DArray;
+    new_view_desc.arraySize = 1;
+    break;
+  case WMTTextureType2DArray:
+    new_view_desc.type = WMTTextureType2D;
+    new_view_desc.arraySize = 1;
+    break;
+  case WMTTextureType2DMultisample:
+    new_view_desc.type = WMTTextureType2DMultisampleArray;
+    new_view_desc.arraySize = 1;
+    break;
+  case WMTTextureType2DMultisampleArray:
+    new_view_desc.type = WMTTextureType2DMultisample;
+    new_view_desc.arraySize = 1;
+    break;
+  case WMTTextureTypeCube:
+    new_view_desc.type = WMTTextureTypeCubeArray;
+    new_view_desc.arraySize = 6;
+    break;
+  case WMTTextureTypeCubeArray:
+    new_view_desc.type = WMTTextureTypeCube;
+    new_view_desc.arraySize = 6;
+    break;
+  default:
+    return key; // should be unreachable
   }
-  return key;
+  return createView(new_view_desc);
 }
 
 TextureViewKey Texture::checkViewUseFormat(TextureViewKey key, WMTPixelFormat format) {

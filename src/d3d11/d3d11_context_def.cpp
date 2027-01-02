@@ -537,6 +537,8 @@ public:
   // the operation goes into the list's region of the predication that is set
   bool
   SkipsPredicated() override {
+    // what goes before the open render pass can't be left out with the region
+    pass_prelude_ = nullptr;
     auto &regions = ctx_state.current_cmdlist->regions;
     if (regions.back().predicate != state_.predicate || regions.back().value != state_.predicate_value) {
       regions.emplace_back();
