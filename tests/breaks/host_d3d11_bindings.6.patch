@@ -1,0 +1,12 @@
+# a range of constants that starts at 4 GiB wraps around to the start of the buffer
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4728,7 +4728,7 @@
+   // (D3D11.3 5.3.4.3.2)
+   ConstantBufferBinding
+   BoundConstants(const CONSTANT_BUFFER_B &entry) {
+-    const uint64_t offset = uint64_t(entry.FirstConstant) << 4;
++    const uint64_t offset = entry.FirstConstant << 4;
+     auto within = [&](uint64_t size) {
+       return size > offset ? uint32_t(std::min<uint64_t>(entry.NumConstants << 4, size - offset)) : 0;
+     };

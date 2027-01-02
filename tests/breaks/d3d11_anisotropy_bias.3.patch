@@ -2,8 +2,8 @@
 # family native
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -5102,7 +5102,7 @@ public:
-         }
+@@ -5152,7 +5152,7 @@
+         ShaderStage.Samplers.unbind(Slot);
        }
      }
 -    if (were_unneeded && *were_unneeded != UnneededSamplerEmulations<Stage>()) {

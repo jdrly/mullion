@@ -1,9 +1,9 @@
 # structured and raw fetch omit the current storage offset
 --- a/src/mullion/mullion_context.cpp
 +++ b/src/mullion/mullion_context.cpp
-@@ -418,7 +418,7 @@
+@@ -415,7 +415,7 @@
        if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
-         if (srv.buffer.ptr()) {
+         if (srv.buffer) {
            auto [srv_alloc, offset] = access<stage>(srv.buffer, srv.slice.byteOffset, srv.slice.byteLength, ResourceAccess::Read);
 -          encoded_buffer[arg.StructurePtrOffset] = srv_alloc->gpuAddress() + offset + srv.slice.byteOffset;
 +          encoded_buffer[arg.StructurePtrOffset] = srv_alloc->gpuAddress() + srv.slice.byteOffset;

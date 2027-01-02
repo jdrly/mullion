@@ -2,8 +2,8 @@
 # family native
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -4147,7 +4147,7 @@
-       if (!resource)
+@@ -4647,7 +4647,7 @@
+       if (!resource || resource->hazardsFree())
          return;
        auto &recent = fragment_recent_[RecentSlot(resource)];
 -      if (recent.resource == resource && (recent.written || !written))
@@ -11,4 +11,3 @@
          return;
        recent = {resource, written};
        pass_fragment_written_ |= written;
-

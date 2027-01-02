@@ -1,13 +1,24 @@
-# G3: restored compute state omits its encoded resources
-diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
-index e3714e2..7b771c9 100644
+# G3: restored compute state omits its encoded unordered access views
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -5344,7 +5344,6 @@ public:
-       RestoreEncodingContextStageState<PipelineStage::Geometry>();
-       RestoreEncodingContextStageState<PipelineStage::Hull>();
-       RestoreEncodingContextStageState<PipelineStage::Domain>();
--      RestoreEncodingContextStageState<PipelineStage::Compute>();
+@@ -7699,20 +7699,6 @@
+         });
+       }
      }
+-    for (const auto &[slot, entry] : state_.ComputeStageUAV.UAVs) {
+-      auto pUAV = entry.View.ptr();
+-      if (auto buffer = pUAV->buffer()) {
+-        EmitST([=, buffer = std::move(buffer), viewId = pUAV->viewId(), counter = pUAV->counter(),
+-              slice = pUAV->bufferSlice()](ArgumentEncodingContext &enc) mutable {
+-          enc.bindOutputBuffer<PipelineStage::Compute>(slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
+-        });
+-      } else {
+-        EmitST([=, texture = pUAV->texture(), viewId = pUAV->viewId(),
+-                w_range = pUAV->w_range_](ArgumentEncodingContext &enc) mutable {
+-          enc.bindOutputTexture<PipelineStage::Compute>(slot, forward_rc(texture), viewId, w_range);
+-        });
+-      }
+-    }
+   }
  
-     for (const auto &[slot, entry] : state_.OutputMerger.UAVs) {
+   void ResetEncodingContextState() {

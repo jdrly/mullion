@@ -1,8 +1,8 @@
 # typed fetch omits the current texel offset
 --- a/src/mullion/mullion_context.hpp
 +++ b/src/mullion/mullion_context.hpp
-@@ -375,7 +375,7 @@
-   accessView(Rc<Buffer> const &buffer, uint64_t viewId, int flags, uint64_t first) {
+@@ -393,7 +393,7 @@
+   accessView(Buffer *buffer, uint64_t viewId, int flags, uint64_t first) {
      auto allocation = buffer->current();
      trackBuffer<stage>(allocation, flags);
 -    auto texel = first + allocation->currentSuballocationOffset(buffer->view_(viewId, allocation).suballocation_texel);

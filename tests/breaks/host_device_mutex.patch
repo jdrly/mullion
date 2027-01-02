@@ -1,0 +1,12 @@
+# a thread that entered without protection gives up the lock of the one inside when it leaves
+--- a/src/d3d11/d3d11_multithread.cpp
++++ b/src/d3d11/d3d11_multithread.cpp
+@@ -33,7 +33,7 @@
+   const uint32_t tid = mullion::this_thread::get_id();
+   uint64_t state = state_.load(std::memory_order_relaxed);
+   // a thread that locked without protection, or before it was last turned off, holds nothing: the lock may be another's
+-  while (uint32_t(state) == tid) {
++  while (uint32_t(state)) {
+     const uint64_t left = state - kOnce;
+     if (state_.compare_exchange_weak(state, left == (kProtected | tid) ? kProtected : left, std::memory_order_release,
+                                      std::memory_order_relaxed))

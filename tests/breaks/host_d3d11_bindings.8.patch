@@ -1,0 +1,12 @@
+# a shader set over another draws with the resources and samplers of the other's table
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4898,8 +4898,6 @@
+         }
+         ShaderStage.Shader = expected.ptr();
+         ShaderStage.ConstantBuffers.set_dirty();
+-        ShaderStage.SRVs.set_dirty();
+-        ShaderStage.Samplers.set_dirty();
+         if constexpr (stage == PipelineStage::Compute) {
+           state_.ComputeStageUAV.UAVs.set_dirty();
+         } else {

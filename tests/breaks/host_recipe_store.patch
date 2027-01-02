@@ -1,0 +1,12 @@
+# a process that only asks for the recipes makes the store's file
+--- a/src/winemetal/unix/mullion_recipes.h
++++ b/src/winemetal/unix/mullion_recipes.h
+@@ -189,8 +189,6 @@
+ static bool
+ recipe_store_load(struct recipe_store *store, void (*append)(void *context, const void *bytes, size_t size),
+                   void *context) {
+-  if (!store->db && access(store->path, F_OK) && errno == ENOENT)
+-    return true;
+   if (!recipe_store_open(store) || !recipe_store_exec(store, "BEGIN;"))
+     return false;
+   bool ok = true;
