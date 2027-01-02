@@ -168,6 +168,20 @@ test('host_encoder_relation', executable('host_encoder_relation',
      cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers', '-fno-sanitize=vptr'],
      link_args : ['-Wl,-dead_strip'], dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# what Direct3D 11's contexts bind to draws, whole: the real device on a software Metal (software_metal/)
+test('host_d3d11_bindings', executable('host_d3d11_bindings',
+     ['d3d11_bindings.cpp', 'software_metal/mullion.cpp', 'software_metal/d3d11.cpp', 'software_metal/util.cpp',
+      '../../src/d3d11/d3d11_context_imm.cpp', '../../src/d3d11/d3d11_context_def.cpp', 'software_metal/unused.c',
+      '../../src/util/sha1/sha1.c'],
+     include_directories : [mullion_include_path, mullion_native_include_path, include_directories('software_metal',
+                            'metal', '../../src', '../../src/mullion', '../../src/winemetal', '../../src/util',
+                            '../../src/airconv', '../../src/airconv/shaders', '../../src/dxgi', '../../src/d3d11')],
+     # -O0 and -w: 20,000 lines that another compiler builds and warns of. a resource is called through interfaces it
+     # has the functions of and doesn't derive from, which vptr checks refuse
+     cpp_args : ['-O0', '-w', '-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-fno-sanitize=vptr',
+                 '-include', 'windows_rest.hpp'],
+     link_args : ['-Wl,-dead_strip'], dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host', timeout : 300)
 # a slot's hazard mark follows the view bound to it (mullion_binding_set.hpp)
 test('host_binding_set', executable('host_binding_set', 'binding_set.cpp',
                                     include_directories : include_directories('../../src/util'),
