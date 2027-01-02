@@ -4423,16 +4423,22 @@ public:
   // run where the pass starts on the encoding thread, so encoders are numbered in the order the GPU runs them
   using Prelude = std::vector<std::function<void(ArgumentEncodingContext &)>>;
   std::shared_ptr<Prelude> pass_prelude_;
-  // the open render pass's number: a resource with it, or a later one, in used_in_pass_ is one the pass's draws have
-  // used: its targets, and each binding a stage's shader uses, vertex and index buffer, stream output target and
-  // argument buffer as a draw takes it (recorded when bindings change, not every draw). written_in_pass_ is for the
-  // ones its draws may write: its targets, the UAVs a shader writes and stream output targets
+  // the open render pass's number: a resource with it, or a later one, in its PassNumbers::used is one the pass's
+  // draws have used: its targets, and each binding a stage's shader uses, vertex and index buffer, stream output target
+  // and argument buffer as a draw takes it (recorded when bindings change, not every draw). `written` is for the ones
+  // its draws may write: its targets, the UAVs a shader writes and stream output targets
   uint64_t pass_seq_ = 0;
+  static constexpr bool kDeferred = requires(ContextInternalState &state) { state.current_cmdlist; };
 
   static bool
   HoistsUpdates() {
     static const bool hoists = env::getEnvVar("MULLION_D3D11_HOIST_UPDATES") != "0";
     return hoists;
+  }
+
+  static auto &
+  PassesOf(D3D11ResourceCommon *resource) {
+    return kDeferred ? resource->deferred_passes_ : resource->immediate_passes_;
   }
 
   bool
@@ -4443,28 +4449,33 @@ public:
   void
   RaiseToPass(std::atomic<uint64_t> &pass) {
     auto last = pass.load(std::memory_order_relaxed);
-    while (last < pass_seq_ && !pass.compare_exchange_weak(last, pass_seq_, std::memory_order_relaxed))
-      ;
+    if constexpr (kDeferred) {
+      while (last < pass_seq_ && !pass.compare_exchange_weak(last, pass_seq_, std::memory_order_relaxed))
+        ;
+    } else if (last != pass_seq_) {
+      // no other thread writes it
+      pass.store(pass_seq_, std::memory_order_relaxed);
+    }
   }
 
   void
   UsedInPass(D3D11ResourceCommon *resource) {
     if (pass_prelude_ && resource)
-      RaiseToPass(resource->used_in_pass_);
+      RaiseToPass(PassesOf(resource).used);
   }
 
   void
   WrittenInPass(D3D11ResourceCommon *resource) {
     if (!pass_prelude_ || !resource)
       return;
-    RaiseToPass(resource->used_in_pass_);
-    RaiseToPass(resource->written_in_pass_);
+    RaiseToPass(PassesOf(resource).used);
+    RaiseToPass(PassesOf(resource).written);
   }
 
   // the prelude of the open render pass, where an upload into `resource` can go instead of ending the pass
   Prelude *
   HoistedUpdate(D3D11ResourceCommon *resource) {
-    if (!pass_prelude_ || !resource || IsInPass(resource->used_in_pass_))
+    if (!pass_prelude_ || !resource || IsInPass(PassesOf(resource).used))
       return nullptr;
     // what the pass does with it after this is ordered after the prelude's upload too, but nothing else may go
     // before the pass now that it is written
@@ -4477,7 +4488,7 @@ public:
   // Metal 3 orders no commands within a blit encoder
   Prelude *
   HoistedCopy(D3D11ResourceCommon *destination, D3D11ResourceCommon *source) {
-    if (!source || source == destination || IsInPass(source->written_in_pass_))
+    if (!source || source == destination || IsInPass(PassesOf(source).written))
       return nullptr;
     auto prelude = HoistedUpdate(destination);
     if (prelude)
@@ -4504,7 +4515,7 @@ public:
 
   std::optional<RenamedCopy>
   RenamedCopyDestination(ID3D11Resource *destination, D3D11ResourceCommon *source, uint32_t offset, uint32_t length) {
-    if (!pass_prelude_ || !RenamesCopies() || !source || offset || IsInPass(source->written_in_pass_) ||
+    if (!pass_prelude_ || !RenamesCopies() || !source || offset || IsInPass(PassesOf(source).written) ||
         source == GetResourceCommon(destination))
       return {};
     UINT buffer_length = 0, bind_flags = 0;
@@ -4633,7 +4644,8 @@ public:
         UsedInPass(resource);
       if constexpr (stage != PipelineStage::Pixel)
         return;
-      if (!resource)
+      // what no stage can write orders nothing
+      if (!resource || resource->hazardsFree())
         return;
       auto &recent = fragment_recent_[RecentSlot(resource)];
       if (recent.resource == resource && (recent.written || !written))
@@ -5988,7 +6000,7 @@ public:
     upload.region.pDst = nullptr; // the batch owns the texture, not the application resource
     try {
       if (!batch || batch->uploads.empty()) {
-        if (IsInPass(resource->written_in_pass_))
+        if (IsInPass(PassesOf(resource).written))
           return false;
         auto &om = state_.OutputMerger;
         // a pass that attaches no plane loads none (PassPlanes)

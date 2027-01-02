@@ -41,9 +41,9 @@ parts = {
     + [
         member(context, name)
         for name in (
-            "FindFragmentAccess", "ClearFragmentAccess", "IsInPass", "RaiseToPass", "UsedInPass", "WrittenInPass",
-            "HoistedUpdate", "HoistedCopy", "AddPrelude", "RecentSlot", "EachStageResource", "PreRasterAfterFragment",
-            "RecordStageAccess",
+            "FindFragmentAccess", "ClearFragmentAccess", "PassesOf", "IsInPass", "RaiseToPass", "UsedInPass",
+            "WrittenInPass", "HoistedUpdate", "HoistedCopy", "AddPrelude", "RecentSlot", "EachStageResource",
+            "PreRasterAfterFragment", "RecordStageAccess",
         )
     ],
     "RENAMED_COPIES": [

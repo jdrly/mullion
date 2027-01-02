@@ -70,7 +70,13 @@ public:
 #undef PART_SHADER
 
 struct D3D11ResourceCommon {
-  std::atomic<uint64_t> used_in_pass_ = 0, written_in_pass_ = 0;
+  struct {
+    std::atomic<uint64_t> used = 0, written = 0;
+  } immediate_passes_, deferred_passes_;
+  static bool
+  hazardsFree() {
+    return false;
+  }
 };
 
 } // namespace mullion
@@ -288,6 +294,7 @@ public:
   } state_;
 
   // what the functions under test ask of the rest of the context
+  static constexpr bool kDeferred = false;
   struct {
     WMT::Device
     GetMTLDevice() {
@@ -762,7 +769,7 @@ CopiedSource() {
   Context context;
   context.SwitchToRenderEncoder();
   ID3D11Resource renamed, source;
-  EXPECT(!context.RenamedCopyDestination(&renamed, &source, 0, 8) && !context.IsInPass(source.used_in_pass_));
+  EXPECT(!context.RenamedCopyDestination(&renamed, &source, 0, 8) && !context.IsInPass(source.immediate_passes_.used));
   EXPECT(context.RenamedCopyDestination(&renamed, &source, 0, 16));
   EXPECT(!context.HoistedUpdate(&source));
 }
