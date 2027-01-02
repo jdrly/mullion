@@ -21,8 +21,9 @@ that isn't the buffer's. Reading it could fault, even with the value thrown away
 compiler needs some for other things. What doesn't fit is spilled, and every pixel reads it back. The rows after the
 first 60 that the converter meets are read as before.
 
-**Where two stages share a function, only the first gets this.** A vertex and a hull shader become one Metal function,
-and so do a domain and a geometry shader. Both would count rows for the same registers.
+**Where two stages share a function, only one gets this.** A vertex and a hull shader become one Metal function, and so
+do a domain and a geometry shader. Both would count rows for the same registers, so it is the hull or the domain
+shader, whose constant buffer table is the function's first.
 
 **Computed rows and Direct3D 12 stay as they were.** A row the shader computes can't be a uniform. Direct3D 12's
 constants come through root signatures, which the converter reads in another way, and GW2 doesn't use them.

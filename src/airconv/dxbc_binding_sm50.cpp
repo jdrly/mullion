@@ -153,7 +153,7 @@ public:
 
   uint32_t ConstantBufferTableIndex = ~0u;
   uint32_t BindingTableIndex = ~0u;
-  // not for the second of two stages in one function: both would count rows for the same uniform registers
+  // of two stages in one function only for the one with the first table: both count rows for the same uniform registers
   bool UniformRows = true;
 
   std::map<RangeId, ConstantBufferInfo> ConstantBuffers;
