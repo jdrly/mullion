@@ -9,8 +9,11 @@ windres = 'arm64ec-w64-mingw32-windres'
 needs_exe_wrapper = true
 
 [built-in options]
-c_args = ['-marm64x']
-cpp_args = ['-marm64x']
+# every Mac that runs these DLLs is an M1 or newer, whose atomics are one instruction (LSE, ldapr) where the default,
+# Armv8.0, loops on exclusive pairs. not Apple's tuning: it aligns loops, which llvm-mingw 20261117 cannot write
+# Windows's unwind information for ("Failed to evaluate function length in SEH unwind info")
+c_args = ['-marm64x', '-mcpu=apple-m1', '-mtune=generic']
+cpp_args = ['-marm64x', '-mcpu=apple-m1', '-mtune=generic']
 c_link_args = ['-marm64x']
 cpp_link_args = ['-marm64x']
 
