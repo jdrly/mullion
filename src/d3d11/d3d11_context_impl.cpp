@@ -27,6 +27,7 @@
 #include <span>
 #include "d3d11_annotation.hpp"
 #include "mullion_geometry.hpp"
+#include "d3d11_constant_ring.hpp"
 #include "d3d11_context.hpp"
 #include "d3d11_device_child.hpp"
 #include "d3d11_sampler_emulation.hpp"
@@ -1374,6 +1375,7 @@ public:
           cmd.dst_offset = DstAlignedByteOffset + dst_offset;
         });
       } else if (auto dst_bind = GetResourceCommon(pDstBuffer)) {
+        SettleConstants(dst_bind);
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         UseWrappedResource(dst_bind, {}, true);
         EmitOP([=, dst = dst_bind->buffer(), counter = uav->counter(),
@@ -1414,6 +1416,19 @@ public:
 
     if (!pDstResource)
       return;
+
+    if constexpr (requires { ctx_state.constants; }) {
+      auto resource = GetResourceCommon(pDstResource);
+      auto length = resource->constants_length_;
+      if (length && (!pDstBox || (pDstBox->left == 0 && pDstBox->right == length))) {
+        auto update = ctx_state.constants.Write(resource, pSrcData);
+        if (update == ConstantRing::Update::Written)
+          DirtyBindingsOf(resource, D3D11_BIND_CONSTANT_BUFFER);
+        if (update != ConstantRing::Update::Refused)
+          return;
+      }
+      SettleConstants(resource);
+    }
 
     UINT buffer_len = 0, bind_flags = 0;
     auto dynamic = GetDynamicBuffer(pDstResource, &buffer_len, &bind_flags);
@@ -4100,6 +4115,19 @@ public:
     }
   }
 
+  // writes what the immediate context's ConstantRing has of the resource to the resource's own memory, before anything
+  // but a draw or dispatch of the context reads or writes it
+  void
+  SettleConstants(D3D11ResourceCommon *resource) {
+    if constexpr (requires { ctx_state.constants; })
+      if (auto row = ctx_state.constants.Find(resource)) {
+        UINT length = 0, bind_flags = 0;
+        auto dynamic = GetDynamicBuffer(resource, &length, &bind_flags);
+        UpdateRenamedBuffer(resource, dynamic, bind_flags, 0, row->Contents(), length);
+        ctx_state.constants.Drop(row);
+      }
+  }
+
   // an operation predication can leave out (D3D11.3 20.2): the immediate context decides as it is called, and a
   // deferred context's are left out when its list is executed
   struct PredicatedOperation {
@@ -4675,6 +4703,23 @@ public:
     return aligned;
   }
 
+  // a slot's constants as the table of a draw or dispatch has them: those of its range that lie in the buffer
+  // (D3D11.3 5.3.4.3.2)
+  ConstantBufferBinding
+  BoundConstants(const CONSTANT_BUFFER_B &entry) {
+    const uint64_t offset = uint64_t(entry.FirstConstant) << 4;
+    auto within = [&](uint64_t size) {
+      return size > offset ? uint32_t(std::min<uint64_t>(entry.NumConstants << 4, size - offset)) : 0;
+    };
+    if constexpr (requires { ctx_state.constants; })
+      if (auto row = ctx_state.constants.Find(entry.Buffer.ptr())) {
+        if (auto memory = ctx_state.constants.Read(*row))
+          EmitST([memory = std::move(memory)](ArgumentEncodingContext &enc) { enc.retainAllocation(memory.ptr()); });
+        return {nullptr, row->Address() + offset, within(entry.Buffer->constants_length_)};
+      }
+    return {entry.Buffer->buffer(), offset, within(entry.Buffer->buffer()->length())};
+  }
+
   template <PipelineStage stage, PipelineKind kind>
   void
   UploadShaderStageResourceBinding() {
@@ -4715,11 +4760,15 @@ public:
       RecordStageAccess<stage>(*managed_shader);
 
     if (reflection->NumConstantBuffers && dirty_cbuffer) {
+      auto arguments = managed_shader->constant_buffers_info();
+      auto bindings = AllocateCommandData<ConstantBufferBinding>(reflection->NumConstantBuffers);
+      for (uint32_t i = 0; i < reflection->NumConstantBuffers; i++)
+        if (auto slot = arguments[i].SM50BindingSlot; ShaderStage.ConstantBuffers.test_bound(slot))
+          bindings[i] = BoundConstants(ShaderStage.ConstantBuffers[slot]);
       // a pointer and a size for each
-      auto ConstantBufferCount = reflection->NumConstantBuffers;
-      auto offset = PreAllocateArgumentBuffer(ConstantBufferCount * 2 * sizeof(uint64_t), 32);
-      EmitST([=, cb = managed_shader->constant_buffers_info()](ArgumentEncodingContext &enc) {
-        enc.encodeConstantBuffers<stage, kind>(reflection, cb, offset);
+      auto offset = PreAllocateArgumentBuffer(reflection->NumConstantBuffers * 2 * sizeof(uint64_t), 32);
+      EmitST([=, bindings = std::move(bindings)](ArgumentEncodingContext &enc) {
+        enc.encodeConstantBuffers<stage, kind>(arguments, bindings.span(), offset);
       });
       ShaderStage.ConstantBuffers.clear_dirty();
     }
@@ -4882,36 +4931,21 @@ public:
     for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
       auto pConstantBuffer = ppConstantBuffers[slot - StartSlot];
       if (pConstantBuffer) {
-        // Windows reports the full default range; encoding clips it to the buffer (D3D11.3 5.3.4.3.2)
+        // Windows reports the full default range; BoundConstants clips it to the buffer
         UINT FirstConstant = pFirstConstant ? pFirstConstant[slot - StartSlot] : 0;
         UINT NumConstants = pNumConstants ? pNumConstants[slot - StartSlot]
                                           : D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
         bool replaced = false;
         auto &entry = ShaderStage.ConstantBuffers.bind(slot, {pConstantBuffer}, replaced);
-        if (!replaced) {
-          if (FirstConstant != entry.FirstConstant || NumConstants != entry.NumConstants) {
-            ShaderStage.ConstantBuffers.set_dirty(slot);
-            entry.FirstConstant = FirstConstant;
-            entry.NumConstants = NumConstants;
-            EmitST([=, offset = uint64_t(FirstConstant) << 4,
-                    length = NumConstants << 4](ArgumentEncodingContext &enc) {
-              enc.bindConstantBufferOffset<Stage>(slot, offset, length);
-            });
-          }
-          continue;
-        }
+        if (replaced)
+          entry.Buffer = GetResourceCommon(pConstantBuffer);
+        else if (FirstConstant != entry.FirstConstant || NumConstants != entry.NumConstants)
+          ShaderStage.ConstantBuffers.set_dirty(slot);
         entry.FirstConstant = FirstConstant;
         entry.NumConstants = NumConstants;
-        entry.Buffer = GetResourceCommon(pConstantBuffer);
-        EmitST([=, buffer = entry.Buffer->buffer(), offset = uint64_t(entry.FirstConstant) << 4,
-                length = entry.NumConstants << 4](ArgumentEncodingContext &enc) mutable {
-          enc.bindConstantBuffer<Stage>(slot, offset, length, forward_rc(buffer));
-        });
       } else {
         // BIND NULL
-        if (ShaderStage.ConstantBuffers.unbind(slot)) {
-          EmitST([=](ArgumentEncodingContext &enc) { enc.bindConstantBuffer<Stage>(slot, 0, 0, {}); });
-        }
+        ShaderStage.ConstantBuffers.unbind(slot);
       }
     }
   }
@@ -5280,6 +5314,8 @@ public:
          (DstX % dst_desc.StructureByteStride ||
           (SrcBox.right - SrcBox.left) % dst_desc.StructureByteStride)))
       return;
+    SettleConstants(GetResourceCommon(pDstResource));
+    SettleConstants(GetResourceCommon(pSrcResource));
     if (auto staging_dst = GetStagingResource(pDstResource, DstSubresource)) {
       if (auto staging_src = GetStagingResource(pSrcResource, SrcSubresource)) {
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
@@ -7611,12 +7647,6 @@ public:
   template <PipelineStage Stage>
   void RestoreEncodingContextStageState() {
       auto &ShaderStage = state_.ShaderStages[Stage];
-      for (const auto &[slot, entry] : ShaderStage.ConstantBuffers) {
-        EmitST([=, buffer = entry.Buffer->buffer(), offset = uint64_t(entry.FirstConstant) << 4,
-                length = entry.NumConstants << 4](ArgumentEncodingContext &enc) mutable {
-          enc.bindConstantBuffer<Stage>(slot, offset, length, forward_rc(buffer));
-        });
-      }
       for (const auto &[slot, entry] : ShaderStage.Samplers) {
         EmitST([=, sampler = entry.Sampler->sampler()](ArgumentEncodingContext &enc) mutable {
           enc.bindSampler<Stage>(slot, forward_rc(sampler));

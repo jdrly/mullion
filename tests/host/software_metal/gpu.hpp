@@ -89,7 +89,9 @@ struct Buffer : Object {
   uint64_t length;
   bool owned;
   static inline std::atomic<unsigned> made;
+  static inline std::atomic<uint64_t> live; // the bytes of all there are
   ~Buffer() {
+    live -= length;
     if (owned)
       std::free(bytes);
   }
@@ -114,6 +116,7 @@ MTLDevice_newBuffer(obj_handle_t, WMTBufferInfo *info) {
   }
   info->gpu_address = reinterpret_cast<uint64_t>(buffer->bytes);
   Buffer::made++;
+  Buffer::live += buffer->length;
   return Handle(buffer);
 }
 void

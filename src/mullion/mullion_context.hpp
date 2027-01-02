@@ -37,6 +37,7 @@
 #include "../airconv/airconv_public.h"
 #include <atomic>
 #include <cassert>
+#include <span>
 
 #define MULLION_IMPLEMENT_ME __builtin_unreachable();
 #define MULLION_UNREACHABLE __builtin_unreachable();
@@ -78,12 +79,11 @@ struct VertexBufferBinding {
   unsigned stride;
 };
 
-// the constants of the buffer a stage sees: `length` bytes from `offset`, which can lie past 4 GB (a range starts at
-// any UINT number of constants)
+// the constants of a slot: `length` bytes from `offset` of the buffer, or without one from the GPU address `offset`
 struct ConstantBufferBinding {
   Rc<Buffer> buffer;
-  uint64_t offset;
-  unsigned length;
+  uint64_t offset = 0;
+  uint32_t length = 0;
 };
 
 struct SamplerBinding {
@@ -453,25 +453,6 @@ public:
 
   template <PipelineStage stage>
   void
-  bindConstantBuffer(unsigned slot, uint64_t offset, unsigned length, Rc<Buffer> &&buffer) {
-    unsigned idx = slot + 14 * unsigned(stage);
-    auto &entry = cbuf_[idx];
-    entry.offset = offset;
-    entry.length = length;
-    entry.buffer = std::move(buffer);
-  }
-
-  template <PipelineStage stage>
-  void
-  bindConstantBufferOffset(unsigned slot, uint64_t offset, unsigned length) {
-    unsigned idx = slot + 14 * unsigned(stage);
-    auto &entry = cbuf_[idx];
-    entry.offset = offset;
-    entry.length = length;
-  }
-
-  template <PipelineStage stage>
-  void
   bindSampler(unsigned slot, Rc<Sampler> sampler) {
     unsigned idx = slot + 16 * unsigned(stage);
     auto &entry = sampler_[idx];
@@ -574,7 +555,6 @@ public:
   void clearState() {
     vbuf_ = {{}};
     ibuf_ = {};
-    cbuf_ = {{}};
     sampler_ = {{}};
     resview_ = {{}};
     om_uav_ = {{}};
@@ -583,9 +563,10 @@ public:
   }
 
   template <PipelineKind kind> void encodeVertexBuffers(uint32_t ia_slot_mask, uint64_t argument_buffer_offset);
+  // bindings: those of the shader's constant buffers, in their order
   template <PipelineStage stage, PipelineKind kind>
   void encodeConstantBuffers(
-      const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+      const MTL_SM50_SHADER_ARGUMENT *constant_buffers, std::span<const ConstantBufferBinding> bindings,
       uint64_t argument_buffer_offset
   );
   template <PipelineStage stage, PipelineKind kind>
@@ -914,7 +895,6 @@ private:
   std::array<VertexBufferBinding, kVertexBufferSlots> vbuf_;
   Rc<Buffer> ibuf_;
 
-  std::array<ConstantBufferBinding, 14 * kStages> cbuf_;
   std::array<SamplerBinding, 16 * kStages> sampler_;
   std::array<ResourceViewBinding, kSRVBindings * kStages> resview_;
 

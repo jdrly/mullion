@@ -12,6 +12,7 @@ namespace mullion {
 struct ContextInternalState {
   using device_mutex_t = d3d11_device_mutex;
   CommandQueue &cmd_queue;
+  ConstantRing constants;
   bool has_dirty_op_since_last_event = false;
   uint64_t acquired_seq = 0;
   std::unordered_map<Texture *, std::pair<Com<D3D11ResourceCommon, false>, std::function<void(ArgumentEncodingContext &)>>> returned;
@@ -123,7 +124,7 @@ public:
   MTLD3D11ImmediateContext(MTLD3D11Device *pDevice, CommandQueue &cmd_queue) :
       ImmediateContextBase(pDevice, ctx_state, pDevice->mutex),
       cmd_queue(cmd_queue),
-      ctx_state({cmd_queue}),
+      ctx_state({cmd_queue, {cmd_queue, pDevice->GetMTLDevice(), pDevice->GetMullionDevice().residency()}}),
       d3dmt_(this, mutex),
       video_(this) {
         ignore_map_flag_no_wait_ = Config::getInstance().getOption<bool>("d3d11.ignoreMapFlagNoWait", false);
@@ -194,6 +195,7 @@ public:
     // or a copy that goes before the open render pass (HoistedUpdate, HoistedCopy): it would see it as it was then
     if (MapType != D3D11_MAP_READ)
       WrittenInPass(GetResourceCommon(pResource));
+    SettleConstants(GetResourceCommon(pResource));
     if (auto &wrapped = GetResourceCommon(pResource)->wrapped_resource) {
       D3D12_RANGE no_read{};
       HRESULT hr = wrapped->Map(Subresource, MapType == D3D11_MAP_WRITE ? &no_read : nullptr,
@@ -610,6 +612,8 @@ public:
   Flush1(D3D11_CONTEXT_TYPE Type, HANDLE hEvent) override {
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
+    // an application that has released a buffer finds it gone after a flush, and its private data with it
+    SettleConstantsIf([](auto &row) { return row.buffer->GetPrivateRefCount() == 1; });
     if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
       InvalidateCurrentPass(true);
       Commit();
@@ -750,6 +754,7 @@ public:
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
     ResetEncodingContextState();
+    SettleConstantsIf([](auto &) { return true; });
     promote_flush = false;
     Execute(pCommandList);
     pass_planes_.Restart(true);
@@ -774,6 +779,15 @@ public:
     return D3D11_DEVICE_CONTEXT_IMMEDIATE;
   }
 
+  // settles the constant buffers whose rows `settles` is true of
+  void
+  SettleConstantsIf(auto &&settles) {
+    auto &rows = ctx_state.constants.Rows();
+    for (auto i = rows.size(); i--;) // the last one takes the place of one that goes
+      if (settles(rows[i]))
+        SettleConstants(rows[i].buffer.ptr());
+  }
+
   virtual void
   WaitUntilGPUIdle() override {
     uint64_t seq = cmd_queue.CurrentSeqId();
@@ -787,6 +801,8 @@ public:
     promote_flush = false;
     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
     ctx_state.cmd_queue.CommitCurrentChunk();
+    SettleConstantsIf([kept = ctx_state.constants.KeptSince()](auto &row) { return row.written < kept; });
+    ctx_state.constants.FreeIdle();
     ctx_state.has_dirty_op_since_last_event = false;
     pass_planes_.Restart(false);
   };

@@ -165,6 +165,9 @@ struct D3D11ResourceCommon : ID3D11Resource {
   // its own use, whatever contexts recording on other threads do. more than N may be only theirs, which is taken as a
   // use too: that ends a pass, where a use missed would reorder it
   std::atomic<uint64_t> used_in_pass_ = 0, written_in_pass_ = 0;
+  // a constant buffer's length if an UpdateSubresource of the whole of it on the immediate context goes to that
+  // context's ConstantRing, or 0, and 1 + its row there, which only that context looks at, or 0
+  uint32_t constants_length_ = 0, constants_row_ = 0;
 
   const Rc<Buffer> &buffer() const {
     return buffer_;

@@ -337,6 +337,15 @@ struct Context {
         std::copy(from->begin() + begin, from->begin() + end, to->begin() + offset);
     });
   }
+  // the count that `counted` has in its counter, which is 0
+  void
+  Count(const TestBuffer &to, uint32_t offset, ID3D11UnorderedAccessView *counted) {
+    real->CopyStructureCount(to.real.ptr(), offset, counted);
+    Model([=, to = to.bytes](State &state) {
+      if (!state.skips)
+        std::fill_n(to->begin() + offset, 4, std::byte(0));
+    });
+  }
   void
   Map(const TestBuffer &buffer, D3D11_MAP map, uint32_t offset, const Bytes &data) {
     D3D11_MAPPED_SUBRESOURCE mapped;
@@ -484,8 +493,17 @@ Compare(const std::string &test, std::string difference = {}) {
 static void
 Updates() {
   auto &c = Begin(kLarge);
-  for (uint32_t size : {16, 48, 256, 1008, 1024, 1040, 4080, 4096, 4112, 65520, 65536}) {
+  Com<ID3D11Buffer> structures;
+  D3D11_BUFFER_DESC desc{256, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+                         D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16};
+  EXPECT(SUCCEEDED(device->CreateBuffer(&desc, nullptr, &structures)));
+  Com<ID3D11UnorderedAccessView> counted;
+  D3D11_UNORDERED_ACCESS_VIEW_DESC view{DXGI_FORMAT_UNKNOWN, D3D11_UAV_DIMENSION_BUFFER};
+  view.Buffer = {0, 16, D3D11_BUFFER_UAV_FLAG_COUNTER};
+  EXPECT(SUCCEEDED(device->CreateUnorderedAccessView(structures.ptr(), &view, &counted)));
+  for (uint32_t size : {16, 48, 256, 1008, 1024, 1040, 4080, 4096, 4112, 65520, 65536, 65552}) {
     auto buffer = MakeBuffer(size), other = MakeBuffer(size);
+    auto dynamic = MakeBuffer(size, kConstants, D3D11_USAGE_DYNAMIC);
     auto one = Pattern(size, 1), two = Pattern(size, 2), last = one;
     last[size - 1] ^= std::byte(1);
     c.Constants(kVertex, 3, buffer);
@@ -501,9 +519,14 @@ Updates() {
     c.Update(buffer, last);
     c.Draw();
     c.Copy(buffer, 0, other, size - 16, size);
+    c.Draw();
     c.Update(buffer, last);
     c.Draw();
     c.Update(buffer, size - 16, Pattern(16, 3));
+    c.Draw();
+    c.Update(buffer, last);
+    c.Draw();
+    c.Count(buffer, size - 4, counted.ptr());
     c.Draw();
     c.Update(buffer, last);
     c.Draw();
@@ -516,21 +539,31 @@ Updates() {
     c.Update(buffer, one);
     c.Constants(kPixel, 3, other);
     c.Draw();
+    c.Constants(kPixel, 3, dynamic);
+    c.Update(dynamic, one);
+    c.Draw();
+    c.Map(dynamic, D3D11_MAP_WRITE_DISCARD, 0, two);
+    c.Draw();
+    c.Update(dynamic, one);
+    c.Draw();
   }
   Compare("updates");
 }
 
-// a dynamic buffer that is filled once, a range after the other, and one that is updated so
+// buffers that are filled whole, then a range after the other, one by maps and one by updates
 static void
 Maps() {
   auto &c = Begin();
   auto dynamic = MakeBuffer(65536, kConstants, D3D11_USAGE_DYNAMIC), buffer = MakeBuffer(65536);
   for (uint32_t round = 0; round < 3; round++) {
-    c.Map(dynamic, D3D11_MAP_WRITE_DISCARD, 0, Pattern(65536, round));
+    if (round == 1)
+      c.Update(dynamic, Pattern(65536, round));
+    else
+      c.Map(dynamic, D3D11_MAP_WRITE_DISCARD, 0, Pattern(65536, round));
     c.Update(buffer, Pattern(65536, round));
     for (uint32_t i = 0; i < 64; i++) {
       c.Map(dynamic, D3D11_MAP_WRITE_NO_OVERWRITE, i * 1024, Pattern(1024, 100 + i));
-      c.Update(buffer, i * 1024, Pattern(1024, 200 + i), D3D11_COPY_NO_OVERWRITE);
+      c.Update(buffer, i * 1024, Pattern(1024, 200 + i), i || !round ? D3D11_COPY_NO_OVERWRITE : D3D11_COPY_DISCARD);
       c.Constants(kVertex, 3, dynamic, i * 64, 64);
       c.Constants(kPixel, 3, buffer, i * 64, 64);
       c.Draw();
@@ -656,7 +689,17 @@ Releases() {
   for (auto &list : lists)
     c.Execute(list, true);
   c.Draw();
-  Compare("releases");
+  // a buffer that nothing has bound goes with the next flush, and lets go of its private data
+  auto references = [] { return target.real->AddRef(), target.real->Release(); };
+  c.Clear();
+  auto before = references();
+  auto buffer = MakeBuffer(256);
+  static constexpr GUID kData{1, 2, 3, {}};
+  EXPECT(SUCCEEDED(buffer.real->SetPrivateDataInterface(kData, target.real.ptr())));
+  c.Update(buffer, Pattern(256, 1));
+  buffer = {};
+  c.real->Flush();
+  Compare("releases", references() == before ? "" : "a released buffer stays after a flush");
 }
 
 // an occlusion query is read while the threads that write it may still do so, which isn't what this test is about
@@ -706,20 +749,56 @@ Predicates() {
   Compare("predicates");
 }
 
-// more contents than any one allocation holds, while the GPU reads none of them
+// more contents than any one allocation holds, while the GPU reads none of them, and no memory kept for them after
 static void
 Floods() {
   auto &c = Begin();
   auto buffer = MakeBuffer(65536);
   c.Constants(kVertex, 3, buffer);
   GPU::Hold(true);
-  for (uint32_t i = 0; i < 1100; i++) { // 68 MB
+  for (uint32_t i = 0; i < 2200; i++) { // 138 MB
     c.Update(buffer, Pattern(65536, i));
-    c.Draw();
+    if (i % 2)
+      c.Draw();
   }
   c.real->Flush();
   c.Draw();
-  Compare("floods");
+  Finish();
+  int64_t flooded = ::Buffer::live;
+  for (uint32_t i = 0; i < 24; i++) {
+    c.Update(buffer, Pattern(65536, i));
+    c.Draw();
+    c.real->Flush();
+  }
+  Finish();
+  int64_t freed = flooded - ::Buffer::live;
+  Compare("floods", freed < 64 << 20 ? str::format(freed >> 20, " MB of ", flooded >> 20, " freed") : std::string());
+}
+
+// contents that stay while more than a chunk's memory goes by around them, and keep little of it from use again
+static void
+Stays() {
+  auto &c = Begin();
+  auto passing = MakeBuffer(65536);
+  std::vector<TestBuffer> staying;
+  int64_t before = ::Buffer::live;
+  for (uint32_t frame = 0; frame < 40; frame++) {
+    c.Update(staying.emplace_back(MakeBuffer(1024)), Pattern(1024, frame));
+    c.Constants(kVertex, 3, passing);
+    for (uint32_t i = 0; i < 80; i++) { // 5 MB
+      c.Update(passing, Pattern(65536, i));
+      if (i % 8 == 0)
+        c.Draw();
+    }
+    for (uint32_t i = frame < 8 ? 0 : frame - 7; i <= frame; i++) {
+      c.Constants(kVertex, 3, staying[i]);
+      c.Draw();
+    }
+    c.real->Flush();
+    Finish();
+  }
+  int64_t more = ::Buffer::live - before;
+  Compare("stays", more > 96 << 20 ? str::format(more >> 20, " MB more") : std::string());
 }
 
 // contents that stay or change while the GPU is many chunks behind, then none
@@ -1110,6 +1189,7 @@ main() {
   Releases();
   Predicates();
   Floods();
+  Stays();
   Delays();
   Steady();
   Threads();
