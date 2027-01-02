@@ -167,6 +167,8 @@ struct D3D11ResourceCommon : ID3D11Resource {
   struct PassNumbers {
     std::atomic<uint64_t> used = 0, written = 0;
   } immediate_passes_, deferred_passes_;
+  // the immediate context's last chunk that holds a reference to buffer_ and texture_ (KeepResource)
+  uint64_t kept_in_chunk_ = 0;
   // a constant buffer's length if an UpdateSubresource of the whole of it on the immediate context goes to that
   // context's ConstantRing, or 0, and 1 + its row there, which only that context looks at, or 0
   uint32_t constants_length_ = 0, constants_row_ = 0;

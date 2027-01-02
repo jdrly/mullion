@@ -321,37 +321,48 @@ ArgumentEncodingContext::encodeConstantBuffers(
 };
 
 template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Vertex, PipelineKind::Ordinary>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
+    const MTL_SM50_SHADER_ARGUMENT *arguments, std::span<const ShaderResourceBinding> bindings,
+    uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Pixel, PipelineKind::Ordinary>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
+    const MTL_SM50_SHADER_ARGUMENT *arguments, std::span<const ShaderResourceBinding> bindings,
+    uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Vertex, PipelineKind::Tessellation>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
+    const MTL_SM50_SHADER_ARGUMENT *arguments, std::span<const ShaderResourceBinding> bindings,
+    uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Pixel, PipelineKind::Tessellation>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
+    const MTL_SM50_SHADER_ARGUMENT *arguments, std::span<const ShaderResourceBinding> bindings,
+    uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Hull, PipelineKind::Tessellation>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
+    const MTL_SM50_SHADER_ARGUMENT *arguments, std::span<const ShaderResourceBinding> bindings,
+    uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Domain, PipelineKind::Tessellation>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
+    const MTL_SM50_SHADER_ARGUMENT *arguments, std::span<const ShaderResourceBinding> bindings,
+    uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Geometry, PipelineKind::Tessellation>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
+    const MTL_SM50_SHADER_ARGUMENT *arguments, std::span<const ShaderResourceBinding> bindings,
+    uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Compute, PipelineKind::Ordinary>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
+    const MTL_SM50_SHADER_ARGUMENT *arguments, std::span<const ShaderResourceBinding> bindings,
+    uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Vertex, PipelineKind::Geometry>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
+    const MTL_SM50_SHADER_ARGUMENT *arguments, std::span<const ShaderResourceBinding> bindings,
+    uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Geometry, PipelineKind::Geometry>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
+    const MTL_SM50_SHADER_ARGUMENT *arguments, std::span<const ShaderResourceBinding> bindings,
+    uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Pixel, PipelineKind::Geometry>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
+    const MTL_SM50_SHADER_ARGUMENT *arguments, std::span<const ShaderResourceBinding> bindings,
+    uint64_t argument_buffer_offset
 );
 
 inline uint64_t
@@ -362,10 +373,8 @@ TextureMetadata(uint32_t array_length, float min_lod) {
 template <PipelineStage stage, PipelineKind kind>
 void
 ArgumentEncodingContext::encodeShaderResources(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t offset
+    const MTL_SM50_SHADER_ARGUMENT *arguments, std::span<const ShaderResourceBinding> bindings, uint64_t offset
 ) {
-
-  auto BindingCount = reflection->NumArguments;
   uint64_t *encoded_buffer = getMappedArgumentBuffer<uint64_t, stage == PipelineStage::Compute>(offset);
   // an unbound texture's stand-in, of the type the argument names (InternalCommandLibrary::UnboundTexture)
   auto unbound = [&](const MTL_SM50_SHADER_ARGUMENT &arg, bool write) {
@@ -381,15 +390,14 @@ ArgumentEncodingContext::encodeShaderResources(
   };
   auto &UAVBindingSet = stage == PipelineStage::Compute ? cs_uav_ : om_uav_;
 
-  for (unsigned i = 0; i < BindingCount; i++) {
+  for (size_t i = 0; i < bindings.size(); i++) {
     auto &arg = arguments[i];
     switch (arg.Type) {
     case SM50BindingType::ConstantBuffer: {
       MULLION_UNREACHABLE
     }
     case SM50BindingType::Sampler: {
-      auto slot = 16 * unsigned(stage) + arg.SM50BindingSlot;
-      auto &sampler = sampler_[slot].sampler;
+      auto sampler = bindings[i].sampler;
       if (!sampler) {
         encoded_buffer[arg.StructurePtrOffset] = dummy_sampler_info_.gpu_resource_id;
         encoded_buffer[arg.StructurePtrOffset + 1] = dummy_sampler_info_.gpu_resource_id;
@@ -402,11 +410,10 @@ ArgumentEncodingContext::encodeShaderResources(
       break;
     }
     case SM50BindingType::SRV: {
-      auto slot = 128 * unsigned(stage) + arg.SM50BindingSlot;
-      auto &srv = resview_[slot];
+      auto &srv = bindings[i];
 
       if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
-        if (srv.buffer.ptr()) {
+        if (srv.buffer) {
           auto [srv_alloc, offset] = access<stage>(srv.buffer, srv.slice.byteOffset, srv.slice.byteLength, ResourceAccess::Read);
           encoded_buffer[arg.StructurePtrOffset] = srv_alloc->gpuAddress() + offset + srv.slice.byteOffset;
           encoded_buffer[arg.StructurePtrOffset + 1] = srv.slice.byteLength;
@@ -416,12 +423,12 @@ ArgumentEncodingContext::encodeShaderResources(
           encoded_buffer[arg.StructurePtrOffset + 1] = 0;
         }
       } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
-        if (srv.buffer.ptr()) {
+        if (srv.buffer) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
           auto [view, first] = accessView<stage>(srv.buffer, srv.viewId, ResourceAccess::Read, srv.slice.firstElement);
           encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
           encoded_buffer[arg.StructurePtrOffset + 1] = ((uint64_t)srv.slice.elementCount << 32) | first;
-        } else if (srv.texture.ptr()) {
+        } else if (srv.texture) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
           auto viewIdChecked = srv.texture->checkViewUseArray(srv.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
           // the resource's clamp, counted from the view's first level. a clamp past the view's last level leaves it

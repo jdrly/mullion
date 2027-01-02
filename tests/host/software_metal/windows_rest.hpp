@@ -46,6 +46,9 @@ BOOL QueryPerformanceFrequency(LARGE_INTEGER *);
 unsigned long long GetTickCount64();
 void OutputDebugStringA(const char *);
 void DebugBreak();
+namespace mullion {
+HRESULT openHandleByName(const WCHAR *, DWORD, HANDLE *); // mullion_fence.hpp's, which only Windows has
+}
 
 // Direct3D's
 constexpr HRESULT D3D11_ERROR_TOO_MANY_UNIQUE_STATE_OBJECTS = 0x887c0001,

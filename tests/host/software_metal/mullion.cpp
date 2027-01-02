@@ -18,6 +18,7 @@
 #include "../../../src/mullion/mullion_residency.cpp"
 #include "../../../src/mullion/mullion_resource_initializer.cpp"
 #include "../../../src/mullion/mullion_sampler.cpp"
+#include "../../../src/mullion/mullion_scaler.cpp"
 #include "../../../src/mullion/mullion_staging.cpp"
 #include "../../../src/mullion/mullion_subresource.cpp"
 #include "../../../src/mullion/mullion_tessellation_templates.cpp"

@@ -9,6 +9,7 @@
 // copies of the buffers
 #include "software_metal/device.hpp"
 #include "DXBCParser/BlobContainer.h"
+#include "d3d11_subsample.hpp"
 #include <array>
 #include <deque>
 #include <optional>
@@ -38,30 +39,57 @@ struct TestBuffer {
   Com<ID3D11Buffer> real;
   Com<ID3D11ShaderResourceView> view;
   Com<ID3D11RenderTargetView> target;
+  Com<ID3D11UnorderedAccessView> unordered;
   std::shared_ptr<Bytes> bytes;
   uint32_t size = 0;
 };
 
-static constexpr UINT kConstants = D3D11_BIND_CONSTANT_BUFFER,
-                      kInOut = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+static constexpr UINT kConstants = D3D11_BIND_CONSTANT_BUFFER, kIn = D3D11_BIND_SHADER_RESOURCE,
+                      kInOut = kIn | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS;
 static TestBuffer
 MakeBuffer(uint32_t size, UINT bind = kConstants, D3D11_USAGE usage = D3D11_USAGE_DEFAULT) {
   static uint32_t seed = 1000;
   TestBuffer buffer{.bytes = std::make_shared<Bytes>(Pattern(size, ++seed)), .size = size};
   D3D11_BUFFER_DESC desc{size, usage, bind};
   desc.CPUAccessFlags = usage == D3D11_USAGE_DYNAMIC ? D3D11_CPU_ACCESS_WRITE : 0;
-  desc.MiscFlags = bind == kInOut ? D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS : 0;
+  desc.MiscFlags = bind & D3D11_BIND_SHADER_RESOURCE ? D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS : 0;
   D3D11_SUBRESOURCE_DATA data{buffer.bytes->data()};
   EXPECT(SUCCEEDED(device->CreateBuffer(&desc, &data, &buffer.real)));
-  if (bind == kInOut) {
+  if (bind & D3D11_BIND_SHADER_RESOURCE) {
     D3D11_SHADER_RESOURCE_VIEW_DESC view{DXGI_FORMAT_R32_TYPELESS, D3D11_SRV_DIMENSION_BUFFEREX};
     view.BufferEx = {0, size / 4, D3D11_BUFFEREX_SRV_FLAG_RAW};
     EXPECT(SUCCEEDED(device->CreateShaderResourceView(buffer.real.ptr(), &view, &buffer.view)));
+  }
+  if (bind & D3D11_BIND_RENDER_TARGET) {
     D3D11_RENDER_TARGET_VIEW_DESC output{DXGI_FORMAT_R32_UINT, D3D11_RTV_DIMENSION_BUFFER};
     output.Buffer.NumElements = size / 4;
     EXPECT(SUCCEEDED(device->CreateRenderTargetView(buffer.real.ptr(), &output, &buffer.target)));
   }
+  if (bind & D3D11_BIND_UNORDERED_ACCESS) {
+    D3D11_UNORDERED_ACCESS_VIEW_DESC output{DXGI_FORMAT_R32_TYPELESS, D3D11_UAV_DIMENSION_BUFFER};
+    output.Buffer = {0, size / 4, D3D11_BUFFER_UAV_FLAG_RAW};
+    EXPECT(SUCCEEDED(device->CreateUnorderedAccessView(buffer.real.ptr(), &output, &buffer.unordered)));
+  }
   return buffer;
+}
+
+// a texture, whose width is all that tells it from others. the model has it as a buffer of that
+static TestBuffer
+MakeTexture(UINT bind = kInOut, uint32_t size = 0) {
+  static uint32_t last = 0;
+  uint32_t width = size ? size : ++last;
+  TestBuffer texture{.bytes = std::make_shared<Bytes>(4), .size = 4};
+  std::memcpy(texture.bytes->data(), &width, 4);
+  D3D11_TEXTURE2D_DESC desc{width, size ? size : 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}};
+  desc.BindFlags = bind;
+  Com<ID3D11Texture2D> real;
+  EXPECT(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &real)));
+  EXPECT(SUCCEEDED(device->CreateShaderResourceView(real.ptr(), nullptr, &texture.view)));
+  if (bind & D3D11_BIND_RENDER_TARGET)
+    EXPECT(SUCCEEDED(device->CreateRenderTargetView(real.ptr(), nullptr, &texture.target)));
+  if (bind & D3D11_BIND_UNORDERED_ACCESS)
+    EXPECT(SUCCEEDED(device->CreateUnorderedAccessView(real.ptr(), nullptr, &texture.unordered)));
+  return texture;
 }
 
 static constexpr uint32_t kMinMax = SM50_SHADER_FLAG_NO_MINMAX_FILTER,
@@ -103,8 +131,21 @@ struct StageState {
 };
 struct State {
   std::map<uint32_t, StageState> stages;
-  std::shared_ptr<Bytes> target;
+  std::shared_ptr<Bytes> target, unordered; // the graphics stages' output, and the compute stage's
   bool skips = false; // what a predicate can
+
+  const std::shared_ptr<Bytes> &
+  Output(uint32_t stage) const {
+    return stage == D3D11_SB_COMPUTE_SHADER ? unordered : target;
+  }
+  // an input that becomes an output is unbound (5.3.9.4)
+  void
+  TakeInputs(const std::shared_ptr<Bytes> &output, bool compute) {
+    for (auto &[stage, bound] : stages)
+      for (auto &[_, resource] : bound.resources)
+        if (resource == output && compute == (stage == D3D11_SB_COMPUTE_SHADER))
+          resource = nullptr;
+  }
 };
 using Calls = std::vector<std::function<void(State &)>>;
 
@@ -112,7 +153,7 @@ using Calls = std::vector<std::function<void(State &)>>;
 struct Reads {
   struct Stage {
     std::map<uint32_t, Bytes> constants;
-    std::map<uint32_t, uint32_t> buffers;
+    std::map<uint32_t, uint32_t> resources;
     std::map<uint32_t, TestSampler> samplers;
   };
   std::map<uint32_t, Stage> stages;
@@ -137,11 +178,12 @@ Expect(State &state, uint32_t draw, bool dispatch) {
         for (uint64_t row = 0; row < std::min<uint64_t>(rows, count) && (first + row + 1) * 16 <= buffer->size(); row++)
           std::memcpy(&bytes[row * 16], &(*buffer)[(first + row) * 16], 16);
     }
-    for (auto slot : shader.buffers) {
-      read.buffers[slot] = ~0u;
-      if (auto &bytes = bound.resources[slot])
-        std::memcpy(&read.buffers[slot], bytes->data(), 4);
-    }
+    for (auto slots : {&shader.buffers, &shader.textures})
+      for (auto slot : *slots) {
+        read.resources[slot] = ~0u;
+        if (auto &bytes = bound.resources[slot])
+          std::memcpy(&read.resources[slot], bytes->data(), 4);
+      }
     for (auto slot : shader.samplers)
       read.samplers[slot] = bound.samplers[slot];
   }
@@ -170,7 +212,7 @@ struct Program {
   uint32_t index;
   Com<IUnknown> shader;
 };
-enum { kSmall, kOther, kLarge, kNothing, kPrograms };
+enum { kSmall, kOther, kLarge, kNothing, kStretch, kPrograms };
 static std::map<uint32_t, std::array<Program, kPrograms>> programs;
 
 static Program
@@ -266,7 +308,7 @@ struct Context {
   Resource(uint32_t stage, uint32_t slot, const TestBuffer &buffer) {
     OF_STAGE(SetShaderResources, slot, 1, &buffer.view);
     Model([=, bytes = buffer.bytes](State &state) {
-      state.stages[stage].resources[slot] = bytes == state.target ? nullptr : bytes;
+      state.stages[stage].resources[slot] = bytes == state.Output(stage) ? nullptr : bytes;
     });
   }
   void
@@ -274,16 +316,22 @@ struct Context {
     OF_STAGE(SetSamplers, slot, 1, &sampler.real);
     Model([=](State &state) { state.stages[stage].samplers[slot] = sampler; });
   }
-  // (no test reads a target in a compute shader, which the spec doesn't say the effect of)
+  // (no test has an output of the graphics stages as the compute stage's input or the other way round, which the spec
+  // doesn't say the effect of)
   void
   Target(const TestBuffer &buffer) {
     real->OMSetRenderTargets(1, &buffer.target, nullptr);
     Model([bytes = buffer.bytes](State &state) {
       state.target = bytes;
-      for (auto &[_, stage] : state.stages)
-        for (auto &[_, resource] : stage.resources)
-          if (resource == bytes)
-            resource = nullptr;
+      state.TakeInputs(bytes, false);
+    });
+  }
+  void
+  Unordered(const TestBuffer &buffer) {
+    real->CSSetUnorderedAccessViews(0, 1, &buffer.unordered, nullptr);
+    Model([bytes = buffer.bytes](State &state) {
+      state.unordered = bytes;
+      state.TakeInputs(bytes, true);
     });
   }
   // all that a draw and a dispatch need to run, with the stages in front of the rasterizer that are wanted
@@ -361,9 +409,9 @@ struct Context {
     return ++last;
   }
   void
-  Draw() {
+  Draw(UINT vertices = 3) {
     auto draw = Number();
-    real->Draw(3, draw);
+    real->Draw(vertices, draw);
     Model([=](State &state) { Expect(state, draw, false); });
   }
   void
@@ -417,7 +465,7 @@ Begin(int program = kSmall) {
 // waits until the GPU has run everything
 static void
 Finish() {
-  GPU::Hold(false);
+  GPU::Hold(Held::Nothing);
   Com<ID3D11Query> done;
   D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT};
   EXPECT(SUCCEEDED(device->CreateQuery(&desc, &done)));
@@ -447,10 +495,10 @@ Difference() {
               int(bytes[at])
           );
       }
-      for (auto &[slot, value] : want.buffers)
-        if (got.buffers[slot] != value)
+      for (auto &[slot, value] : want.resources)
+        if (got.resources[slot] != value)
           return str::format(
-              draw, " reads ", got.buffers[slot], " of ", Name(stage), " shader resource ", slot, ", not ", value
+              draw, " reads ", got.resources[slot], " of ", Name(stage), " shader resource ", slot, ", not ", value
           );
       for (auto &[slot, sampler] : want.samplers) {
         auto level = got.samplers[slot]->lod_max_clamp;
@@ -662,33 +710,50 @@ Lists() {
   Compare("lists");
 }
 
-// buffers that nothing holds any more but what reads them: a stage, a list and the GPU
+// resources that nothing holds any more but what reads them: a stage, a list, a chunk and the GPU
 static void
 Releases() {
   auto &c = Begin();
   auto context = Context::Deferred();
-  std::vector<List> lists;
-  GPU::Hold(true);
-  for (uint32_t i = 0; i < 40; i++) {
-    uint32_t size = i % 2 ? 1024 : 4096;
-    auto buffer = MakeBuffer(size);
-    c.Constants(kVertex, 3, buffer);
-    c.Update(buffer, Pattern(size, i));
+  for (auto held : {Held::GPU, Held::Encoding}) {
+    std::vector<List> lists;
+    GPU::Hold(held);
+    // for one chunk, and for three
+    auto bind = [](Context &context, uint32_t stage, uint32_t constants, uint32_t buffer, uint32_t texture) {
+      context.Constants(stage, constants, MakeBuffer(256));
+      context.Resource(stage, buffer, MakeBuffer(16, kInOut));
+      context.Resource(stage, texture, MakeTexture());
+    };
+    for (uint32_t i = 0; i < 40; i++) {
+      if (i % 24 == 0)
+        bind(c, kVertex, 0, 1, 3);
+      bind(c, kVertex, 3, 2, 4);
+      c.Draw();
+      uint32_t size = i % 2 ? 1024 : 4096;
+      auto buffer = MakeBuffer(size);
+      c.Constants(kPixel, 3, buffer);
+      c.Update(buffer, Pattern(size, i));
+      c.Draw();
+      context.Pipeline(target);
+      context.Constants(kVertex, 3, buffer);
+      bind(context, kPixel, 0, 2, 4);
+      context.Draw();
+      lists.push_back(context.Finish());
+      c.Update(buffer, Pattern(size, 100 + i));
+      buffer = {};
+      c.Draw();
+      if (i % 8 == 7)
+        c.real->Flush();
+    }
+    c.Clear();
+    for (auto &list : lists) {
+      c.Execute(list, true);
+      list = {};
+    }
+    c.Pipeline(target);
     c.Draw();
-    context.Pipeline(target);
-    context.Constants(kPixel, 3, buffer);
-    context.Draw();
-    lists.push_back(context.Finish());
-    c.Update(buffer, Pattern(size, 100 + i));
-    buffer = {};
-    c.Draw();
-    if (i % 8 == 7)
-      c.real->Flush();
+    Finish();
   }
-  c.Constants(kVertex, 3, {});
-  for (auto &list : lists)
-    c.Execute(list, true);
-  c.Draw();
   // a buffer that nothing has bound goes with the next flush, and lets go of its private data
   auto references = [] { return target.real->AddRef(), target.real->Release(); };
   c.Clear();
@@ -755,7 +820,7 @@ Floods() {
   auto &c = Begin();
   auto buffer = MakeBuffer(65536);
   c.Constants(kVertex, 3, buffer);
-  GPU::Hold(true);
+  GPU::Hold(Held::GPU);
   for (uint32_t i = 0; i < 2200; i++) { // 138 MB
     c.Update(buffer, Pattern(65536, i));
     if (i % 2)
@@ -811,7 +876,7 @@ Delays() {
   c.Constants(kPixel, 3, once);
   c.Update(once, Pattern(4096, 1));
   for (uint32_t round = 0; round < 4; round++) {
-    GPU::Hold(true);
+    GPU::Hold(round % 2 ? Held::Encoding : Held::GPU);
     for (uint32_t chunk = 0; chunk < 24; chunk++) {
       for (uint32_t i = 0; i < 2; i++) {
         c.Update(always, Pattern(1024, 100 * round + chunk));
@@ -838,7 +903,7 @@ Steady() {
   for (uint32_t frame = 0; frame < 24; frame++) {
     if (frame == 12)
       before = ::Buffer::made;
-    GPU::Hold(true);
+    GPU::Hold(Held::GPU);
     for (uint32_t chunk = 0; chunk < 2; chunk++) {
       for (auto &buffer : buffers) {
         c.Constants(kVertex, 3, buffer);
@@ -853,14 +918,18 @@ Steady() {
   Compare("steady", made ? str::format(made, " buffers made") : std::string());
 }
 
-// resources bound before the shader that reads them, and those that an output takes away
+// resources bound before the shader that reads them, those that an output takes away, and those that are written
+// between draws
 static void
 Resources() {
   auto &c = Begin();
   std::map<uint32_t, TestBuffer> resources, computed;
-  for (uint32_t slot : {0, 1, 2, 70})
-    for (auto set : {&resources, &computed})
+  for (auto set : {&resources, &computed}) {
+    for (uint32_t slot : {0, 1, 2, 70})
       (*set)[slot] = MakeBuffer(16, kInOut);
+    for (uint32_t slot : {3, 4, 127})
+      (*set)[slot] = MakeTexture();
+  }
   for (bool geometry : {false, true})
     for (bool tessellation : {false, true}) {
       for (auto stage : kAllStages)
@@ -871,31 +940,47 @@ Resources() {
         c.Draw();
         c.Dispatch();
       }
-      // 70 is read by kOther alone: an output takes it while no shader has it, and has gone when one does
-      c.Target(resources[70]);
-      c.Draw();
-      c.Target(target);
-      c.Draw();
-      c.Pipeline(target, kOther, geometry, tessellation);
-      c.Draw();
-      c.Dispatch();
-      c.Resource(kPixel, 70, resources[70]);
-      c.Draw();
-      c.Target(resources[70]);
-      c.Resource(kVertex, 70, resources[70]);
-      c.Resource(kPixel, 2, resources[1]);
-      c.Draw();
-      c.Resource(kPixel, 2, {});
+      // kOther alone reads these: an output takes one while no shader has it, and has gone when one does
+      for (uint32_t slot : {70, 127}) {
+        c.Pipeline(target, kSmall, geometry, tessellation);
+        c.Target(resources[slot]);
+        c.Draw();
+        c.Target(target);
+        c.Draw();
+        c.Pipeline(target, kOther, geometry, tessellation);
+        c.Draw();
+        c.Dispatch();
+        c.Resource(kPixel, slot, resources[slot]);
+        c.Draw();
+        c.Target(resources[slot]);
+        c.Draw();
+        c.Resource(kVertex, slot, resources[slot]);
+        c.Draw();
+      }
+      for (auto [slot, other] : {std::pair(2, 1), {4, 3}}) {
+        c.Resource(kPixel, slot, resources[other]);
+        c.Draw();
+        c.Resource(kPixel, slot, {});
+        c.Draw();
+        c.Dispatch();
+        c.Unordered(computed[slot]);
+        c.Dispatch();
+        c.Unordered({});
+        c.Dispatch();
+        c.Resource(kCompute, slot, computed[other]);
+        c.Dispatch();
+      }
+    }
+  for (auto bind : {kIn, kInOut}) {
+    auto buffer = MakeBuffer(16, bind);
+    c.Pipeline(target);
+    for (auto stage : {kVertex, kPixel, kCompute})
+      c.Resource(stage, 2, buffer);
+    for (uint32_t i = 0; i < 4; i++) {
+      c.Update(buffer, Pattern(16, i));
+      i % 2 ? c.Dispatch() : c.Draw();
       c.Draw();
     }
-  // one whose last reference was the slot's
-  c.Target(target);
-  GPU::Hold(true);
-  for (uint32_t i = 0; i < 20; i++) {
-    c.Resource(kPixel, i % 2 ? 2 : 70, MakeBuffer(16, kInOut));
-    c.Draw();
-    if (i % 6 == 5)
-      c.real->Flush();
   }
   Compare("resources");
 }
@@ -904,7 +989,7 @@ Resources() {
 static void
 States() {
   auto &c = Begin();
-  auto buffer = MakeBuffer(256), other = MakeBuffer(256), resource = MakeBuffer(16, kInOut);
+  auto buffer = MakeBuffer(256), other = MakeBuffer(256), resource = MakeBuffer(16, kIn), texture = MakeTexture(kIn);
   auto sampler = MakeSampler(0, D3D11_FILTER_MIN_MAG_MIP_LINEAR);
   auto level = D3D_FEATURE_LEVEL_11_1;
   Com<ID3DDeviceContextState> swapped;
@@ -916,6 +1001,7 @@ States() {
     for (auto stage : {kVertex, kPixel, kCompute}) {
       c.Constants(stage, i % 2, i % 3 ? buffer : other);
       c.Resource(stage, 2, i % 2 ? resource : TestBuffer{});
+      c.Resource(stage, 4, i % 2 ? texture : TestBuffer{});
       c.Sampler(stage, 1, i % 2 ? sampler : TestSampler{});
     }
     c.Update(buffer, Pattern(256, i));
@@ -936,6 +1022,77 @@ States() {
     c.Dispatch();
   }
   Compare("states");
+}
+
+// a clear and the draw after it are one pass, also through two views of a slice, one as an array
+static void
+Clears() {
+  auto &c = Begin();
+  D3D11_TEXTURE2D_DESC desc{16, 16, 1, 1, DXGI_FORMAT_D24_UNORM_S8_UINT, {1, 0}};
+  desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+  Com<ID3D11Texture2D> depth;
+  EXPECT(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &depth)));
+  Com<ID3D11DepthStencilView> cleared, drawn;
+  D3D11_DEPTH_STENCIL_VIEW_DESC view{desc.Format, D3D11_DSV_DIMENSION_TEXTURE2D};
+  EXPECT(SUCCEEDED(device->CreateDepthStencilView(depth.ptr(), &view, &cleared)));
+  view.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+  view.Texture2DArray = {0, 0, 1};
+  EXPECT(SUCCEEDED(device->CreateDepthStencilView(depth.ptr(), &view, &drawn)));
+  c.Target(MakeTexture(kInOut, 16));
+  Finish();
+  unsigned before = GPU::passes;
+  c.real->ClearDepthStencilView(cleared.ptr(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1, 0);
+  Com<ID3D11RenderTargetView> target;
+  c.real->OMGetRenderTargets(1, &target, nullptr);
+  c.real->OMSetRenderTargets(1, &target, drawn.ptr());
+  c.Draw();
+  Finish();
+  auto passes = GPU::passes - before;
+  Compare("clears", passes == 1 ? std::string() : str::format(passes, " passes"));
+}
+
+// the draw that stretches a scene over the swap chain's size reads the upscale of it, and every other draw the scene
+// (d3d11_subsample.hpp)
+static void
+Scenes() {
+  auto &c = Begin();
+  auto resize = [&](uint32_t size) {
+    UpscaleScenesTo(static_cast<IMTLD3D11DeviceContext *>(c.real.ptr()), size, size);
+  };
+  static constexpr uint32_t kFull = 3000;
+  resize(kFull);
+  auto full = MakeTexture(kInOut, kFull);
+  auto scene = MakeTexture(kInOut, kFull / 2), other = MakeTexture(kInOut, kFull / 3);
+  D3D11_VIEWPORT viewport{0, 0, kFull, kFull, 0, 1};
+  GPU::Hold(Held::Encoding);
+  auto stretch = [&](UINT vertices, bool upscaled) {
+    c.Draw(vertices);
+    if (upscaled)
+      expected.rbegin()->second.back().stages[kPixel].resources[4] = kFull;
+  };
+  for (auto texture : {scene, other, scene}) {
+    c.Pipeline(full, kStretch);
+    c.real->RSSetViewports(1, &viewport);
+    for (auto stage : {kVertex, kPixel})
+      c.Resource(stage, 4, texture);
+    for (UINT vertices : {9, 3, 9, 6, 3, 9})
+      stretch(vertices, vertices <= 6);
+    // another shader, target and viewport
+    c.Shader(kPixel, kOther);
+    stretch(3, false);
+    c.Shader(kPixel, kStretch);
+    stretch(3, true);
+    c.Target(target);
+    stretch(3, false);
+    c.Target(full);
+    stretch(3, true);
+    c.Resource(kPixel, 4, {});
+    stretch(3, false);
+    c.real->Flush();
+  }
+  scene = other = {};
+  resize(0);
+  Compare("scenes");
 }
 
 // a shader has the emulations its samplers need from the draw that first has them, and is without them again from the
@@ -964,9 +1121,10 @@ Samplers() {
       for (auto stage : kAllStages)
         for (uint32_t slot : {0, 1, 5})
           c.Sampler(stage, slot, plain);
-      auto draw = [&] {
-        for (bool dispatch : {false, true}) {
-          dispatch ? c.Dispatch() : c.Draw();
+      for (auto stage : kAllStages) {
+        // of one kind, so that the changes between them are within a pass
+        auto draw = [&] {
+          stage == kCompute ? c.Dispatch() : c.Draw();
           auto &[id, reads] = *expected.rbegin();
           std::map<uint32_t, uint32_t> needs;
           for (auto &[stage, read] : reads.back().stages)
@@ -982,12 +1140,12 @@ Samplers() {
                                                : stage;
             needed[{id, stage}] = needs[stage] | needs[other];
           }
-        }
-      };
-      draw();
-      for (auto stage : kAllStages)
+        };
+        draw();
         for (auto &sampler : samplers) {
           c.Sampler(stage, 1, sampler);
+          draw();
+          c.Sampler(stage, 1, {});
           draw();
           c.Sampler(stage, 1, plain);
           draw();
@@ -1000,6 +1158,7 @@ Samplers() {
           draw();
           c.Sampler(stage, 5, {});
         }
+      }
     }
   Finish();
   std::string wrong;
@@ -1019,10 +1178,11 @@ Samplers() {
 static void
 Threads() {
   auto &c = Begin();
-  std::vector<TestBuffer> constants, resources;
+  std::vector<TestBuffer> constants, resources, textures;
   for (uint32_t i = 0; i < 4; i++) {
     constants.push_back(MakeBuffer(1024));
     resources.push_back(MakeBuffer(16, kInOut));
+    textures.push_back(MakeTexture());
   }
   auto frame = [&](Context &context, uint32_t seed) {
     context.Pipeline(target);
@@ -1030,6 +1190,7 @@ Threads() {
       auto &buffer = constants[(seed + i) % 4];
       context.Constants(kVertex, 3, buffer);
       context.Resource(kPixel, 2, resources[i % 4]);
+      context.Resource(kPixel, 4, textures[i % 4]);
       context.Update(buffer, Pattern(1024, seed + i / 8));
       context.Draw();
       if (&context == &c && i % 64 == 63)
@@ -1066,15 +1227,21 @@ Random(uint32_t seed) {
   Context *contexts[] = {&c, &c, &one, &two}, *context = &c;
   static constexpr uint32_t sizes[] = {16, 256, 1024, 1040, 4096, 5120, 65536};
   static constexpr UINT firsts[] = {0, 16, 32, 64, 0x10000000}, counts[] = {16, 64, 4096};
-  static constexpr uint32_t constant_slots[] = {0, 1, 3}, resource_slots[] = {0, 1, 2, 70}, sampler_slots[] = {0, 1, 5};
-  std::vector<TestBuffer> constants(1), resources(1), computed(1), dynamic;
+  static constexpr uint32_t constant_slots[] = {0, 1, 3}, sampler_slots[] = {0, 1, 5};
+  // those of buffers, then those of textures
+  static constexpr uint32_t resource_slots[2][4] = {{0, 1, 2, 70}, {3, 4, 4, 127}};
+  std::vector<TestBuffer> constants(1), dynamic, resources[2], computed[2];
+  for (bool texture : {false, true})
+    for (auto sets : {resources, computed}) {
+      auto &made = sets[texture];
+      made.emplace_back();
+      for (auto bind : {kIn, kIn, kInOut, kInOut})
+        made.push_back(texture ? MakeTexture(bind) : MakeBuffer(16, bind));
+    }
   for (uint32_t i = 0; i < 12; i++)
     constants.push_back(MakeBuffer(pick(sizes)));
-  for (uint32_t i = 0; i < 4; i++) {
-    resources.push_back(MakeBuffer(16, kInOut));
-    computed.push_back(MakeBuffer(16, kInOut));
+  for (uint32_t i = 0; i < 4; i++)
     constants.push_back(dynamic.emplace_back(MakeBuffer(1024, kConstants, D3D11_USAGE_DYNAMIC)));
-  }
   const TestSampler samplers[] = {
       {},
       MakeSampler(0, D3D11_FILTER_MIN_MAG_MIP_LINEAR),
@@ -1088,7 +1255,7 @@ Random(uint32_t seed) {
     auto stage = pick(kAllStages);
     auto &buffer = constants[1 + random() % 12];
     uint32_t size = buffer.size;
-    switch (random() % 24) {
+    switch (random() % 28) {
     case 0:
     case 1:
       context->Constants(stage, pick(constant_slots), pick(constants));
@@ -1097,7 +1264,12 @@ Random(uint32_t seed) {
       if (auto &ranged = pick(constants); ranged.bytes)
         context->Constants(stage, pick(constant_slots), ranged, pick(firsts), pick(counts));
       break;
-    case 3: context->Resource(stage, pick(resource_slots), pick(stage == kCompute ? computed : resources)); break;
+    case 3: {
+      bool texture = random() % 2;
+      auto &views = (stage == kCompute ? computed : resources)[texture];
+      context->Resource(stage, pick(resource_slots[texture]), pick(views));
+      break;
+    }
     case 4: context->Sampler(stage, pick(sampler_slots), pick(samplers)); break;
     case 5: context->Pipeline(target, random() % kPrograms, random() % 4 == 0, random() % 4 == 0); break;
     case 6:
@@ -1118,28 +1290,34 @@ Random(uint32_t seed) {
       break;
     case 13: context->Map(pick(dynamic), D3D11_MAP_WRITE_DISCARD, 0, Pattern(1024, random() % 4)); break;
     case 14:
-      if (auto &output = pick(resources); output.bytes && random() % 2)
+      if (auto &output = pick(resources[random() % 2]); output.target && random() % 2)
         context->Target(output);
       else
         context->Target(target);
       break;
-    case 15: context->Dispatch(); break;
+    case 15: {
+      auto &output = pick(computed[random() % 2]);
+      context->Unordered(output.unordered ? output : TestBuffer{});
+      break;
+    }
     case 16:
+    case 17: context->Dispatch(); break;
+    case 18:
       if (random() % 4 == 0 && held < 24) {
         c.real->Flush();
         held += held != 0;
       }
       break;
-    case 17:
+    case 19:
       context = pick(contexts);
       break;
-    case 18:
+    case 20:
       if (context != &c) {
         lists.push_back(context->Finish());
         context->Pipeline(target);
       }
       break;
-    case 19:
+    case 21:
       // once and in no other list (Lists has those)
       if (!lists.empty()) {
         c.Execute(lists.back(), random() % 2);
@@ -1147,17 +1325,21 @@ Random(uint32_t seed) {
         lists.pop_back();
       }
       break;
-    case 20:
+    case 22:
       if (random() % 8 == 0) {
         Finish();
         held = random() % 2;
-        GPU::Hold(held);
+        GPU::Hold(!held ? Held::Nothing : random() % 2 ? Held::GPU : Held::Encoding);
       }
       break;
-    case 21:
+    case 23:
       // what was bound of the old one stays so
       if (random() % 8 == 0)
         buffer = MakeBuffer(size);
+      break;
+    case 24:
+      if (auto &read = pick((random() % 2 ? resources : computed)[0]); read.bytes)
+        context->Update(read, Pattern(16, random() % 2));
       break;
     default: context->Draw(); break;
     }
@@ -1173,10 +1355,11 @@ main() {
   device->GetImmediateContext1(&immediate.real);
   for (auto stage : kAllStages)
     programs[stage] = {
-        MakeProgram({stage, {{0, 16}, {3, 64}}, {1, 2}, {0, 1}}),
-        MakeProgram({stage, {{1, 64}, {3, 16}}, {0, 2, 70}, {1, 5}}),
-        MakeProgram({stage, {{3, 4096}}, {}, {}}),
-        MakeProgram({stage, {}, {}, {}}),
+        MakeProgram({stage, {{0, 16}, {3, 64}}, {1, 2}, {3, 4}, {0, 1}}),
+        MakeProgram({stage, {{1, 64}, {3, 16}}, {0, 2, 70}, {4, 127}, {1, 5}}),
+        MakeProgram({stage, {{3, 4096}}, {}, {}, {}}),
+        MakeProgram({stage, {}, {}, {}, {}}),
+        MakeProgram({stage, {}, {}, {4}, {0}}),
     };
   target = MakeBuffer(256, kInOut);
   Updates();
@@ -1184,7 +1367,9 @@ main() {
   Ranges();
   Samplers();
   Resources();
+  Scenes();
   States();
+  Clears();
   Lists();
   Releases();
   Predicates();

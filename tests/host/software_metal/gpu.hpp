@@ -1,6 +1,6 @@
 // Metal for Direct3D 11's device, in software. a buffer is host memory, whose address its GPU address is. a command
 // buffer keeps what it was told, and no reference to anything it uses, until the GPU runs it: when the queue waits for
-// it and GPU::held lets it, as late as a GPU can. a draw or dispatch then reads what the application's shaders read
+// it and GPU::Hold lets it, as late as a GPU can. a draw or dispatch then reads what the application's shaders read
 // through the argument tables bound to them, as converted shaders do, and GPU::runs has it
 #pragma once
 #include "Metal.hpp"
@@ -33,12 +33,17 @@ Fail(const char *what, Arguments... arguments) {
   if (!(what))                                                                                                         \
   Fail("%s:%d: %s", __FILE__, __LINE__, #what)
 
-// what an application's shader reads: of each constant buffer its first `rows`, of each shader resource, a raw buffer,
-// its first uint, and of each sampler itself
+// what an application's shader reads: of each constant buffer its first `rows`, of each raw buffer its first uint, of
+// each 2D texture its width, and of each sampler itself
 struct ShaderCode {
   uint32_t stage; // D3D10_SB_TOKENIZED_PROGRAM_TYPE
   std::map<uint32_t, uint32_t> rows; // by slot
-  std::vector<uint32_t> buffers, samplers;
+  std::vector<uint32_t> buffers, textures, samplers; // slots
+
+  size_t
+  Arguments() const {
+    return buffers.size() + textures.size() + samplers.size();
+  }
 };
 static std::vector<ShaderCode> shaders;
 
@@ -166,6 +171,19 @@ MTLDevice_newSamplerState(obj_handle_t, WMTSamplerInfo *info) {
   return info->gpu_resource_id = Handle(sampler);
 }
 
+// an upscale's pixels are nobody's to read, and its output a texture as any other
+bool
+MTLDevice_supportsFXSpatialScaler(obj_handle_t) {
+  return true;
+}
+obj_handle_t
+MTLDevice_newSpatialScaler(obj_handle_t, const WMTFXSpatialScalerInfo *, WMTFXSpatialScalerUsage *usage) {
+  *usage = {WMTTextureUsageShaderRead, WMTTextureUsageRenderTarget};
+  return Handle(new Object);
+}
+void
+MTLCommandBuffer_encodeSpatialScale(obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t) {}
+
 struct Event : Object {
   std::mutex mutex;
   std::condition_variable changed;
@@ -268,7 +286,7 @@ MTLDevice_newComputePipelineState(obj_handle_t, const WMTComputePipelineInfo *in
 struct Run {
   struct Stage {
     std::map<uint32_t, std::vector<std::byte>> constants; // the rows it reads, 0 past the bound range
-    std::map<uint32_t, uint32_t> buffers; // ~0u of a slot without one
+    std::map<uint32_t, uint32_t> resources; // ~0u of a slot without one
     std::map<uint32_t, const WMTSamplerInfo *> samplers;
     SM50_SHADER_FLAG flags{};
   };
@@ -276,17 +294,25 @@ struct Run {
   std::map<uint32_t, Stage> stages;
 };
 
+enum class Held { Nothing, GPU, Encoding };
 struct GPU {
   static inline std::mutex mutex;
   static inline std::condition_variable changed;
-  static inline bool held = false; // it runs nothing
+  static inline Held held = Held::Nothing;
   static inline std::vector<Run> runs;
+  static inline std::atomic<unsigned> passes; // render passes, but the initializer's
 
+  // the GPU runs nothing, and with Held::Encoding nothing recorded is encoded for it either
   static void
-  Hold(bool hold) {
+  Hold(Held hold) {
     std::lock_guard lock(mutex);
     held = hold;
     changed.notify_all();
+  }
+  static void
+  WaitWhile(Held least) {
+    std::unique_lock lock(mutex);
+    changed.wait(lock, [=] { return held < least; });
   }
 };
 
@@ -303,7 +329,6 @@ struct Bindings {
   }
 };
 
-static constexpr uint32_t kTable = 3 * 32; // qwords of a shader's argument table: 3 for each resource and sampler
 static void
 Execute(const Converted &function, const Bindings &bound, Run &run) {
   for (auto [index, second] : function.parts) {
@@ -321,16 +346,19 @@ Execute(const Converted &function, const Bindings &bound, Run &run) {
         std::memcpy(read.data(), reinterpret_cast<const void *>(address), std::min<uint64_t>(length, read.size()));
       }
     }
-    if (shader.buffers.empty() && shader.samplers.empty())
+    if (!shader.Arguments())
       continue;
     auto table = bound.Read<uint64_t>(
-        second ? SM50_BINDING_INDEX_ARGUMENT_TABLE2 : SM50_BINDING_INDEX_ARGUMENT_TABLE, 0,
-        3 * (shader.buffers.size() + shader.samplers.size())
+        second ? SM50_BINDING_INDEX_ARGUMENT_TABLE2 : SM50_BINDING_INDEX_ARGUMENT_TABLE, 0, 3 * shader.Arguments()
     );
     for (auto slot : shader.buffers) {
-      stage.buffers[slot] = ~0u;
+      stage.resources[slot] = ~0u;
       if (table[1])
-        std::memcpy(&stage.buffers[slot], reinterpret_cast<const void *>(table[0]), sizeof(uint32_t));
+        std::memcpy(&stage.resources[slot], reinterpret_cast<const void *>(table[0]), sizeof(uint32_t));
+      table += 3;
+    }
+    for (auto slot : shader.textures) {
+      stage.resources[slot] = table[1] & SM50_TEXTURE_METADATA_UNBOUND ? ~0u : Get<Texture>(table[0])->info.width;
       table += 3;
     }
     for (auto slot : shader.samplers) {
@@ -359,6 +387,8 @@ obj_handle_t
 MTLCommandQueue_commandBuffer(obj_handle_t queue) {
   auto cmdbuf = new CommandBuffer;
   cmdbuf->uploads = Get<Queue>(queue)->uploads;
+  if (!cmdbuf->uploads)
+    GPU::WaitWhile(Held::Encoding);
   return Pool::Return(cmdbuf);
 }
 static void
@@ -378,9 +408,7 @@ MTLCommandBuffer_waitUntilCompleted(obj_handle_t handle) {
   auto cmdbuf = Get<CommandBuffer>(handle);
   if (cmdbuf->completed)
     return;
-  std::unique_lock lock(GPU::mutex);
-  GPU::changed.wait(lock, [] { return !GPU::held; });
-  lock.unlock();
+  GPU::WaitWhile(Held::GPU);
   Complete(cmdbuf);
 }
 WMTCommandBufferStatus
@@ -447,6 +475,7 @@ struct Encoder : Object {
 };
 obj_handle_t
 MTLCommandBuffer_renderCommandEncoder(obj_handle_t cmdbuf, WMTRenderPassInfo *) {
+  GPU::passes += !Get<CommandBuffer>(cmdbuf)->uploads;
   return Encoder::Make(cmdbuf);
 }
 obj_handle_t
@@ -573,12 +602,13 @@ SM50Initialize(const void *bytecode, size_t size, sm50_shader_t *shader, MTL_SHA
   auto &code = shaders.at(index);
   *info = {};
   info->NumConstantBuffers = code.rows.size();
-  info->NumArguments = code.buffers.size() + code.samplers.size();
+  info->NumArguments = code.Arguments();
   info->ArgumentTableQwords = 3 * info->NumArguments;
   for (auto [slot, _] : code.rows)
     info->ConstantBufferSlotMask |= 1u << slot;
-  for (auto slot : code.buffers)
-    (slot < 64 ? info->SRVSlotMaskLo : info->SRVSlotMaskHi) |= uint64_t(1) << (slot & 63);
+  for (auto slots : {&code.buffers, &code.textures})
+    for (auto slot : *slots)
+      (slot < 64 ? info->SRVSlotMaskLo : info->SRVSlotMaskHi) |= uint64_t(1) << (slot & 63);
   for (auto slot : code.samplers)
     info->SamplerSlotMask |= 1u << slot;
   info->NumOutputElement = 1;
@@ -619,6 +649,10 @@ SM50GetArgumentsInfo(sm50_shader_t shader, MTL_SM50_SHADER_ARGUMENT *constants, 
   offset = 0;
   for (auto slot : code.buffers)
     *arguments++ = {SM50BindingType::SRV, slot, MTL_SM50_SHADER_ARGUMENT_BUFFER, 3 * offset++};
+  auto texture = MTL_SM50_SHADER_ARGUMENT_TEXTURE | MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP |
+                 WMTTextureType2D << MTL_SM50_SHADER_ARGUMENT_TEXTURE_TYPE_SHIFT;
+  for (auto slot : code.textures)
+    *arguments++ = {SM50BindingType::SRV, slot, MTL_SM50_SHADER_ARGUMENT_FLAG(texture), 3 * offset++};
   for (auto slot : code.samplers)
     *arguments++ = {SM50BindingType::Sampler, slot, {}, 3 * offset++};
 }

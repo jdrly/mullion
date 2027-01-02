@@ -17,3 +17,4 @@
 #include "../../../src/d3d11/d3d11_pipeline_ts.cpp"
 #include "../../../src/d3d11/d3d11_query.cpp"
 #include "../../../src/d3d11/d3d11_resource_staging.cpp"
+#include "../../../src/d3d11/d3d11_texture_device.cpp"

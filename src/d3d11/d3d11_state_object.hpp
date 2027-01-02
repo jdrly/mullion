@@ -173,7 +173,13 @@ namespace mullion {
 
 class D3D11SamplerState : public ID3D11SamplerState {
 public:
-  virtual const Rc<Sampler> &sampler() = 0;
+  const Sampler *
+  sampler() const {
+    return sampler_.ptr();
+  }
+
+protected:
+  Rc<Sampler> sampler_;
 };
 
 template <typename DESC, typename Object> class StateObjectCache {

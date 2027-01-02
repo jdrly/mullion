@@ -1,6 +1,6 @@
 // Direct3D 11's device on the software Metal (gpu.hpp), and of Mullion and Windows what its sources call besides:
 // answers where the tests get here, and the end of the test where they have no use for it. no log, configuration,
-// shader cache or recipes, no swap chain, texture, fence or MetalFX
+// shader cache or recipes, no swap chain, fence or shared or dynamic texture
 #pragma once
 #include "gpu.hpp"
 #include "d3d11_device.hpp"
@@ -15,7 +15,6 @@
 #include "mullion_info.hpp"
 #include "mullion_keyed_mutex.hpp"
 #include "mullion_presenter.hpp"
-#include "mullion_scaler.hpp"
 #include "mullion_shader_cache.hpp"
 #include "util_env.hpp"
 #include "util_md5.hpp"
@@ -54,7 +53,9 @@ BOOL DeleteDC(HDC) UNUSED
 BOOL GdiFlush() UNUSED
 BOOL IntersectRect(RECT *, const RECT *, const RECT *) UNUSED
 HANDLE CreateFileMappingA(HANDLE, SECURITY_ATTRIBUTES *, DWORD, DWORD, DWORD, const char *) UNUSED
+HANDLE CreateFileMappingW(HANDLE, SECURITY_ATTRIBUTES *, DWORD, DWORD, DWORD, const WCHAR *) UNUSED
 HANDLE OpenFileMappingA(DWORD, BOOL, const char *) UNUSED
+HANDLE OpenFileMappingW(DWORD, BOOL, const WCHAR *) UNUSED
 void *MapViewOfFile(HANDLE, DWORD, DWORD, DWORD, SIZE_T) UNUSED
 BOOL UnmapViewOfFile(const void *) UNUSED
 DWORD GetLastError() UNUSED
@@ -253,22 +254,13 @@ HRESULT CreateSwapChain(
 ) UNUSED
 HRESULT CreateFence(MTLD3D11Device *, UINT64, D3D11_FENCE_FLAG, REFIID, void **) UNUSED
 HRESULT OpenSharedFence(MTLD3D11Device *, HANDLE, REFIID, void **) UNUSED
-HRESULT ImportSharedTexture(MTLD3D11Device *, HANDLE, REFIID, void **) UNUSED
-HRESULT ImportSharedTextureFromNtHandle(MTLD3D11Device *, HANDLE, REFIID, void **) UNUSED
-HRESULT ImportSharedTextureByName(MTLD3D11Device *, LPCWSTR, DWORD, REFIID, void **) UNUSED
 #define TEXTURES(made, desc, texture)                                                                                  \
   HRESULT made(MTLD3D11Device *, const desc *, const D3D11_SUBRESOURCE_DATA *, texture **) UNUSED
-TEXTURES(CreateDeviceTexture1D, D3D11_TEXTURE1D_DESC, ID3D11Texture1D)
-TEXTURES(CreateDeviceTexture3D, D3D11_TEXTURE3D_DESC1, ID3D11Texture3D1)
 TEXTURES(CreateDynamicTexture1D, D3D11_TEXTURE1D_DESC, ID3D11Texture1D)
 TEXTURES(CreateDynamicTexture2D, D3D11_TEXTURE2D_DESC1, ID3D11Texture2D1)
 TEXTURES(CreateDynamicTexture3D, D3D11_TEXTURE3D_DESC1, ID3D11Texture3D1)
 TEXTURES(CreateDynamicLinearTexture1D, D3D11_TEXTURE1D_DESC, ID3D11Texture1D)
 TEXTURES(CreateDynamicLinearTexture2D, D3D11_TEXTURE2D_DESC1, ID3D11Texture2D1)
-HRESULT CreateDeviceTexture2D(
-    MTLD3D11Device *, const D3D11_TEXTURE2D_DESC1 *, const D3D11_SUBRESOURCE_DATA *, ID3D11Texture2D1 **,
-    WMTTextureUsage, bool
-) UNUSED
 HRESULT D3D11On12Device::QueryInterface(REFIID, void **) UNUSED
 ULONG D3D11On12Device::AddRef() UNUSED
 ULONG D3D11On12Device::Release() UNUSED
@@ -280,16 +272,12 @@ void D3D11On12Device::AcquireWrappedResources(ID3D11Resource *const *, UINT) UNU
 HRESULT D3D11On12Device::GetD3D12Device(REFIID, ID3D12Device **) UNUSED
 HRESULT D3D11On12Device::UnwrapUnderlyingResource(ID3D11Resource *, ID3D12CommandQueue *, REFIID, void **) UNUSED
 HRESULT D3D11On12Device::ReturnUnderlyingResource(ID3D11Resource *, UINT, UINT64 *, ID3D12Fence **) UNUSED
+HRESULT openHandleByName(const WCHAR *, DWORD, HANDLE *) UNUSED
+Rc<KeyedMutex> KeyedMutex::create(WMT::Device, HANDLE, size_t) UNUSED
+Rc<KeyedMutex> KeyedMutex::import(WMT::Device, HANDLE, size_t, const char *) UNUSED
 HRESULT KeyedMutex::acquire(KeyedMutexAcquire &&, uint64_t, uint32_t) UNUSED
 HRESULT KeyedMutex::release(KeyedMutexRelease &&, uint64_t) UNUSED
 void KeyedMutex::decRef() UNUSED
-SpatialScaler::SpatialScaler(WMT::Device, const WMTFXSpatialScalerInfo &, bool metal4) : metal4_(metal4) UNUSED
-Rc<SpatialScaler> SpatialScaler::Create(WMT::Device, const WMTFXSpatialScalerInfo &, bool) UNUSED
-void SpatialScaler::incRef() UNUSED
-void SpatialScaler::decRef() UNUSED
-TemporalScaler::TemporalScaler(WMT::Device, const WMTFXTemporalScalerInfo &, bool) UNUSED
-void TemporalScaler::incRef() UNUSED
-void TemporalScaler::decRef() UNUSED
 HRESULT Presenter::frameStatistics(DXGI_FRAME_STATISTICS *, double) UNUSED
 template <typename CommandBuffer, typename Encoder>
 WMT::MetalDrawable Presenter::encodeCommands(
