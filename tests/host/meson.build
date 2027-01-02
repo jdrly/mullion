@@ -254,6 +254,18 @@ test('host_vertex_pulling',
                 dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
+# a constant buffer row a shader names is loaded in full and kept only where it is bound (LoadConstantBuffer)
+test('host_constant_rows',
+     executable('host_constant_rows', 'constant_rows.cpp', include_directories : llvm_include_path_darwin,
+                dependencies : airconv_host_dep,
+                cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host', timeout : 120)
+# a guard that changes no value of a sign leaves nothing behind, and one that does stays (FoldSignGuardsPass)
+test('host_sign_guards',
+     executable('host_sign_guards', 'sign_guards.cpp', include_directories : llvm_include_path_darwin,
+                dependencies : airconv_host_dep,
+                cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host', timeout : 120)
 test('host_metallib_header',
      executable('host_metallib_header', 'metallib_header.cpp', include_directories : llvm_include_path_darwin,
                 dependencies : airconv_host_dep,

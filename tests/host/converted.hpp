@@ -11,9 +11,23 @@
 #include <vector>
 
 // the module's bitcode, out of the library its bitcode wrapper (0x0B17C0DE: magic, version, offset, size, cputype)
-// places it in; empty when the kernel does not convert
+// places it in, or empty
 inline std::string
-convert(const std::vector<uint8_t> &bytecode, SM50_SHADER_METAL_VERSION version, std::string &message) {
+unwrapped(const std::string &library) {
+  auto wrapper = library.find("\xde\xc0\x17\x0b");
+  uint32_t header[5];
+  if (wrapper == std::string::npos || wrapper + sizeof(header) > library.size())
+    return "";
+  memcpy(header, library.data() + wrapper, sizeof(header));
+  return library.substr(wrapper + header[2], header[3]);
+}
+
+// the module's bitcode, empty when the shader does not convert. `arguments` go with the common ones
+inline std::string
+convert(
+    const std::vector<uint8_t> &bytecode, SM50_SHADER_METAL_VERSION version, std::string &message,
+    void *arguments = nullptr
+) {
   sm50_shader_t shader = nullptr;
   sm50_error_t error = nullptr;
   char text[512] = "";
@@ -26,6 +40,7 @@ convert(const std::vector<uint8_t> &bytecode, SM50_SHADER_METAL_VERSION version,
   }
   SM50_SHADER_COMMON_DATA data{};
   data.type = SM50_SHADER_COMMON;
+  data.next = arguments;
   data.metal_version = version;
   sm50_bitcode_t bitcode = nullptr;
   if (!SM50Compile(shader, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data, "kernel", &bitcode, &error)) {
@@ -39,15 +54,10 @@ convert(const std::vector<uint8_t> &bytecode, SM50_SHADER_METAL_VERSION version,
     message = std::string("does not convert: ") + text;
   }
   SM50Destroy(shader);
-  auto wrapper = library.find("\xde\xc0\x17\x0b");
-  uint32_t header[5];
-  if (wrapper == std::string::npos || wrapper + sizeof(header) > library.size()) {
-    if (message.empty())
-      message = "converts to a library without a bitcode wrapper";
-    return "";
-  }
-  memcpy(header, library.data() + wrapper, sizeof(header));
-  return library.substr(wrapper + header[2], header[3]);
+  auto module = unwrapped(library);
+  if (module.empty() && message.empty())
+    message = "converts to a library without a bitcode wrapper";
+  return module;
 }
 
 // what Apple's verifier says of the module: empty when it takes it

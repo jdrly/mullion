@@ -11,6 +11,8 @@ struct ConstantBufferDescriptor {
   llvm::Value *Metadata; // may be null
   // root constants: the root signature's 64-bit fields, each read whole (LoadConstantBuffer)
   bool Fields = false;
+  // any 16 bytes the shader may read whatever is bound; null where the buffer's rows don't become uniforms
+  llvm::Value *Readable = nullptr;
 };
 
 struct SamplerDescriptor {

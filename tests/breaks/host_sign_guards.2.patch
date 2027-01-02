@@ -1,0 +1,13 @@
+# a difference of two values' comparisons counts as the sign of the first
+--- a/src/airconv/transforms/fold_sign_guards.cpp
++++ b/src/airconv/transforms/fold_sign_guards.cpp
+@@ -31,8 +31,7 @@
+     return true;
+   }
+   return match(Integer, m_c_Add(m_ZExt(m_Value(Positive)), m_SExt(m_Value(Negative)))) &&
+-         ComparesWithZero(Positive, FCmpInst::FCMP_OGT, X) && ComparesWithZero(Negative, FCmpInst::FCMP_OLT, Other) &&
+-         X == Other;
++         ComparesWithZero(Positive, FCmpInst::FCMP_OGT, X) && ComparesWithZero(Negative, FCmpInst::FCMP_OLT, Other);
+ }
+ 
+ PreservedAnalyses

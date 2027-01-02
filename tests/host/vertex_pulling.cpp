@@ -4,164 +4,32 @@
 // components and as the defaults (0, 0, 0, 1) in the others (8.19.2, 19.1.3.3), and a slot without a buffer as 0 in
 // all four (8.20). https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm
 //
-// each case is a vs_5_0 written here from the tokenized program format that moves its inputs to its outputs. the
-// converted function must be one block, and is evaluated by LLVM's constant folding over a memory that has only the
-// bytes bound and the table of vertex buffers: any other read is a failure, whatever becomes of its value
-#include "DXBCParser/BlobContainer.h"
+// each case is a vs_5_0 that moves its inputs to its outputs. the converted function must be one block, and reads no
+// byte but those bound and the table of vertex buffers (evaluated.hpp)
+#include "evaluated.hpp"
 #include "air_operations.hpp"
-#include "airconv_public.h"
-#include "DXBCParser/d3d12tokenizedprogramformat.hpp"
-#include "llvm/Analysis/ConstantFolding.h"
-#include "llvm/Bitcode/BitcodeReader.h"
-#include "llvm/IR/Constants.h"
-#include "llvm/IR/InstIterator.h"
-#include "llvm/IR/Instructions.h"
-#include "llvm/IR/LLVMContext.h"
-#include "llvm/IR/Metadata.h"
-#include "llvm/IR/Module.h"
-#include "llvm/Support/MemoryBuffer.h"
-#include "llvm/Support/raw_ostream.h"
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cmath>
-#include <cstdio>
-#include <cstring>
-#include <map>
-#include <string>
-#include <vector>
 
-using namespace microsoft;
 using mullion::air::MTLAttributeFormat;
-using Value4 = std::array<uint32_t, 4>;
 
 // ---- the shader ----
 
-static void
-append(std::vector<uint32_t> &program, std::initializer_list<long long> tokens) {
-  program.insert(program.end(), tokens.begin(), tokens.end());
-}
-static long long
-opcode(D3D10_SB_OPCODE_TYPE type, uint32_t length) {
-  return ENCODE_D3D10_SB_OPCODE_TYPE(type) | ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(length);
-}
-static long long
-operand(D3D10_SB_OPERAND_TYPE type, long long selection) {
-  return ENCODE_D3D10_SB_OPERAND_TYPE(type) | ENCODE_D3D10_SB_OPERAND_INDEX_DIMENSION(D3D10_SB_OPERAND_INDEX_1D) |
-         ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) | selection;
-}
-
-// an ISGN or OSGN part of `count` uint4 elements, <name>0 on, in registers 0 on
-static std::vector<uint8_t>
-signature(const char *name, uint32_t count) {
-  struct Element {
-    uint32_t name, index, system_value, component_type, reg;
-    uint8_t mask, used, pad[2];
-  };
-  uint32_t header[2] = {count, 8}, names = sizeof(header) + count * sizeof(Element);
-  std::vector<uint8_t> out(names);
-  memcpy(out.data(), header, sizeof(header));
-  for (uint32_t i = 0; i < count; i++) {
-    Element element{names, i, 0, 1 /* D3D_REGISTER_COMPONENT_UINT32 */, i, 0xf, 0xf, {}};
-    memcpy(out.data() + sizeof(header) + i * sizeof(Element), &element, sizeof(element));
-  }
-  out.insert(out.end(), name, name + strlen(name) + 1);
-  out.resize((out.size() + 3) & ~size_t(3));
-  return out;
-}
-
-// vs_5_0: o<i> (TEXCOORD<i>) = v<i>
-static std::vector<uint8_t>
-vertex_shader(uint32_t inputs) {
-  std::vector<uint32_t> program{ENCODE_D3D10_SB_TOKENIZED_PROGRAM_VERSION_TOKEN(D3D10_SB_VERTEX_SHADER, 5, 0), 0};
-  const long long all = ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
-                        D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL,
-                  xyzw = ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
-                         D3D10_SB_OPERAND_4_COMPONENT_NOSWIZZLE;
-  for (uint32_t i = 0; i < inputs; i++)
-    append(program, {opcode(D3D10_SB_OPCODE_DCL_INPUT, 3), operand(D3D10_SB_OPERAND_TYPE_INPUT, all), i});
-  for (uint32_t i = 0; i < inputs; i++)
-    append(program, {opcode(D3D10_SB_OPCODE_DCL_OUTPUT, 3), operand(D3D10_SB_OPERAND_TYPE_OUTPUT, all), i});
-  for (uint32_t i = 0; i < inputs; i++)
-    append(program, {opcode(D3D10_SB_OPCODE_MOV, 5), operand(D3D10_SB_OPERAND_TYPE_OUTPUT, all), i,
-                     operand(D3D10_SB_OPERAND_TYPE_INPUT, xyzw), i});
-  append(program, {opcode(D3D10_SB_OPCODE_RET, 1)});
-  program[1] = ENCODE_D3D10_SB_TOKENIZED_PROGRAM_LENGTH(program.size());
-
-  auto input = signature("ATTRIBUTE", inputs), output = signature("TEXCOORD", inputs);
-  struct {
-    DXBCFourCC fourcc;
-    const void *data;
-    size_t size;
-  } blobs[] = {{DXBC_InputSignature, input.data(), input.size()},
-               {DXBC_OutputSignature, output.data(), output.size()},
-               {DXBC_GenericShaderEx, program.data(), program.size() * sizeof(uint32_t)}};
-  std::vector<uint8_t> out(sizeof(DXBCHeader) + std::size(blobs) * sizeof(uint32_t));
-  for (size_t i = 0; i < std::size(blobs); i++) {
-    uint32_t offset = out.size();
-    memcpy(out.data() + sizeof(DXBCHeader) + i * sizeof(uint32_t), &offset, sizeof(offset));
-    DXBCBlobHeader blob{blobs[i].fourcc, uint32_t(blobs[i].size)};
-    out.insert(out.end(), (const uint8_t *)&blob, (const uint8_t *)(&blob + 1));
-    out.insert(out.end(), (const uint8_t *)blobs[i].data, (const uint8_t *)blobs[i].data + blobs[i].size);
-  }
-  DXBCHeader header{};
-  header.DXBCHeaderFourCC = DXBC_FOURCC_NAME;
-  header.Version = {DXBC_MAJOR_VERSION, DXBC_MINOR_VERSION};
-  header.ContainerSizeInBytes = out.size();
-  header.BlobCount = std::size(blobs);
-  memcpy(out.data(), &header, sizeof(header));
-  return out;
-}
-
 // the module of the shader with these elements, or none
 static std::unique_ptr<llvm::Module>
-converted(std::vector<SM50_IA_INPUT_ELEMENT> elements, llvm::LLVMContext &context) {
-  auto bytecode = vertex_shader(elements.size());
-  sm50_shader_t shader = nullptr;
-  sm50_error_t error = nullptr;
-  sm50_bitcode_t bitcode = nullptr;
-  std::string library;
-  if (!SM50Initialize(bytecode.data(), bytecode.size(), &shader, nullptr, &error)) {
-    SM50_SHADER_IA_INPUT_LAYOUT_DATA layout{};
-    layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
-    layout.num_elements = elements.size();
-    layout.elements = elements.data();
-    for (auto &element : elements)
-      layout.slot_mask |= 1u << element.slot;
-    SM50_SHADER_COMMON_DATA common{};
-    common.type = SM50_SHADER_COMMON;
-    common.metal_version = SM50_SHADER_METAL_320;
-    common.next = &layout;
-    if (!SM50Compile(shader, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common, "main", &bitcode, &error)) {
-      SM50_COMPILED_BITCODE compiled;
-      SM50GetCompiledBitcode(bitcode, &compiled);
-      library.assign((const char *)compiled.Data, compiled.Size);
-      SM50DestroyBitcode(bitcode);
-    }
-    SM50Destroy(shader);
-  }
-  if (error) {
-    char text[512] = "";
-    SM50GetErrorMessage(error, text, sizeof(text));
-    SM50FreeError(error);
-    printf("wrong: the shader does not convert: %s\n", text);
-    return nullptr;
-  }
-  auto wrapper = library.find("\xde\xc0\x17\x0b");
-  uint32_t header[5];
-  if (wrapper == std::string::npos || wrapper + sizeof(header) > library.size()) {
-    printf("wrong: a library without a bitcode wrapper\n");
-    return nullptr;
-  }
-  memcpy(header, library.data() + wrapper, sizeof(header));
-  auto module = llvm::parseBitcodeFile(
-      llvm::MemoryBufferRef(llvm::StringRef(library.data() + wrapper + header[2], header[3]), "shader"), context
-  );
-  if (!module) {
-    printf("wrong: %s\n", llvm::toString(module.takeError()).c_str());
-    return nullptr;
-  }
-  return std::move(*module);
+pulling(std::vector<SM50_IA_INPUT_ELEMENT> elements, llvm::LLVMContext &context) {
+  Words body;
+  for (uint32_t i = 0; i < elements.size(); i++)
+    instruction(body, D3D10_SB_OPCODE_MOV, {operand(D3D10_SB_OPERAND_TYPE_OUTPUT, mask(0xf), {i}),
+                                            operand(D3D10_SB_OPERAND_TYPE_INPUT, swizzle(), {i})});
+  SM50_SHADER_IA_INPUT_LAYOUT_DATA layout{};
+  layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
+  layout.num_elements = elements.size();
+  layout.elements = elements.data();
+  for (auto &element : elements)
+    layout.slot_mask |= 1u << element.slot;
+  return converted(vertex_shader(elements.size(), elements.size(), body), &layout, context);
 }
 
 // ---- the formats ----
@@ -249,45 +117,6 @@ expected(const Format &format, const uint8_t *data) {
 
 // ---- the evaluation ----
 
-struct Memory {
-  std::map<uint64_t, std::vector<uint8_t>> ranges;
-
-  const uint8_t *
-  at(uint64_t address, uint64_t size) const {
-    auto after = ranges.upper_bound(address);
-    if (after == ranges.begin())
-      return nullptr;
-    auto &[start, bytes] = *std::prev(after);
-    return address - start <= bytes.size() && size <= bytes.size() - (address - start) ? bytes.data() + (address - start)
-                                                                                      : nullptr;
-  }
-};
-
-static llvm::Constant *
-constant(llvm::Type *type, const uint8_t *data, const llvm::DataLayout &layout) {
-  using namespace llvm;
-  if (auto structure = dyn_cast<StructType>(type)) {
-    SmallVector<Constant *> fields;
-    for (unsigned i = 0; i < structure->getNumElements(); i++)
-      fields.push_back(
-          constant(structure->getElementType(i), data + layout.getStructLayout(structure)->getElementOffset(i), layout)
-      );
-    return ConstantStruct::get(structure, fields);
-  }
-  if (auto vector = dyn_cast<FixedVectorType>(type)) {
-    SmallVector<Constant *> elements;
-    for (unsigned i = 0; i < vector->getNumElements(); i++)
-      elements.push_back(constant(
-          vector->getElementType(), data + i * layout.getTypeStoreSize(vector->getElementType()).getFixedSize(), layout
-      ));
-    return ConstantVector::get(elements);
-  }
-  uint64_t raw = 0;
-  memcpy(&raw, data, layout.getTypeStoreSize(type));
-  auto integer = ConstantInt::get(IntegerType::get(type->getContext(), layout.getTypeSizeInBits(type)), raw);
-  return type->isPointerTy() ? ConstantExpr::getIntToPtr(integer, type) : ConstantExpr::getBitCast(integer, type);
-}
-
 // what one of AIR's functions that decode returns (Metal Shading Language Specification, "Pack and Unpack Functions")
 static llvm::Constant *
 decoded(llvm::StringRef name, llvm::Constant *source, llvm::Type *type, const llvm::DataLayout &layout) {
@@ -321,96 +150,6 @@ decoded(llvm::StringRef name, llvm::Constant *source, llvm::Type *type, const ll
   return constant(type, (const uint8_t *)out.data(), layout);
 }
 
-struct Draw {
-  uint32_t vertex = 0, base_vertex = 0, instance = 0, base_instance = 0; // the first and third with their base
-};
-
-// the outputs of the vertex function, or none after saying why
-static std::vector<Value4>
-evaluate(llvm::Module &module, const Memory &memory, uint64_t table, const Draw &draw, uint32_t outputs) {
-  using namespace llvm;
-  auto &layout = module.getDataLayout();
-  auto node = module.getNamedMetadata("air.vertex")->getOperand(0);
-  auto &function = *mdconst::extract<Function>(node->getOperand(0));
-  std::map<const Value *, Constant *> values;
-  for (auto &argument : cast<MDNode>(node->getOperand(2))->operands()) {
-    auto fields = cast<MDNode>(argument);
-    auto value = function.getArg(mdconst::extract<ConstantInt>(fields->getOperand(0))->getZExtValue());
-    auto kind = cast<MDString>(fields->getOperand(1))->getString();
-    auto number = [&](uint32_t n) { values[value] = ConstantInt::get(value->getType(), n); };
-    if (kind == "air.vertex_id")
-      number(draw.vertex);
-    else if (kind == "air.base_vertex")
-      number(draw.base_vertex);
-    else if (kind == "air.instance_id")
-      number(draw.instance);
-    else if (kind == "air.base_instance")
-      number(draw.base_instance);
-    else if (kind == "air.buffer")
-      values[value] = ConstantExpr::getIntToPtr(ConstantInt::get(Type::getInt64Ty(module.getContext()), table), value->getType());
-  }
-  auto fail = [](const char *what, const Instruction &instruction) {
-    std::string text;
-    raw_string_ostream(text) << instruction;
-    printf("wrong: %s: %s\n", what, text.c_str());
-    return std::vector<Value4>{};
-  };
-  for (auto &instruction : instructions(function)) {
-    if (isa<ReturnInst>(instruction))
-      break;
-    SmallVector<Constant *> operands;
-    for (auto &use : instruction.operands()) {
-      auto operand = dyn_cast<Constant>(use.get());
-      if (!operand)
-        operand = values[use.get()];
-      if (!operand)
-        return fail("an operand has no value", instruction);
-      operands.push_back(operand);
-    }
-    Constant *value = nullptr;
-    if (auto load = dyn_cast<LoadInst>(&instruction)) {
-      auto address = dyn_cast<ConstantInt>(ConstantFoldConstant(
-          ConstantExpr::getPtrToInt(operands[0], Type::getInt64Ty(module.getContext())), layout
-      ));
-      if (!address)
-        return fail("a load's address has no value", instruction);
-      auto data = memory.at(address->getZExtValue(), layout.getTypeStoreSize(load->getType()));
-      if (!data)
-        return fail("reads outside what is bound", instruction);
-      if (address->getZExtValue() % load->getAlign().value())
-        return fail("reads at an address that is not aligned", instruction);
-      value = constant(load->getType(), data, layout);
-    } else if (auto call = dyn_cast<CallInst>(&instruction)) {
-      if (call->getCalledFunction())
-        value = decoded(call->getCalledFunction()->getName(), operands[0], call->getType(), layout);
-    } else if (auto compare = dyn_cast<CmpInst>(&instruction)) {
-      value = ConstantFoldCompareInstOperands(compare->getPredicate(), operands[0], operands[1], layout);
-    } else {
-      value = ConstantFoldInstOperands(&instruction, operands, layout);
-    }
-    if (!value)
-      return fail("not evaluated", instruction);
-    values[&instruction] = value;
-  }
-  // the varyings' components in order
-  auto returned = cast<ReturnInst>(function.back().getTerminator())->getReturnValue();
-  auto result = isa<Constant>(returned) ? cast<Constant>(returned) : values[returned];
-  std::vector<Value4> out(outputs);
-  for (uint32_t i = 0; i < outputs * 4; i++) {
-    auto field = result->getAggregateElement(i);
-    auto number = field ? dyn_cast_or_null<ConstantInt>(ConstantFoldConstant(
-                              ConstantExpr::getBitCast(field, Type::getInt32Ty(module.getContext())), layout
-                          ))
-                        : nullptr;
-    if (!number) {
-      printf("wrong: output %u.%c has no value\n", i / 4, "xyzw"[i % 4]);
-      return {};
-    }
-    out[i / 4][i % 4] = number->getZExtValue();
-  }
-  return out;
-}
-
 // ---- the cases ----
 
 struct Entry {
@@ -435,20 +174,21 @@ bound(const std::vector<Entry> &entries) {
   return memory;
 }
 
-static unsigned
-check(const std::string &what, const std::vector<Value4> &got, const std::vector<Value4> &want) {
-  if (got.empty()) {
-    printf("  in %s\n", what.c_str());
-    return 1;
-  }
-  unsigned wrong = 0;
-  for (size_t i = 0; i < want.size(); i++)
-    if (got[i] != want[i]) {
-      printf("wrong: %s: v%zu is %08x %08x %08x %08x, want %08x %08x %08x %08x\n", what.c_str(), i, got[i][0], got[i][1],
-             got[i][2], got[i][3], want[i][0], want[i][1], want[i][2], want[i][3]);
-      wrong++;
-    }
-  return wrong;
+struct Draw {
+  uint32_t vertex = 0, base_vertex = 0, instance = 0, base_instance = 0; // the first and third with their base
+};
+
+static std::vector<Value4>
+pulled(llvm::Module &module, const Memory &memory, const Draw &draw, uint32_t outputs) {
+  return evaluate(
+      module, memory,
+      {{"air.buffer", kTable},
+       {"air.vertex_id", draw.vertex},
+       {"air.base_vertex", draw.base_vertex},
+       {"air.instance_id", draw.instance},
+       {"air.base_instance", draw.base_instance}},
+      outputs, decoded
+  );
 }
 
 static unsigned
@@ -464,9 +204,8 @@ check_no_branch(const std::string &what, llvm::Module &module) {
 static unsigned
 check_format(const Format &format, uint32_t offset) {
   llvm::LLVMContext context;
-  context.setOpaquePointers(false);
   auto name = std::string(format.name) + " at " + std::to_string(offset);
-  auto module = converted({{0, 0, offset, uint32_t(format.format), 0, 0}}, context);
+  auto module = pulling({{0, 0, offset, uint32_t(format.format), 0, 0}}, context);
   if (!module)
     return 1;
   if (check_no_branch(name, *module))
@@ -479,7 +218,7 @@ check_format(const Format &format, uint32_t offset) {
     char what[128];
     snprintf(what, sizeof(what), "%s, vertex %#x, stride %u, %u bytes%s", name.c_str(), vertex, entry.stride,
              entry.length, entry.address ? "" : ", not bound");
-    wrong += check(what, evaluate(*module, memory, kTable, {.vertex = vertex}, 1), {want});
+    wrong += check(what, pulled(*module, memory, {.vertex = vertex}, 1), {want});
   };
   auto element = [&](Entry entry, uint32_t vertex) { element_in(bound({entry}), entry, vertex); };
   constexpr uint32_t stride = 16;
@@ -510,11 +249,11 @@ check_format(const Format &format, uint32_t offset) {
 static unsigned
 check_steps() {
   llvm::LLVMContext context;
-  context.setOpaquePointers(false);
   const Format &format = *std::ranges::find(formats, MTLAttributeFormat::UShort2, &Format::format);
   constexpr uint32_t offsets[] = {4, 8, 0}, strides[] = {12, 16, 8}, elements = 6;
   auto id = uint32_t(format.format);
-  auto module = converted({{0, 1, offsets[0], id, 0, 0}, {1, 3, offsets[1], id, 1, 2}, {2, 6, offsets[2], id, 1, 0}}, context);
+  auto module =
+      pulling({{0, 1, offsets[0], id, 0, 0}, {1, 3, offsets[1], id, 1, 2}, {2, 6, offsets[2], id, 1, 0}}, context);
   if (!module)
     return 1;
   if (check_no_branch("three slots", *module))
@@ -541,7 +280,7 @@ check_steps() {
         }
         char what[96];
         snprintf(what, sizeof(what), "three slots, vertex and instance %u from %u, slot %u not bound", i, base, unbound);
-        wrong += check(what, evaluate(*module, memory, kTable, {base + i, base, base + i, base}, 3), want);
+        wrong += check(what, pulled(*module, memory, {base + i, base, base + i, base}, 3), want);
       }
   }
   return wrong;

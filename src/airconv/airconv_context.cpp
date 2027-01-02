@@ -42,6 +42,7 @@
 #include "air_samplepos.h"
 #include "air_tessellation.h"
 
+#include "transforms/fold_sign_guards.hpp"
 #include "transforms/guard_out_of_bounds.hpp"
 #include "transforms/lower_16bit_texread.hpp"
 #include "transforms/merge_sample_branches.hpp"
@@ -445,6 +446,8 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
       GlobalCleanupPM.addPass(air::MergeMinMaxBranchesPass(!skip || !strstr(skip, "minmax-branch-merge")));
     }
     GlobalCleanupPM.addPass(InstCombinePass());
+    if (hasDeclaredFunctionWithPrefix(M, {"air.convert.f."}))
+      GlobalCleanupPM.addPass(air::FoldSignGuardsPass());
 
     GlobalCleanupPM.addPass(SimplifyCFGPass(SimplifyCFGOptions().convertSwitchRangeToICmp(true)));
 

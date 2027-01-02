@@ -19,6 +19,7 @@
 #pragma once
 #include <cmath>
 #include <optional>
+#include <set>
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/FMF.h"
 #include "llvm/IR/IRBuilder.h"
@@ -614,8 +615,12 @@ public:
     return ir.CreateFMul(Gradient, Ty ? ir.CreateVectorSplat(Ty->getNumElements(), Scale) : Scale);
   }
 
-  llvm::Value *
-  LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Value *Row, int Component = -1, mask_t Dwords = kMaskAll);
+  // `Uniform`: the row is to become a uniform, and the buffer has something readable
+  llvm::Value *LoadConstantBuffer(
+      const ConstantBufferDescriptor &Buffer, llvm::Value *Row, int Component = -1, mask_t Dwords = kMaskAll,
+      bool Uniform = false
+  );
+  bool IsUniformRow(uint32_t RangeId, const OperandIndex &Row);
   // a row of zeros in the shader's constant memory, which constant buffer reads past the bound size read instead
   llvm::GlobalVariable *ZeroRow();
 
@@ -882,6 +887,9 @@ public:
 private:
   llvm::air::AIRBuilder &air;
   llvm::IRBuilderBase &ir;
+
+  // by the buffer's range (IsUniformRow)
+  std::set<std::pair<uint32_t, uint32_t>> UniformRows;
 
   /* Legacy */
   context &ctx;
