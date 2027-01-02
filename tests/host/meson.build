@@ -45,6 +45,11 @@ test('host_buffer_pool', executable('host_buffer_pool',
      cpp_args : ['-D__cdecl=', '-DMULLION_PAGE_SIZE=4096', '-Wno-missing-field-initializers'],
      dependencies : dependency('threads', native : true),
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# the lock ID3D11Multithread protects a device with (d3d11_multithread.hpp)
+test('host_device_mutex', executable('host_device_mutex', 'device_mutex.cpp',
+     include_directories : [mullion_native_include_path, include_directories('../../src/util')],
+     cpp_args : ['-Wno-missing-field-initializers'], dependencies : dependency('threads', native : true),
+     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # the database of D3D11 pipeline recipes (unix/mullion_recipes.h)
 test('host_recipe_store', executable('host_recipe_store', 'recipe_store.c', link_args : ['-lsqlite3'], native : true),
      suite : 'host')
