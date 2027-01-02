@@ -612,7 +612,7 @@ public:
       device(pDevice),
       blend_states(pDevice),
       so_layouts(pDevice) {
-    // opened here, not at the first draw
+    // here, not at the first draw: a recipe's first use is counted from it
     replay::RecipeStore::getInstance();
   };
 };

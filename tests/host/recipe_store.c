@@ -1,7 +1,9 @@
 // contract: a D3D11 recipe batch is stored whole or not at all, by any number of processes beside each other; the
-// recipes come back after what they name, those used in the most sessions first; a store of a newer schema and a file
-// that is no database are left as they are; and an outdated shader store is removed only once no process has it open
-// (mullion_recipes.h)
+// recipes come back after what they name, those used in the most sessions first; a process without one to store makes
+// no file; a store of a newer schema, a file that is no database and a store that can't have a write-ahead log ("If
+// the journal mode could not be changed, the original journal mode is returned", SQLite's PRAGMA journal_mode) are
+// refused, and the first two left as they are; and an outdated shader store is removed only once no process has it
+// open (mullion_recipes.h)
 #include "../../src/winemetal/unix/mullion_recipes.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,8 +72,7 @@ exists(const char *path, const char *suffix) {
 static void
 sessions(const char *path) {
   struct recipe_store store;
-  EXPECT(recipe_store_open(&store, path));
-  EXPECT(!strcmp(contents(&store), ""));
+  recipe_store_init(&store, path);
   add(kRecipeShaders, "vs", "V");
   add(kRecipeRecipes, "late", "vs1");
   EXPECT(merge(&store, 900));
@@ -85,7 +86,7 @@ sessions(const char *path) {
   EXPECT(!strcmp(contents(&store), "0:vs=V 3:early=vs2 3:late=vs3 "));
   recipe_store_close(&store);
 
-  EXPECT(recipe_store_open(&store, path));
+  recipe_store_init(&store, path);
   add(kRecipeRecipes, "new", "vs4");
   EXPECT(merge(&store, 1));
   EXPECT(!strcmp(contents(&store), "0:vs=V 3:new=vs4 3:early=vs2 3:late=vs3 "));
@@ -110,13 +111,72 @@ sessions(const char *path) {
   recipe_store_close(&store);
 }
 
+// a process that only asks finds what there is, and leaves no file where there is none
+static void
+only_asked(const char *path) {
+  struct recipe_store store, other;
+  recipe_store_init(&store, path);
+  recipe_store_close(&store);
+  recipe_store_init(&store, path);
+  EXPECT(!strcmp(contents(&store), "") && !strcmp(contents(&store), ""));
+  EXPECT(!exists(path, "") && !exists(path, "-journal") && !exists(path, "-wal") && !exists(path, "-shm"));
+
+  recipe_store_init(&other, path);
+  add(kRecipeShaders, "vs", "V");
+  EXPECT(merge(&other, 1) && exists(path, ""));
+  EXPECT(!strcmp(contents(&store), "0:vs=V "));
+  // its own first batch, after it asked
+  add(kRecipeShaders, "ps", "P");
+  EXPECT(merge(&store, 1));
+  EXPECT(!strcmp(contents(&other), "0:ps=P 0:vs=V "));
+  recipe_store_close(&other);
+  recipe_store_close(&store);
+  recipe_store_init(&store, path);
+  EXPECT(!strcmp(contents(&store), "0:ps=P 0:vs=V "));
+  recipe_store_close(&store);
+  // none has it open any more
+  EXPECT(remove_unused_store(path));
+}
+
+static void
+logged_ahead(const char *path, const char *elsewhere) {
+  struct recipe_store store;
+  recipe_store_init(&store, path);
+  add(kRecipeShaders, "vs", "V");
+  EXPECT(merge(&store, 1) && exists(path, "-wal"));
+  recipe_store_close(&store);
+  // the file keeps the mode: its header's read and write versions are 2 (SQLite's file format, 1.3.3)
+  unsigned char header[20] = {0};
+  FILE *file = fopen(path, "r");
+  EXPECT(fread(header, 1, sizeof(header), file) == sizeof(header) && header[18] == 2 && header[19] == 2);
+  fclose(file);
+
+  // as on a volume without shared memory: SQLite keeps its rollback journal there, and says so without an error
+  sqlite3_vfs *usual = sqlite3_vfs_find(NULL), *unshared = sqlite3_vfs_find("unix-dotfile");
+  EXPECT(usual && unshared && !sqlite3_vfs_register(unshared, 1));
+  recipe_store_init(&store, elsewhere);
+  add(kRecipeShaders, "vs", "V");
+  EXPECT(!merge(&store, 1) && !store.db);
+  EXPECT(!sqlite3_vfs_register(usual, 1));
+  // which isn't tried again
+  add(kRecipeShaders, "vs", "V");
+  EXPECT(!merge(&store, 1) && !recipe_store_load(&store, append, &loaded));
+  recipe_store_close(&store);
+}
+
 static void
 processes(const char *path) {
   enum { kProcesses = 4, kBatches = 50 };
+  // they make it at the same moment: each waits until none can write to the pipe any more
+  int go[2];
+  EXPECT(!pipe(go));
   for (int p = 0; p < kProcesses; p++)
     if (!fork()) {
+      char byte;
+      close(go[1]);
+      EXPECT(!read(go[0], &byte, 1));
       struct recipe_store store;
-      EXPECT(recipe_store_open(&store, path));
+      recipe_store_init(&store, path);
       for (int i = 0; i < kBatches; i++) {
         char name[32];
         snprintf(name, sizeof(name), "%d of %d", i, p);
@@ -128,12 +188,15 @@ processes(const char *path) {
       recipe_store_close(&store);
       exit(0);
     }
+  close(go[0]);
+  close(go[1]);
   for (int p = 0; p < kProcesses; p++) {
     int status;
     EXPECT(wait(&status) > 0 && WIFEXITED(status) && !WEXITSTATUS(status));
   }
   struct recipe_store store;
-  EXPECT(recipe_store_open(&store, path));
+  recipe_store_init(&store, path);
+  EXPECT(recipe_store_open(&store));
   EXPECT(recipe_store_number(&store, "SELECT count(*) FROM recipes;") == kProcesses * kBatches + 1);
   EXPECT(recipe_store_number(&store, "SELECT count(*) FROM sessions;") == kProcesses);
   EXPECT(recipe_store_number(&store, "SELECT sessions_used >= 4 FROM recipes WHERE record = CAST('all' AS BLOB);") == 1);
@@ -143,12 +206,14 @@ processes(const char *path) {
 static void
 refused(const char *path) {
   struct recipe_store store;
-  EXPECT(recipe_store_open(&store, path));
+  recipe_store_init(&store, path);
   add(kRecipeShaders, "vs", "V");
   EXPECT(merge(&store, 1));
   EXPECT(recipe_store_exec(&store, "PRAGMA user_version=2;"));
   recipe_store_close(&store);
-  EXPECT(!recipe_store_open(&store, path) && !store.db);
+  recipe_store_init(&store, path);
+  EXPECT(!recipe_store_load(&store, append, &loaded) && !store.db);
+  recipe_store_close(&store);
   sqlite3 *db;
   EXPECT(sqlite3_open(path, &db) == SQLITE_OK);
   struct recipe_store newer = {.db = db};
@@ -160,9 +225,15 @@ refused(const char *path) {
   for (int i = 0; i < 4096; i++)
     fputc('x', file);
   fclose(file);
-  EXPECT(!recipe_store_open(&store, path) && exists(path, ""));
+  recipe_store_init(&store, path);
+  add(kRecipeShaders, "vs", "V");
+  EXPECT(!merge(&store, 1) && !store.db && exists(path, ""));
+  recipe_store_close(&store);
   EXPECT(!remove_unused_store(path) && exists(path, ""));
-  EXPECT(!recipe_store_open(&store, "/nonexistent/recipes.db") && !remove_unused_store("/nonexistent/shaders.db"));
+  recipe_store_init(&store, "/nonexistent/recipes.db");
+  add(kRecipeShaders, "vs", "V");
+  EXPECT(!merge(&store, 1) && !remove_unused_store("/nonexistent/shaders.db"));
+  recipe_store_close(&store);
 }
 
 static void
@@ -176,7 +247,7 @@ removal(const char *path) {
   pid_t process = fork();
   if (!process) {
     struct recipe_store store;
-    EXPECT(recipe_store_open(&store, path));
+    recipe_store_init(&store, path);
     add(kRecipeShaders, "vs", "V");
     EXPECT(merge(&store, 1));
     EXPECT(write(ready[1], &byte, 1) == 1 && read(go[0], &byte, 1) == 1);
@@ -198,15 +269,18 @@ removal(const char *path) {
 
 int
 main(void) {
-  char folder[] = "/tmp/recipe_store.XXXXXX", path[4][64];
+  enum { kPaths = 7 };
+  char folder[] = "/tmp/recipe_store.XXXXXX", path[kPaths][64];
   EXPECT(mkdtemp(folder));
-  for (int i = 0; i < 4; i++)
+  for (int i = 0; i < kPaths; i++)
     snprintf(path[i], sizeof(path[i]), "%s/%d.db", folder, i);
   sessions(path[0]);
   processes(path[1]);
   refused(path[2]);
   removal(path[3]);
-  for (int i = 0; i < 4; i++)
+  only_asked(path[4]);
+  logged_ahead(path[5], path[6]);
+  for (int i = 0; i < kPaths; i++)
     unlink(path[i]);
   EXPECT(!rmdir(folder));
   printf("passed\n");

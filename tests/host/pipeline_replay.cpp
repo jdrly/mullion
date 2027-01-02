@@ -37,13 +37,11 @@ using namespace microsoft;
 
 // the bridge: a journal is a recipe_store, data a string, and no object is counted
 static std::string folder;
+static recipe_store opened[1];
 obj_handle_t
 RecipeJournal_alloc_init(const char *path) {
-  auto store = new recipe_store;
-  if (recipe_store_open(store, path))
-    return obj_handle_t(store);
-  delete store;
-  return 0;
+  recipe_store_init(opened, path);
+  return obj_handle_t(opened);
 }
 void
 RecipeJournal_merge(obj_handle_t journal, const void *batch, uint64_t length) {
@@ -432,6 +430,13 @@ RoundTrip() {
   std::unordered_map<std::string, size_t> places;
   auto &store = RecipeStore::getInstance();
   EXPECT(store.path() == folder + "recipes_d3d11.db");
+  // a prewarm without a recipe leaves nothing that looks like one that had some
+  {
+    TestDevice device;
+    MULLION_PREWARM_PROGRESS progress{.Size = sizeof(progress)};
+    device.replay.Progress(progress);
+    EXPECT(!progress.Recipes && !device.replay.Enqueue() && store.flush() && access(store.path().c_str(), F_OK));
+  }
   for (int i = 0; i < 1500; i++) {
     draws.push_back(RandomDraw(game));
     auto recipe = RecipeOf(draws.back().desc, draws.back().samplers);
@@ -912,6 +917,7 @@ main() {
   context::Draws();
   // this process still has it open
   EXPECT(!remove_unused_store(RecipeStore::getInstance().path().c_str()));
+  recipe_store_close(opened);
   for (auto suffix : {"", "-wal", "-shm"})
     unlink((RecipeStore::getInstance().path() + suffix).c_str());
   EXPECT(!rmdir(made));

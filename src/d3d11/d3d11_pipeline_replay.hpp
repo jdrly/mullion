@@ -81,7 +81,8 @@ std::string WriteSeed(const std::vector<Recipe> &recipes);
 // none unless the whole seed is valid
 std::optional<std::vector<Recipe>> ReadSeed(std::string_view seed, const Sha256Digest &sha256);
 
-// this program's recipes_d3d11.db. without a shader cache, or where it can't be opened, nothing is kept
+// this program's recipes_d3d11.db, which the first recipe makes. without a shader cache, or where it can't be opened,
+// nothing is kept
 class RecipeStore {
 public:
   static RecipeStore &getInstance();

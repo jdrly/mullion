@@ -2408,7 +2408,8 @@ WINEMETAL_API void CacheWriter_set(obj_handle_t writer, const void *key, uint64_
 WINEMETAL_API bool WMTStoreFlush(obj_handle_t store);
 
 // the database of D3D11 pipeline recipes at `path`, which is as CacheWriter_alloc_init takes it, without a version.
-// batches and what load gives are rows of unix/mullion_recipes.h; a merge is queued as a CacheWriter's writes are
+// batches and what load gives are rows of unix/mullion_recipes.h; a merge is queued as a CacheWriter's writes are, and
+// the first one makes the file where there is none
 WINEMETAL_API obj_handle_t RecipeJournal_alloc_init(const char *path);
 WINEMETAL_API void RecipeJournal_merge(obj_handle_t journal, const void *batch, uint64_t length);
 WINEMETAL_API obj_handle_t RecipeJournal_load(obj_handle_t journal);
