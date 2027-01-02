@@ -78,10 +78,11 @@ struct VertexBufferBinding {
   unsigned stride;
 };
 
-// the constants of the buffer a stage sees: `length` bytes from `offset`
+// the constants of the buffer a stage sees: `length` bytes from `offset`, which can lie past 4 GB (a range starts at
+// any UINT number of constants)
 struct ConstantBufferBinding {
   Rc<Buffer> buffer;
-  unsigned offset;
+  uint64_t offset;
   unsigned length;
 };
 
@@ -452,7 +453,7 @@ public:
 
   template <PipelineStage stage>
   void
-  bindConstantBuffer(unsigned slot, unsigned offset, unsigned length, Rc<Buffer> &&buffer) {
+  bindConstantBuffer(unsigned slot, uint64_t offset, unsigned length, Rc<Buffer> &&buffer) {
     unsigned idx = slot + 14 * unsigned(stage);
     auto &entry = cbuf_[idx];
     entry.offset = offset;
@@ -462,7 +463,7 @@ public:
 
   template <PipelineStage stage>
   void
-  bindConstantBufferOffset(unsigned slot, unsigned offset, unsigned length) {
+  bindConstantBufferOffset(unsigned slot, uint64_t offset, unsigned length) {
     unsigned idx = slot + 14 * unsigned(stage);
     auto &entry = cbuf_[idx];
     entry.offset = offset;

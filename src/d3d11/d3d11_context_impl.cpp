@@ -4891,7 +4891,8 @@ public:
             ShaderStage.ConstantBuffers.set_dirty(slot);
             entry.FirstConstant = FirstConstant;
             entry.NumConstants = NumConstants;
-            EmitST([=, offset = FirstConstant << 4, length = NumConstants << 4](ArgumentEncodingContext &enc) {
+            EmitST([=, offset = uint64_t(FirstConstant) << 4,
+                    length = NumConstants << 4](ArgumentEncodingContext &enc) {
               enc.bindConstantBufferOffset<Stage>(slot, offset, length);
             });
           }
@@ -4900,7 +4901,7 @@ public:
         entry.FirstConstant = FirstConstant;
         entry.NumConstants = NumConstants;
         entry.Buffer = GetResourceCommon(pConstantBuffer);
-        EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.FirstConstant << 4,
+        EmitST([=, buffer = entry.Buffer->buffer(), offset = uint64_t(entry.FirstConstant) << 4,
                 length = entry.NumConstants << 4](ArgumentEncodingContext &enc) mutable {
           enc.bindConstantBuffer<Stage>(slot, offset, length, forward_rc(buffer));
         });
@@ -7600,7 +7601,7 @@ public:
   void RestoreEncodingContextStageState() {
       auto &ShaderStage = state_.ShaderStages[Stage];
       for (const auto &[slot, entry] : ShaderStage.ConstantBuffers) {
-        EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.FirstConstant << 4,
+        EmitST([=, buffer = entry.Buffer->buffer(), offset = uint64_t(entry.FirstConstant) << 4,
                 length = entry.NumConstants << 4](ArgumentEncodingContext &enc) mutable {
           enc.bindConstantBuffer<Stage>(slot, offset, length, forward_rc(buffer));
         });
